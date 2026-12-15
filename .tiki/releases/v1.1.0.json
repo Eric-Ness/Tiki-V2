@@ -1,0 +1,55 @@
+{
+  "version": "v1.1.0",
+  "status": "active",
+  "issues": [
+    {
+      "number": 303,
+      "title": "state/current.json is read by commands but written by no script"
+    },
+    {
+      "number": 304,
+      "title": "Reconciler and kanban drop re-worked issues"
+    },
+    {
+      "number": 305,
+      "title": "Failure/pause paths and transition table gaps"
+    },
+    {
+      "number": 306,
+      "title": "Step-boundary script and dropped-step detection"
+    },
+    {
+      "number": 307,
+      "title": "Ship teardown before commit; untrack runtime state"
+    },
+    {
+      "number": 308,
+      "title": "Worktree plans and parentRelease"
+    },
+    {
+      "number": 309,
+      "title": "Desktop read recovery"
+    },
+    {
+      "number": 310,
+      "title": "One derivation everywhere"
+    },
+    {
+      "number": 311,
+      "title": "Desktop writes and field drift"
+    },
+    {
+      "number": 312,
+      "title": "Release lifecycle"
+    },
+    {
+      "number": 313,
+      "title": "Paths"
+    },
+    {
+      "number": 314,
+      "title": "Verification evidence / TDD"
+    }
+  ],
+  "createdAt": "2026-12-15T15:06:10.288Z"
+}

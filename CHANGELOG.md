@@ -8,7 +8,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
-Reliability work from the December 2026 review (epic #315), on branch `reliability-v1.1`.
+---
+
+## [v1.1.0] — 2026-12-15
+
+Reliability release from the December 2026 review (epic #315): deterministic write side, self-recovering desktop, evidence-gated verification. Full detail: [`.tiki/releases/v1.1.0-changelog.md`](.tiki/releases/v1.1.0-changelog.md).
 
 ### Upgrade note
 - `.tiki/state.json` and `.tiki/journal.ndjson` are no longer tracked (#307). Pulling or merging this change **deletes them from disk** in any clone that had them tracked. Before pulling, copy them aside, or afterwards restore with `git show <previous HEAD>:.tiki/state.json > .tiki/state.json` (and the same for the journal).
