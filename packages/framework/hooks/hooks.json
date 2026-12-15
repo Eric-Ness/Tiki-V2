@@ -1,5 +1,5 @@
 {
-  "description": "Tiki plugin hooks — SessionStart bootstraps framework scripts into .claude/tiki/scripts/ so command bodies resolve them on plugin-only installs (#268); Stop/SubagentStop run the reconciler that derives pipeline state from artifacts every turn so dropped /tiki transitions self-heal (epic #244). Applies when Tiki is loaded as a Claude Code plugin.",
+  "description": "Tiki plugin hooks — SessionStart bootstraps framework scripts into .claude/tiki/scripts/ so command bodies resolve them on plugin-only installs (#268); UserPromptSubmit journals every /tiki:<cmd> <N> invocation (prompt-hook.mjs, #306); Stop runs drop detection (a finding for each invocation whose state.mjs step call never happened, #306) and then the reconciler that derives pipeline state from artifacts (epic #244); SubagentStop runs the reconciler only. Applies when Tiki is loaded as a Claude Code plugin.",
   "hooks": {
     "SessionStart": [
       {
@@ -11,12 +11,22 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/prompt-hook.mjs\""
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/reconcile-state.mjs\" --quiet"
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/reconcile-state.mjs\" --quiet --detect-drops"
           }
         ]
       }

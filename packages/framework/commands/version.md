@@ -24,6 +24,14 @@ Display the current Tiki framework and desktop version, and check if updates are
     note that the project's commands can be refreshed via the desktop app's
     "Update" badge on the project card (or by re-running `node packages/framework/install.js`).
   </step>
+  <step>Show the workflow findings log (#306): which commands ended a turn
+    without their `state.mjs step` call (`dropped-step`, written by the Stop
+    hook) and which step calls the shim rejected (`step-rejected`). Read-only;
+    it always exits 0 and prints "No findings recorded" when the log is empty:
+    ```bash
+    node .claude/tiki/scripts/state.mjs findings --limit 10
+    ```
+  </step>
 </instructions>
 
 <output>
@@ -37,4 +45,8 @@ Display the current Tiki framework and desktop version, and check if updates are
 {If framework version came from .tiki/.framework-version and < desktop: "Framework outdated for this project — open the desktop app and click the Update badge, or run `node packages/framework/install.js`."}
 {If outdated: "Update available! Run `git pull` and rebuild to get the latest version."}
 {If current: "You are on the latest version."}
+
+### Workflow findings
+
+{Output of `state.mjs findings` verbatim: totals by kind, by command/step, newest entries. If a command shows repeated `dropped-step` findings, say which command and step it is: that is the prose to fix.}
 </output>

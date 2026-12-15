@@ -43,21 +43,28 @@ state update, so the reconciler can derive the step from disk):
 
 | Command | Does | Writes state via | Durable artifact |
 |---|---|---|---|
-| `/tiki:get N` | Fetches the issue with `gh`, shows it | `state.mjs journal` + `transition --to-status pending --to-step GET`; `state.mjs enrich` caches title/labels | none (journal line only) |
-| `/tiki:review N` | Analyses the issue, drafts success criteria | `transition --to-status reviewing --to-step REVIEW` | none |
-| `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria, phases with files, verification strings, dependencies, coverage matrix | `transition --to-status planning --to-step PLAN` | plan file exists |
-| `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification) | `plan.mjs audited N`; `transition --to-status executing --to-step AUDIT` on pass | `audited: true` in the plan |
-| `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | per phase: `transition … --phase-current`, `plan.mjs phase`, `plan.mjs verify-criteria`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs` | `phases[].status` |
-| `/tiki:ship N` | Tests, commits, pushes, closes the issue, then tears down state | `transition --to-status shipping`, then `remove` + `append-history`, then archives the plan with `mv` | archived plan + closed issue + history record |
+| `/tiki:get N` | Fetches the issue with `gh`, shows it | `state.mjs step issue:N GET --title …`; `state.mjs enrich` caches title/labels | none (journal line only) |
+| `/tiki:review N` | Analyses the issue, drafts success criteria | `step issue:N REVIEW` | none |
+| `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria, phases with files, verification strings, dependencies, coverage matrix | `step issue:N PLAN`, then `step … PLAN --outcome ok --phase-*` | plan file exists |
+| `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification) | `step issue:N AUDIT`; on pass `step … AUDIT --outcome ok` (also sets `audited`) | `audited: true` in the plan |
+| `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | per phase: `step issue:N EXECUTE --phase-*`, `plan.mjs phase`, `plan.mjs verify-criteria`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs`; `step … EXECUTE --outcome fail\|pause` on failure branches; `step issue:N SHIP` when done | `phases[].status` |
+| `/tiki:ship N` | Tests, commits, pushes, closes the issue, then tears down state | `step issue:N SHIP`, then `step … SHIP --outcome ok` + `remove` + `append-history`, then archives the plan with `mv`; `--outcome pause` on test/hook/verification failure, `--outcome fail` on push failure | archived plan + closed issue + history record |
 | `/tiki:yolo N` | Runs all six in sequence | as above | as above |
-| `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo`), then version bump, PR, CI, merge, tag | `transition release:vX…`, `release-wave`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` |
+| `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo`), then version bump, PR, CI, merge, tag | `step release:vX EXECUTE --release-issues …`, `release-wave`, `step release:vX SHIP`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` |
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
 | `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
 | `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
-| `/tiki:version` | Shows installed framework/script versions, checks for updates | none | none |
+| `/tiki:version` | Shows installed framework/script versions, checks for updates, shows the findings log (`state.mjs findings`) | none | none |
 
-Command sources: `packages/framework/commands/*.md` (12 files, ~3,700 lines; `release.md`
-alone is 967). Commands are Markdown with XML blocks (`<instructions>`,
+Every state change a command makes goes through **one call per step boundary**,
+`state.mjs step <work-id> <STEP> [--outcome start|ok|fail|pause]` (#306). It journals and
+transitions under one lock, prints a `TIKI-STATE:` line, and on an illegal move exits 1
+with a STOP instruction. Every shim block in a command is followed by a stop rule, and
+every `<error>` branch records `--outcome fail|pause` (or is marked `state="none"` when
+there is nothing to record). Guard tests enforce all three (#305, #306).
+
+Command sources: `packages/framework/commands/*.md` (12 files, ~3,800 lines; `release.md`
+alone is about 1,000). Commands are Markdown with XML blocks (`<instructions>`,
 `<state-management>`, `<sub-agent-protocol>`, `<auto-heal>`, `<lifecycle-hooks>` …).
 
 ### Verification and tests (as built)
@@ -85,7 +92,10 @@ git, including `state.json` and `journal.ndjson` (see §7 for why that matters).
 ```text
 .tiki/
   state.json              activeWork (in-flight entries) + history (completed records)
-  journal.ndjson          intent log: one line per command start {ts, workId, step, event}
+  journal.ndjson          intent log: step lines {ts, workId, step, event: start|ok|fail|pause|abort|rejected}
+                          + prompt-hook lines {ts, event: invoked, command, args, workId?, sessionId}
+  insights/findings.ndjson  dropped-step and step-rejected findings (#306)
+  insights/drop-cursor.json per-session "invocations already judged" cursor
   config.json             workflow.tests, workflow.autoHeal, parallel execution
   plans/issue-N.json      active plans          plans/archive/   shipped plans
   releases/vX.json        active release defs   releases/archive/ shipped defs
@@ -141,10 +151,12 @@ in-place field updates go through `plan.mjs`. Plans are not schema-validated on 
 
 | Writer | Writes | Lock | Validates | Called by |
 |---|---|---|---|---|
-| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson` | `state.json.lock` (steals after 10 s) | transition table; enums | command prose. Subcommands: `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave` |
+| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums | command prose calls **only `step`** for pipeline moves (#306). Subcommands: `step`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
 | `packages/framework/scripts/plan.mjs` | plan in-place fields | none | phase-status enum | command prose. Subcommands: `phase`, `verify-criteria`, `audited` |
 | `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
-| `packages/framework/scripts/reconcile-state.mjs` | `state.json` | lenient | transition table | **automatically**: `Stop` and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
+| `packages/framework/scripts/reconcile-state.mjs` | `state.json` | lenient | transition table | **automatically**: `Stop` (with `--detect-drops`) and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
+| `packages/framework/scripts/prompt-hook.mjs` | `journal.ndjson` (`invoked` lines) | none (append) | — | **automatically**: `UserPromptSubmit` hook, for every `/tiki:*` prompt (#306) |
+| `packages/framework/scripts/detect-drops.mjs` | `insights/findings.ndjson`, `insights/drop-cursor.json` | none (append) | — | `reconcile-state.mjs --detect-drops` on `Stop`, before the reconcile pass |
 | `packages/framework/scripts/run-hook.mjs` | nothing (runs user hooks) | — | — | command prose (execute, ship) |
 | `packages/framework/scripts/bootstrap-scripts.mjs` | `.claude/tiki/scripts/*` | — | — | plugin `SessionStart` hook |
 | `packages/framework/scripts/migrate-stale-artifacts.mjs` | plans, release defs, `state.json` | — | — | one-time (#300), manual |
@@ -158,27 +170,42 @@ All script writes go through temp file + rename. Every writer uses the same temp
 ### Transition table
 
 Canonical: `packages/shared/src/types/transitions.ts`, mirrored in `state.mjs` (`LEGAL`)
-and `state_transition.rs`, kept equal by a parity test.
+and `state_transition.rs`, kept equal by a parity test that also checks the #305 edges,
+the reopen gate and the step/status table.
 
 | From | Allowed to |
 |---|---|
 | pending | reviewing, planning, executing, paused, failed |
 | reviewing | planning, executing, paused, failed |
-| planning | executing, paused, failed |
-| executing | shipping, paused, failed, completed |
-| shipping | completed, failed |
+| planning | reviewing, executing, paused, failed |
+| executing | pending, reviewing, planning, shipping, paused, failed, completed |
+| shipping | completed, paused, failed |
 | paused | pending, reviewing, planning, executing, shipping |
-| failed | pending, reviewing, planning, executing |
-| completed | — (terminal) |
+| failed | pending, reviewing, planning, executing, shipping, completed |
+| completed | pending, **only with the explicit reopen flag** (`--reopen`, `TransitionInput.reopen`) |
 
-Same-status moves are always allowed. `pipelineStep` changes are not validated. Known
-gaps against real flows: `shipping → paused` (ship.md asks for it), `failed → shipping`,
-going back to planning/reviewing from `executing`, and reopening `completed`.
+Same-status moves are always allowed. #305 added `shipping → paused` (SHIP test failure or
+blocking pre-ship hook), `failed → shipping|completed` (an issue that failed at SHIP can
+still ship), the re-plan / re-review back-edges and the explicit reopen; `executing →
+pending` lets the desktop Reset button reset in-flight work (`shipping → pending` stays
+refused).
+
+`pipelineStep` is validated against status (`STEP_STATUSES`): GET with `pending`; REVIEW
+with `reviewing`; PLAN and AUDIT with `planning`; EXECUTE with `executing` or `completed`;
+SHIP with `shipping` or `completed`; every step also with `paused` or `failed`. The check
+uses the new step, or the existing one when none is passed. So audit PASS now records
+`planning` + `AUDIT`, not `executing` + `AUDIT`.
+
+`step` maps outcomes to statuses: start → the step's in-progress status (as above), ok →
+the same except SHIP → `completed` (and AUDIT ok marks the plan audited), fail → `failed`,
+pause → `paused`. GET on work that is already tracked and not completed leaves the status
+alone. Fail or pause for work with no entry writes an `abort` journal line only.
 
 ### The reconciler (`reconcile-state.mjs`)
 
-Runs after every Claude turn and sub-agent turn. Derives each active issue's step from
-artifacts and the journal, and only ever moves forward:
+Runs after every Claude turn and sub-agent turn. On `Stop` it first runs dropped-step
+detection (below). Then it derives each active issue's step from artifacts and the
+journal, and only ever moves forward:
 
 1. Skips entries with status `failed`, `paused` or `completed` ("frozen").
 2. If the issue is in `history.recentIssues`: release children → `completed`;
@@ -192,14 +219,39 @@ artifacts and the journal, and only ever moves forward:
 
 `--print` gives a human-readable snapshot of what it would do.
 
+Journal readers used for floors and bootstrap (`readJournalEntries`) skip `invoked`,
+`rejected` and `abort` lines, so a prompt or a refused step call can never raise a floor
+or create an entry.
+
+### Dropped-step detection (#306)
+
+Healing a dropped step hides which command dropped it, so the same bug class kept coming
+back under new issue numbers. Detection records it instead:
+
+1. The `UserPromptSubmit` hook (`prompt-hook.mjs`) appends `{event: "invoked", command,
+   args, workId, sessionId}` to the journal for every `/tiki:<cmd> [arg]` prompt. It is a
+   hook, not prose, so it cannot be skipped. It prints nothing and always exits 0.
+2. On `Stop` (not `SubagentStop`, which ends mid-turn), `reconcile-state.mjs
+   --detect-drops` calls `detect-drops.mjs` **before** reconciling. For each of this
+   session's invocations not yet judged (per-session cursor), it looks for a step line for
+   the same work id, at or after the invocation, whose step is one the command must call
+   (get→GET, review→REVIEW, plan→PLAN, audit→AUDIT, execute→EXECUTE, ship→SHIP,
+   yolo/release→any). None means a `dropped-step` finding in
+   `.tiki/insights/findings.ndjson`.
+3. `state.mjs step` adds a `step-rejected` finding whenever it refuses a move.
+4. `/tiki:version` shows the log through `state.mjs findings` (counts by kind and by
+   command/step, newest entries). The desktop Diagnostics panel does not show it yet.
+
+
 ## 5. Distribution
 
 Two channels deliver the framework to a project:
 
 - **Copy install** (desktop "Initialize Tiki here", dogfood): `packages/framework/install.js`
   copies `commands/*.md` → `.claude/commands/tiki/`, `scripts/*.mjs` →
-  `.claude/tiki/scripts/`, and adds the reconciler `Stop`/`SubagentStop` hooks to
-  `.claude/settings.json`. It never deletes files, so stale commands from older installs
+  `.claude/tiki/scripts/`, and adds the `UserPromptSubmit` (prompt-hook) and reconciler
+  `Stop` (with `--detect-drops`) / `SubagentStop` hooks to `.claude/settings.json`. The
+  desktop's own installer (`commands.rs`) still registers only the reconciler hooks. It never deletes files, so stale commands from older installs
   remain.
 - **Plugin** (`/plugin install`): `packages/framework/.claude-plugin/plugin.json` +
   `packages/framework/hooks/hooks.json`. Because `${CLAUDE_PLUGIN_ROOT}` does not expand
@@ -240,12 +292,16 @@ the sources; a guard test (`commands-sync`) enforces that.
 
 Protection layers, in the order they act:
 
-1. Command prose asks Claude to run each transition (can be skipped).
-2. `state.mjs` validates and writes atomically under a lock (only if called).
-3. The journal records "step X started" (same code block as the transition, so usually
-   skipped together).
-4. The reconciler derives forward progress on every turn (cannot record failure or pause,
-   cannot see GitHub closures without an archived plan, does not derive release progress).
+1. Command prose asks Claude to run one `state.mjs step` call per step boundary, with a
+   stop rule after it and a literal fail/pause call at every failure branch (can still be
+   skipped).
+2. `state.mjs step` validates the move (table, reopen flag, step/status) and journals +
+   writes atomically under a lock (only if called).
+3. The `UserPromptSubmit` hook records every `/tiki:*` invocation, and the `Stop` hook
+   turns "invoked but no step call" into a `dropped-step` finding (deterministic).
+4. The reconciler derives forward progress on every turn (does not invent failure or
+   pause, cannot see GitHub closures without an archived plan, does not derive release
+   progress).
 5. The desktop re-reads on file events (no recovery from a missed event or a dead watcher).
 6. Doctor and the drift harness (manual / test-time).
 
@@ -259,7 +315,7 @@ end-to-end or notices when a report was dropped.
 | Suite | Runs with | Covers |
 |---|---|---|
 | `packages/shared` (vitest) | `pnpm test:ts` | types, `canTransition`, schema↔Rust enum parity |
-| `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, source-scan guards (commands-sync, transition coverage, plugin distribution, release readiness), drift harness |
+| `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, source-scan guards (commands-sync; command coverage: step pairings, no raw transition/journal calls, fail/pause at every error branch, stop rule after every shim block; plugin distribution, release readiness), `step` / prompt-hook / drop-detection (`step-boundary.test.mjs`), drift harness |
 | `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures |
 | `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, transitions, fs utils, drift fixtures through IPC |
 

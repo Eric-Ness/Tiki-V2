@@ -19,7 +19,7 @@ Finalize an issue by committing changes, pushing to remote, and closing the GitH
     - No uncommitted changes from unrelated work
   </step>
   <step>Run the full test suite (see `<pre-ship-tests>` block) before committing. Halt and prompt the user if tests fail.</step>
-  <step>**Fire the `pre-ship` lifecycle hook** before staging/committing (see `<lifecycle-hooks>`). If it BLOCKS (non-zero exit), pause and stop — do not commit.</step>
+  <step>**Fire the `pre-ship` lifecycle hook** before staging/committing (see `<lifecycle-hooks>`). If it BLOCKS (non-zero exit), record the pause with the literal `step ... SHIP --outcome pause` line there and stop — do not commit.</step>
   <step>Stage and commit changes with a descriptive message</step>
   <step>Push to remote</step>
   <step>**Fire the `post-ship` lifecycle hook** after a successful push, passing the commit SHA (see `<lifecycle-hooks>`).</step>
@@ -119,9 +119,19 @@ If `testResults.status === "failed"`, **do not commit**. Surface the failing tes
     description: "Cancel the ship operation entirely"
 
 Behavior by choice:
-- **Pause**: Set work `status` to `"paused"`, leave `pipelineStep` as `"SHIP"`, and exit. User fixes tests and re-runs `/tiki:ship`.
+- **Pause**: record `paused` at SHIP and exit. The user fixes the tests and re-runs `/tiki:ship`, whose first step call moves `paused → shipping` and whose last one reaches `completed`.
+
+  ```bash
+  node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "pre-ship tests failed"
+  ```
+  **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 - **Skip and ship anyway**: Continue to commit. Note the override in the commit body and the GitHub close comment.
-- **Abort**: Set work `status` back to `"executing"` and exit without committing.
+- **Abort**: record `paused` at SHIP with an abort reason and exit without committing. (`shipping → executing` is not a legal move; `/tiki:execute` resumes from `paused`.)
+
+  ```bash
+  node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "ship aborted by user"
+  ```
+  **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </pre-ship-tests>
 
 <lifecycle-hooks>
@@ -142,7 +152,15 @@ node .claude/tiki/scripts/run-hook.mjs post-ship \
   --env TIKI_ISSUE={number} --env TIKI_COMMIT_SHA="$SHA"
 ```
 
-**Failure policy:** a non-zero exit from `pre-ship` is BLOCKING — the runner exits non-zero. When that happens, **PAUSE the pipeline**: set work `status` to `"paused"`, leave `pipelineStep` as `"SHIP"`, surface the hook's output, and do NOT commit. `post-ship` is non-blocking — a non-zero exit only warns (runner exits 0); the issue is already pushed, so log the warning and continue to close the issue.
+**Failure policy:** a non-zero exit from `pre-ship` is BLOCKING — the runner exits non-zero. When that happens, **PAUSE the pipeline** (status `paused`, step stays `SHIP`), surface the hook's output, and do NOT commit:
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "pre-ship hook blocked"
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+`post-ship` is non-blocking — a non-zero exit only warns (runner exits 0); the issue is already pushed, so log the warning and continue to close the issue.
 </lifecycle-hooks>
 
 <commit-format>
@@ -241,36 +259,44 @@ All success criteria verified:
 </output>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before the transitions below and before committing anything.** The journal is the drop-proof record: even if the shipping transition is dropped, the reconciler advances the entry to SHIP from this line. It never exits non-zero.
+`state.mjs step` is the single state boundary for SHIP: each call appends the intent journal line and writes state in one locked step, then prints a `TIKI-STATE:` line. Never call `state.mjs transition` or `state.mjs journal` directly.
+
+**REQUIRED — the SHIP step call is the FIRST action, before committing anything.** Emit it unconditionally regardless of how this command was invoked; re-running is a safe no-op. It also resumes a ship that was paused or failed earlier (`paused → shipping`, `failed → shipping`). See `yolo.md` `<state-management>` for the canonical shape and the parent-release contract.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step SHIP
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP
 ```
 
-**REQUIRED — run the `shipping` transition next, before committing/pushing**, then the completion writes after the issue is closed. Emit unconditionally regardless of how this command was invoked; re-running is a safe no-op. Shipping is two state-machine steps. See `yolo.md` `<state-management>` for the canonical shape and the parent-release contract.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+**After the issue is closed**, record completion, then tidy up:
 
 ```bash
-# 1. Mark shipping:
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status shipping --to-step SHIP
-# 2a. Release child (entry stays in activeWork; parentRelease preserved):
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status completed --to-step SHIP
-# 2b. Standalone: remove the issue:{number} key from activeWork:
+# 1. Completed (release child: the entry stays in activeWork with parentRelease preserved):
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome ok
+# 2. Standalone only: remove the issue:{number} key from activeWork:
 node .claude/tiki/scripts/state.mjs remove issue:{number}
 # 3. In both cases, append the completion record to history:
 node .claude/tiki/scripts/state.mjs append-history issue --number {number} --title "{issue title}"
 ```
 
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
 The plan file at `.tiki/plans/issue-{number}.json` is moved to `.tiki/plans/archive/` as a regular filesystem rename (no shim involvement — it's not a state.json mutation).
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:ship 42
     ```
   </error>
   <error type="not-complete">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "execution not complete"
+    ```
+
     Cannot ship issue #{number}: execution not complete.
 
     Incomplete phases: {list}
@@ -281,18 +307,30 @@ The plan file at `.tiki/plans/issue-{number}.json` is moved to `.tiki/plans/arch
     ```
   </error>
   <error type="verification-failed">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "pre-ship verification failed"
+    ```
+
     Pre-ship verification failed:
     {list of failed checks}
 
     Please fix these issues before shipping.
   </error>
   <error type="tests-failed">
-    Tests are failing. Please fix before shipping:
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "pre-ship tests failed"
+    ```
+
+    Tests are failing. Please fix before shipping (then re-run `/tiki:ship {number}`: `paused → shipping → completed`):
     ```
     {test output summary}
     ```
   </error>
   <error type="push-failed">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome fail --reason "git push failed"
+    ```
+
     Failed to push to remote:
     {error message}
 

@@ -137,28 +137,31 @@ Rules:
 </research-capture>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before the transition below and before analyzing anything.** This is the drop-proof record: even if the transition below is dropped, the reconciler advances the entry to REVIEW from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before analyzing anything.** `state.mjs step` is the single state boundary for REVIEW: it appends the intent journal line and moves the `issue:{number}` entry to `reviewing` / `REVIEW` (creating it if missing, preserving `parentRelease`) in one locked write, then prints a `TIKI-STATE:` line. Do NOT defer it to the end of the step or make it conditional on how this command was invoked. Re-reviewing work that is already planning or executing is legal (rework back-edge, #305); re-running is a safe no-op.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step REVIEW
+node .claude/tiki/scripts/state.mjs step issue:{number} REVIEW --title "{title}"
 ```
 
-**REQUIRED — run this next, before analyzing the issue.** Record the `pending → reviewing` transition through the validated shim so the desktop pipeline advances to REVIEW immediately. Do NOT defer it to the end of the step or make it conditional on how this command was invoked — emit it unconditionally as the first action. The shim creates the `issue:{number}` entry if missing, updates status/`pipelineStep`/`lastActivity`, preserves `parentRelease`, and is a safe no-op if the step was already recorded.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+If the review cannot be finished (the issue is too unclear to analyze, or the user stops it), record where it stopped instead of leaving `reviewing` behind:
 
 ```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status reviewing --to-step REVIEW --issue-number {number} --issue-title "{title}"
+node .claude/tiki/scripts/state.mjs step issue:{number} REVIEW --outcome pause --reason "{why}"
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:review 42
     ```
   </error>
-  <error type="not-loaded">
+  <error type="not-loaded" state="none">
     Issue #{number} not found in Tiki state. Fetching it first...
     (Then proceed to fetch and review)
   </error>

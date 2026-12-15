@@ -137,33 +137,39 @@ If any phase has no `dependencies` field, treat it as an empty list (no deps).
 </output>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before auditing and before any transition below.** The journal is the drop-proof record: even if the verdict transition is dropped, the reconciler advances the entry to AUDIT from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before auditing.** `state.mjs step` is the single state boundary for AUDIT: it appends the intent journal line and moves the `issue:{number}` entry to `planning` / `AUDIT` in one locked write, then prints a `TIKI-STATE:` line. Emit it unconditionally regardless of how this command was invoked.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step AUDIT
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT
 ```
 
-**REQUIRED — run the matching transition as the first thing after you reach a verdict, unconditionally** (regardless of how this command was invoked). Set `pipelineStep: "AUDIT"`. PASS → `status: "executing"`; WARN/FAIL → keep `planning`. Re-running is a safe no-op.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-**On PASS, ALSO write the AUDIT artifact to the plan file** (before or after the transition). AUDIT produces no other durable on-disk signal — `coverageMatrix` is written by PLAN — so without this, the state reconciler cannot tell AUDIT from PLAN when the transition above is dropped:
+**REQUIRED — record the verdict as soon as you reach it.** Status stays `planning` for every verdict (the step/status table forbids `executing` + `AUDIT`; EXECUTE moves it on).
+
+- **PASS:** `--outcome ok` also writes the durable AUDIT artifact (`audited: true` + `auditedAt`) to `.tiki/plans/issue-{number}.json` in the same call, so the reconciler can tell AUDIT from PLAN even if later steps are dropped. It is rejected if the plan file is missing.
+- **WARN or FAIL:** do NOT mark audited. The start call above already recorded `planning` / `AUDIT`; nothing more to write.
 
 ```bash
-# PASS — record the verdict AND the durable artifact:
-node .claude/tiki/scripts/plan.mjs audited {number}
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status executing --to-step AUDIT
-# WARN or FAIL — do NOT mark audited; keep planning:
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status planning --to-step AUDIT
+# PASS only:
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT --outcome ok
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:audit 42
     ```
   </error>
   <error type="no-plan">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT --outcome pause --reason "no plan file"
+    ```
+
     No plan found for issue #{number}. Please create a plan first:
     ```
     /tiki:plan {number}

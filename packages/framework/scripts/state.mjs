@@ -11,9 +11,24 @@
  *
  * Subcommands:
  *
- *   transition <work-id> --to-status <s> [--to-step <S>] [--phase-*] ...
+ *   step <work-id> <STEP> [--outcome start|ok|fail|pause] [--reason "..."]
+ *        [--title "..."] [--phase-current N --phase-total T --phase-status S]
+ *        [--parent-release V] [--release-issues "1,2"] [--reopen]
+ *     THE call framework commands make at each step boundary (#306): journal
+ *     line + transition (+ plan `audited` on AUDIT ok) under one lock. Prints
+ *     a `TIKI-STATE: ...` line. An illegal move writes a `rejected` journal
+ *     line and a `step-rejected` finding, prints `TIKI-STATE: REJECTED ...`
+ *     with a STOP instruction, and exits 1.
+ *
+ *   transition <work-id> --to-status <s> [--to-step <S>] [--phase-*] [--reopen] ...
  *     Mutate status / step / phase on an activeWork entry (creating it if
- *     this is the first transition). Validates against the legal table.
+ *     this is the first transition). Validates against the legal table, the
+ *     reopen gate (leaving `completed` needs --reopen) and the step/status
+ *     table (#305). Commands no longer call this directly; use `step`.
+ *
+ *   findings [--json] [--limit N]
+ *     Summarize .tiki/insights/findings.ndjson (dropped-step / step-rejected).
+ *     Read-only, always exits 0. Surfaced by /tiki:version.
  *
  *   get <work-id> [--field <path>]
  *     Read an activeWork entry. With --field, returns just that
@@ -124,12 +139,29 @@ import process from "node:process";
 const LEGAL = {
   pending: new Set(["reviewing", "planning", "executing", "paused", "failed"]),
   reviewing: new Set(["planning", "executing", "paused", "failed"]),
-  planning: new Set(["executing", "paused", "failed"]),
-  executing: new Set(["shipping", "paused", "failed", "completed"]),
-  shipping: new Set(["completed", "failed"]),
+  planning: new Set(["reviewing", "executing", "paused", "failed"]),
+  executing: new Set(["pending", "reviewing", "planning", "shipping", "paused", "failed", "completed"]),
+  shipping: new Set(["completed", "paused", "failed"]),
   paused: new Set(["pending", "reviewing", "planning", "executing", "shipping"]),
-  failed: new Set(["pending", "reviewing", "planning", "executing"]),
-  completed: new Set(), // terminal
+  failed: new Set(["pending", "reviewing", "planning", "executing", "shipping", "completed"]),
+  completed: new Set(["pending"]), // reopen only: needs --reopen (REOPEN_FROM)
+};
+
+// Statuses whose outgoing edges are a REOPEN (#305): legal only with an
+// explicit --reopen flag, so a re-run or the reconciler can never resurrect
+// shipped work by accident. Mirrors REOPEN_FROM in transitions.ts.
+const REOPEN_FROM = new Set(["completed"]);
+
+// Which statuses each pipeline step may be recorded with (#305). Mirrors
+// STEP_STATUSES in transitions.ts and step_allows_status in
+// state_transition.rs (the parity test parses this block).
+const STEP_STATUSES = {
+  GET: new Set(["pending", "paused", "failed"]),
+  REVIEW: new Set(["reviewing", "paused", "failed"]),
+  PLAN: new Set(["planning", "paused", "failed"]),
+  AUDIT: new Set(["planning", "paused", "failed"]),
+  EXECUTE: new Set(["executing", "completed", "paused", "failed"]),
+  SHIP: new Set(["shipping", "completed", "paused", "failed"]),
 };
 
 // ---------------------------------------------------------------------------
@@ -185,10 +217,47 @@ const VALID_HEAL_OUTCOME_SET = new Set(VALID_HEAL_OUTCOME);
 // truth for "which step is further along" instead of drifting copies.
 const STEP_ORDER = { GET: 0, REVIEW: 1, PLAN: 2, AUDIT: 3, EXECUTE: 4, SHIP: 5 };
 
-function isLegalTransition(from, to) {
+function isLegalTransition(from, to, opts = {}) {
   if (from === to) return true;
   const allowed = LEGAL[from];
-  return allowed ? allowed.has(to) : false;
+  if (!allowed || !allowed.has(to)) return false;
+  if (REOPEN_FROM.has(from) && opts.reopen !== true) return false;
+  return true;
+}
+
+/** True when `from -> to` is a table edge that needs the explicit reopen flag. */
+function requiresReopen(from, to) {
+  return from !== to && REOPEN_FROM.has(from) && Boolean(LEGAL[from] && LEGAL[from].has(to));
+}
+
+/** True when `status` may be recorded alongside pipeline `step` (#305). */
+function stepAllowsStatus(step, status) {
+  const allowed = STEP_STATUSES[step];
+  return allowed ? allowed.has(status) : false;
+}
+
+/**
+ * Validate a would-be transition WITHOUT exiting. Returns null when legal, or
+ * a human-readable reason string. Shared by applyTransition (which dies on a
+ * reason) and the `step` subcommand (which turns it into a STOP instruction).
+ */
+function transitionProblem(existing, toStatus, toStep, opts = {}) {
+  if (existing) {
+    const from = existing.status;
+    if (!isLegalTransition(from, toStatus, opts)) {
+      if (requiresReopen(from, toStatus)) {
+        return `${from} -> ${toStatus} reopens finished work and needs the explicit --reopen flag`;
+      }
+      return `${from} -> ${toStatus} is not in the transition table`;
+    }
+  }
+  const step = toStep || (existing ? existing.pipelineStep : undefined);
+  if (step && VALID_STEPS_SET.has(step) && !stepAllowsStatus(step, toStatus)) {
+    return `status '${toStatus}' contradicts step ${step} (allowed with ${step}: ${[
+      ...STEP_STATUSES[step],
+    ].join(", ")})`;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,12 +594,11 @@ function applyTransition(state, input) {
   const existing = state.activeWork[workId];
   const now = new Date().toISOString();
 
-  if (existing) {
-    // Existing entry — validate the transition first.
-    const fromStatus = existing.status;
-    if (!isLegalTransition(fromStatus, toStatus)) {
-      die(1, `illegal transition for ${workId}: ${fromStatus} -> ${toStatus}`);
-    }
+  // Validate the transition (table + reopen flag) and the resulting
+  // step/status pair (#305) before touching anything.
+  const problem = transitionProblem(existing, toStatus, toStep, { reopen: input.reopen === true });
+  if (problem) {
+    die(1, `illegal transition for ${workId}: ${problem}`);
   }
 
   // Build / update the entry.
@@ -697,6 +765,7 @@ function handleTransition(args) {
       parentRelease: parentRelease !== undefined ? parentRelease : undefined,
       issue,
       release,
+      reopen: args.reopen === true,
     });
     if (!dryRun) {
       writeStateAtomic(tikiPath, state);
@@ -909,7 +978,7 @@ const JOURNAL_FILE = "journal.ndjson";
  * failure (truthy/falsy contract — callers that only care about success can
  * treat the result as a boolean).
  */
-function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, title } = {}) {
+function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, title, extra } = {}) {
   try {
     if (!workId || !step) return false;
     if (!fs.existsSync(tikiPath)) {
@@ -922,6 +991,7 @@ function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, ti
       event,
       ...(phase ? { phase } : {}),
       ...(title ? { title } : {}),
+      ...(extra && typeof extra === "object" ? extra : {}),
     };
     fs.appendFileSync(path.join(tikiPath, JOURNAL_FILE), JSON.stringify(entry) + "\n", "utf-8");
     return entry;
@@ -936,7 +1006,15 @@ function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, ti
  * from an append racing a prune rewrite degrades to "that one line is lost",
  * never to a read failure. Returns [] when the journal doesn't exist.
  */
-function readJournalEntries(tikiPath) {
+// Journal events that are NOT "a step ran" (#306): prompt-hook invocation
+// records, step calls the shim rejected, and failures recorded for work that
+// has no entry. They are kept in the file for the drop detector but hidden
+// from step-floor / bootstrap readers by default, so they can never raise a
+// floor or resurrect an entry.
+const NON_STEP_EVENTS = new Set(["invoked", "rejected", "abort"]);
+
+function readJournalEntries(tikiPath, opts = {}) {
+  const includeAll = opts.all === true;
   const journalFile = path.join(tikiPath, JOURNAL_FILE);
   let raw;
   try {
@@ -950,6 +1028,7 @@ function readJournalEntries(tikiPath) {
     try {
       const parsed = JSON.parse(line);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (!includeAll && NON_STEP_EVENTS.has(parsed.event)) continue;
         entries.push(parsed);
       }
     } catch {
@@ -1569,6 +1648,380 @@ function handleReleaseWave(args) {
 }
 
 // ---------------------------------------------------------------------------
+// Findings log (#306): .tiki/insights/findings.ndjson
+//
+// One JSON object per line: { ts, kind, command?, workId?, step?, detail, ... }.
+// Kinds written today:
+//   dropped-step   — the Stop-hook detector saw a /tiki:<cmd> invocation with
+//                    no matching `state.mjs step` call (detect-drops.mjs)
+//   step-rejected  — a `state.mjs step` call the shim refused (illegal move)
+// Append-only, never throws: a findings failure must not break a command.
+// ---------------------------------------------------------------------------
+
+const INSIGHTS_DIR = "insights";
+const FINDINGS_FILE = "findings.ndjson";
+
+function findingsPath(tikiPath) {
+  return path.join(tikiPath, INSIGHTS_DIR, FINDINGS_FILE);
+}
+
+function appendFinding(tikiPath, finding) {
+  try {
+    const dir = path.join(tikiPath, INSIGHTS_DIR);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const line = { ts: new Date().toISOString(), ...finding };
+    fs.appendFileSync(findingsPath(tikiPath), JSON.stringify(line) + "\n", "utf-8");
+    return line;
+  } catch {
+    return false;
+  }
+}
+
+function readFindings(tikiPath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(findingsPath(tikiPath), "utf-8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) out.push(parsed);
+    } catch {
+      /* torn line — skip */
+    }
+  }
+  return out;
+}
+
+/**
+ * Subcommand: findings [--json] [--limit N]
+ * Summarize the findings log: totals by kind and by command/step, then the
+ * newest N entries. Read-only; always exits 0.
+ */
+function handleFindings(args) {
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const findings = readFindings(tikiPath);
+  const limitRaw = Number(args.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 10;
+
+  const byKind = {};
+  const byCommand = {};
+  for (const f of findings) {
+    const kind = typeof f.kind === "string" ? f.kind : "unknown";
+    byKind[kind] = (byKind[kind] || 0) + 1;
+    const key = `${f.command ? "/tiki:" + f.command : "?"} ${f.step || (f.expected || []).join("|") || ""}`.trim();
+    byCommand[key] = (byCommand[key] || 0) + 1;
+  }
+  const recent = findings.slice(-limit).reverse();
+
+  if (args.json === true) {
+    process.stdout.write(
+      JSON.stringify({ total: findings.length, byKind, byCommand, recent }, null, 2) + "\n"
+    );
+    return;
+  }
+  if (findings.length === 0) {
+    process.stdout.write("No findings recorded (.tiki/insights/findings.ndjson is empty or absent).\n");
+    return;
+  }
+  const lines = [`Findings: ${findings.length} total`];
+  for (const [k, n] of Object.entries(byKind).sort((a, b) => b[1] - a[1])) {
+    lines.push(`  ${k}: ${n}`);
+  }
+  lines.push("By command/step:");
+  for (const [k, n] of Object.entries(byCommand).sort((a, b) => b[1] - a[1])) {
+    lines.push(`  ${k}: ${n}`);
+  }
+  lines.push(`Newest ${recent.length}:`);
+  for (const f of recent) {
+    lines.push(`  ${f.ts} ${f.kind} ${f.workId || "-"} ${f.detail || ""}`.trimEnd());
+  }
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: step (#306) — the ONE boundary call a command makes per step.
+//
+//   step <work-id> <STEP> [--outcome start|ok|fail|pause] [--reason "..."]
+//        [--title "..."] [--phase-current N --phase-total T --phase-status S]
+//        [--parent-release V] [--release-issues "1,2"] [--reopen]
+//
+// Does, under the state lock and in this order: validate the move (transition
+// table + step/status pair), apply plan-file updates (AUDIT ok marks the plan
+// audited), write state.json, append the journal line. Prints a mandatory
+//   TIKI-STATE: <work-id> step=<STEP> outcome=<o> status=<s> (was <from>)
+// line. An illegal move writes nothing but a `rejected` journal line and a
+// `step-rejected` finding, prints `TIKI-STATE: REJECTED ...` plus a STOP
+// instruction, and exits 1.
+//
+// Outcome -> status:
+//   start (default) : the step's in-progress status (STEP_START_STATUS)
+//   ok              : same, except SHIP -> completed (and AUDIT marks plan audited)
+//   fail            : failed      pause : paused
+// A fail/pause for an issue that has no entry yet records an `abort` journal
+// line only (nothing to fail) and exits 0.
+// ---------------------------------------------------------------------------
+
+const STEP_START_STATUS = {
+  GET: "pending",
+  REVIEW: "reviewing",
+  PLAN: "planning",
+  AUDIT: "planning",
+  EXECUTE: "executing",
+  SHIP: "shipping",
+};
+
+const VALID_OUTCOMES = ["start", "ok", "fail", "pause"];
+
+function stepTargetStatus(step, outcome) {
+  if (outcome === "fail") return "failed";
+  if (outcome === "pause") return "paused";
+  if (outcome === "ok" && step === "SHIP") return "completed";
+  return STEP_START_STATUS[step];
+}
+
+function stepLine(text) {
+  process.stdout.write(`TIKI-STATE: ${text}\n`);
+}
+
+function rejectStep(tikiPath, ctx, reason, hint) {
+  const { workId, step, outcome, dryRun } = ctx;
+  if (!dryRun) {
+    appendJournalEntry(tikiPath, {
+      workId,
+      step,
+      event: "rejected",
+      extra: { outcome, reason },
+    });
+    appendFinding(tikiPath, {
+      kind: "step-rejected",
+      workId,
+      step,
+      outcome,
+      detail: reason,
+    });
+  }
+  stepLine(`REJECTED ${workId} step=${step} outcome=${outcome}: ${reason}`);
+  const stop =
+    "STOP. Do not continue this command and do not retry with a different status. " +
+    "Show this TIKI-STATE line to the user and ask how to proceed." +
+    (hint ? ` ${hint}` : "");
+  process.stdout.write(stop + "\n");
+  process.stderr.write(`state.mjs: step rejected: ${reason}\n`);
+  process.exit(1);
+}
+
+function markPlanAudited(tikiPath, number) {
+  const planFile = path.join(tikiPath, "plans", `issue-${number}.json`);
+  let plan;
+  try {
+    plan = JSON.parse(fs.readFileSync(planFile, "utf-8"));
+  } catch (e) {
+    return { error: `cannot mark AUDIT ok: plan ${planFile} is missing or not valid JSON (${e.code || e.message})` };
+  }
+  return {
+    commit() {
+      plan.audited = true;
+      plan.auditedAt = new Date().toISOString();
+      const tmp = `${planFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(plan, null, 2) + "\n", "utf-8");
+      fs.renameSync(tmp, planFile);
+    },
+  };
+}
+
+function handleStep(args) {
+  const workId = args._[1];
+  const step = args._[2];
+  if (!workId || typeof workId !== "string") {
+    die(1, "step: missing <work-id> (e.g. 'issue:42' or 'release:v1.2')");
+  }
+  const { isIssue } = assertWorkIdShape(workId);
+  if (typeof step !== "string" || !VALID_STEPS_SET.has(step)) {
+    die(1, `step: invalid <STEP> '${step}' (must be one of: ${VALID_STEPS.join(", ")})`);
+  }
+  const outcomeRaw = args.outcome === undefined ? "start" : args.outcome;
+  if (typeof outcomeRaw !== "string" || !VALID_OUTCOMES.includes(outcomeRaw)) {
+    die(1, `step: invalid --outcome '${outcomeRaw}' (must be one of: ${VALID_OUTCOMES.join(", ")})`);
+  }
+  const outcome = outcomeRaw;
+  const reason = typeof args.reason === "string" ? args.reason : undefined;
+  const reopen = args.reopen === true;
+  const dryRun = args["dry-run"] === true;
+  const toStatus = stepTargetStatus(step, outcome);
+
+  // Optional phase tri-tuple (EXECUTE), same contract as `transition`.
+  let phase = null;
+  const pc = args["phase-current"];
+  const pt = args["phase-total"];
+  const ps = args["phase-status"];
+  if (pc !== undefined || pt !== undefined || ps !== undefined) {
+    if (pc === undefined || pt === undefined || ps === undefined) {
+      die(1, "--phase-current, --phase-total, and --phase-status must all be provided together");
+    }
+    phase = { current: Number(pc), total: Number(pt), status: ps };
+    if (Number.isNaN(phase.current) || Number.isNaN(phase.total)) {
+      die(1, "--phase-current and --phase-total must be numbers");
+    }
+  }
+
+  const number = isIssue ? Number(workId.slice("issue:".length)) : null;
+  if (isIssue && (!Number.isInteger(number) || number < 1)) {
+    die(1, `step: invalid issue number in '${workId}'`);
+  }
+  const titleArg = typeof args.title === "string" && args.title ? args.title : undefined;
+  const parentRelease = typeof args["parent-release"] === "string" ? args["parent-release"] : undefined;
+  const releaseIssuesRaw = args["release-issues"];
+
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const ctx = { workId, step, outcome, dryRun };
+
+  let report;
+  const apply = () => {
+    const state = readState(tikiPath);
+    state.activeWork = state.activeWork || {};
+    const existing = state.activeWork[workId];
+
+    // Fail/pause for work that has no entry: nothing to fail. Record the
+    // attempt (so the drop detector sees the step call) and stop cleanly.
+    if (!existing && (outcome === "fail" || outcome === "pause")) {
+      if (!dryRun) {
+        appendJournalEntry(tikiPath, { workId, step, event: "abort", extra: { outcome, ...(reason ? { reason } : {}) } });
+      }
+      report = { line: `${workId} step=${step} outcome=${outcome} status=none (no entry; recorded in journal only)` };
+      return;
+    }
+
+    if (!existing && !isIssue && !releaseIssuesRaw) {
+      rejectStep(tikiPath, ctx, `no entry for ${workId}; the first step of a release needs --release-issues "N,M"`);
+    }
+
+    const fromStatus = existing ? existing.status : null;
+    const fromStep = existing ? existing.pipelineStep : null;
+
+    // Re-running GET on work that is already tracked (and not finished) only
+    // refreshes it: it never rewinds an in-flight, paused or failed entry to
+    // pending. Rework goes through REVIEW / PLAN, which have back-edges.
+    if (existing && step === "GET" && (outcome === "start" || outcome === "ok") && fromStatus !== "completed") {
+      if (!dryRun) {
+        if (isIssue && titleArg && existing.issue) {
+          existing.issue.title = titleArg;
+          existing.lastActivity = new Date().toISOString();
+          writeStateAtomic(tikiPath, state);
+        }
+        appendJournalEntry(tikiPath, { workId, step, event: outcome, title: titleArg });
+      }
+      report = {
+        line: `${workId} step=GET outcome=${outcome} status=${fromStatus} (unchanged: already tracked at ${fromStatus}/${fromStep || "-"})`,
+      };
+      return;
+    }
+
+    // Reopen (explicit): completed -> pending first, then on to the target.
+    const hops = [];
+    if (existing && fromStatus === "completed" && toStatus !== "completed") {
+      if (!reopen) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `${workId} is completed; ${step} ${outcome} would need completed -> ${toStatus}`,
+          "If the user wants to restart this finished work, re-run the same step call with --reopen."
+        );
+      }
+      if (toStatus !== "pending") hops.push("pending");
+    }
+    hops.push(toStatus);
+
+    // Validate every hop in memory first (no die()).
+    let probe = existing ? { ...existing } : null;
+    for (const [i, hopStatus] of hops.entries()) {
+      const hopStep = i === hops.length - 1 ? step : "GET";
+      const problem = transitionProblem(probe, hopStatus, hopStep, { reopen });
+      if (problem) {
+        rejectStep(tikiPath, ctx, problem);
+      }
+      probe = { ...(probe || {}), status: hopStatus, pipelineStep: hopStep };
+    }
+
+    // Plan-field updates that belong to the step boundary.
+    let planCommit = null;
+    if (step === "AUDIT" && outcome === "ok" && isIssue) {
+      const res = markPlanAudited(tikiPath, number);
+      if (res.error) rejectStep(tikiPath, ctx, res.error, "Run /tiki:plan first, then re-run the audit.");
+      planCommit = res.commit;
+    }
+
+    // Apply.
+    const issuePayload = isIssue
+      ? {
+          number,
+          title:
+            titleArg ||
+            (journalFloor(readJournalEntries(tikiPath), workId) || {}).title ||
+            `Issue ${number}`,
+        }
+      : null;
+    const releasePayload =
+      !isIssue && releaseIssuesRaw
+        ? {
+            version: workId.slice("release:".length),
+            issues: String(releaseIssuesRaw)
+              .split(",")
+              .map((x) => Number(x.trim()))
+              .filter((n) => Number.isFinite(n) && n >= 1),
+            completedIssues: [],
+          }
+        : null;
+    let entry;
+    for (const [i, hopStatus] of hops.entries()) {
+      const last = i === hops.length - 1;
+      entry = applyTransition(state, {
+        workId,
+        toStatus: hopStatus,
+        toStep: last ? step : "GET",
+        phase: last ? phase : null,
+        parallelExecution: null,
+        parentRelease,
+        issue: issuePayload,
+        release: releasePayload,
+        reopen,
+      });
+    }
+    // A fresh GET with --title: keep the real title on an existing placeholder.
+    if (isIssue && titleArg && entry.issue && entry.issue.title !== titleArg && step === "GET") {
+      entry.issue.title = titleArg;
+    }
+
+    if (!dryRun) {
+      if (planCommit) planCommit();
+      writeStateAtomic(tikiPath, state);
+      appendJournalEntry(tikiPath, {
+        workId,
+        step,
+        event: outcome,
+        phase: phase ? { current: phase.current, total: phase.total } : undefined,
+        title: step === "GET" ? issuePayload && issuePayload.title : undefined,
+        extra: reason ? { reason } : undefined,
+      });
+    }
+    const was = existing ? `${fromStatus}/${fromStep || "-"}` : "new";
+    report = {
+      line: `${workId} step=${step} outcome=${outcome} status=${entry.status} (was ${was})${
+        planCommit ? " plan=audited" : ""
+      }${dryRun ? " [dry-run]" : ""}`,
+    };
+  };
+  if (dryRun) apply();
+  else withStateLock(tikiPath, apply);
+
+  stepLine(report.line);
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point.
 // ---------------------------------------------------------------------------
 
@@ -1605,10 +2058,16 @@ function main() {
     case "release-wave":
       handleReleaseWave(args);
       return;
+    case "step":
+      handleStep(args);
+      return;
+    case "findings":
+      handleFindings(args);
+      return;
     default:
       die(
         1,
-        `unknown subcommand '${subcommand}' (expected one of: transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave)`
+        `unknown subcommand '${subcommand}' (expected one of: step, transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave, findings)`
       );
   }
 }
@@ -1642,7 +2101,16 @@ export {
   withStateLock,
   applyTransition,
   isLegalTransition,
+  requiresReopen,
+  stepAllowsStatus,
+  transitionProblem,
   STEP_ORDER,
+  STEP_START_STATUS,
+  appendFinding,
+  readFindings,
+  findingsPath,
+  NON_STEP_EVENTS,
+  JOURNAL_FILE,
   appendJournalEntry,
   readJournalEntries,
   journalFloor,

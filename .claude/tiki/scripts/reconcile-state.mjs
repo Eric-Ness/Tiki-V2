@@ -98,7 +98,11 @@
  *      --quiet always exits 0. A missed pass is harmless; the next turn retries.
  *
  * Usage:
- *   node reconcile-state.mjs [--tiki-path <path>] [--dry-run] [--quiet]
+ *   node reconcile-state.mjs [--tiki-path <path>] [--dry-run] [--quiet] [--detect-drops]
+ *
+ *   --detect-drops (Stop hook only, #306): first run detect-drops.mjs over this
+ *   turn's /tiki:* invocations (session id from the hook payload on stdin) and
+ *   write a finding for each one whose `state.mjs step` call never happened.
  *
  * Exit codes: always 0 in --quiet (hook mode). Without --quiet: 0 success,
  * 2 on unexpected error (for tests/manual diagnosis).
@@ -118,6 +122,7 @@ import {
   journalFloor,
   pruneJournal,
 } from "./state.mjs";
+import { detectDroppedSteps, readHookPayload } from "./detect-drops.mjs";
 
 // Journal-floor → reconcile-target mapping (#272, contract amendment 2a).
 // A journaled step means that step STARTED, so the status is the in-progress
@@ -1045,6 +1050,21 @@ export function reconcile(tikiPath, { dryRun = false, fetchIssueState = fetchIss
   return result;
 }
 
+/**
+ * Dropped-step detection hook-in (#306). Only the Stop hook passes
+ * --detect-drops (a SubagentStop ends mid-turn, so judging there would flag
+ * the parent's step calls that have not happened yet). Never throws.
+ */
+function runDropDetection(tikiPath) {
+  try {
+    const payload = readHookPayload();
+    if (payload.hook_event_name && payload.hook_event_name !== "Stop") return [];
+    return detectDroppedSteps(tikiPath, { sessionId: payload.session_id });
+  } catch {
+    return [];
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const quiet = args.quiet === true;
@@ -1062,6 +1082,13 @@ function main() {
       const rows = state ? buildReport(state, tikiPath, { fetchIssueState: fetchIssueStateViaGh }) : [];
       process.stdout.write(formatReport(rows) + "\n");
       process.exit(0);
+    }
+
+    // #306: judge this turn's /tiki:* invocations for dropped step calls
+    // BEFORE reconciling, so a drop is recorded as a finding even though the
+    // pass below may heal its state.
+    if (args["detect-drops"] === true && !dryRun) {
+      runDropDetection(tikiPath);
     }
 
     const result = reconcile(tikiPath, { dryRun });

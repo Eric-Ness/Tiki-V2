@@ -50,8 +50,17 @@ YOLO mode will pause and ask for input when:
 4. **Push fails** - Git issues
 5. **Ambiguous requirements** - Can't derive clear success criteria
 
+**Every pause is recorded before you stop.** Run the literal line for the step you are on (`{STEP}` is GET, REVIEW, PLAN, AUDIT, EXECUTE or SHIP); use `--outcome fail` instead when the step itself failed (a phase failed verification after auto-heal, or the push failed):
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} {STEP} --outcome pause --reason "{why}"
+node .claude/tiki/scripts/state.mjs step issue:{number} {STEP} --outcome fail --reason "{what failed}"
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
 When paused, you can:
-- Fix the issue and resume
+- Fix the issue and resume (the resumed step's normal step call moves `paused`/`failed` back into the pipeline)
 - Skip the problematic step
 - Abort the pipeline
 </pause-conditions>
@@ -77,13 +86,13 @@ Phase 2 summary → Phase 3 context
 Final summary → SHIP context
 ```
 
-## CRITICAL: Always emit the per-step transition from the parent
+## CRITICAL: Always emit the per-step step call from the parent
 
-The kanban board only reflects pipeline progress if `state.mjs transition` runs for each step. **Do NOT make emission conditional on how you dispatch the step** — that branch ("the skill will emit it, so I won't") is exactly how transitions get dropped and the board freezes.
+The kanban board only reflects pipeline progress if `state.mjs step` runs for each step. **Do NOT make emission conditional on how you dispatch the step** — that branch ("the skill will emit it, so I won't") is exactly how steps get dropped and the board freezes.
 
-**The rule, with no exceptions:** BEFORE dispatching each step — whether via `Skill(...)`, a raw `Agent` / `Task`, or by doing the work inline — run the matching per-step shim block from `<state-management>` below from the parent context.
+**The rule, with no exceptions:** BEFORE dispatching each step — whether via `Skill(...)`, a raw `Agent` / `Task`, or by doing the work inline — run the matching step call from `<state-management>` below from the parent context.
 
-Re-emitting a transition that a skill ALSO emits is a safe no-op: same-status transitions are always legal (`state.mjs` validates and idempotently rewrites). So "the parent emitted it and the skill emitted it again" is harmless; "neither emitted it" freezes the board. When in doubt, emit.
+Re-emitting a step call that a skill ALSO emits is a safe no-op: same-status moves are always legal (`state.mjs` validates and idempotently rewrites). So "the parent emitted it and the skill emitted it again" is harmless; "neither emitted it" freezes the board, and the Stop hook records it as a `dropped-step` finding. When in doubt, emit.
 </sub-agent-strategy>
 
 <output>
@@ -137,67 +146,67 @@ The desktop kanban board reads `.tiki/state.json` to render pipeline progress. I
 | SHIP    | `shipping`  | `SHIP`         | —                                               |
 | Done    | `completed` | `SHIP`         | (cleared)                                       |
 
-### Per-step shim invocations (REQUIRED)
+### Per-step step calls (REQUIRED)
 
-Run the matching block BEFORE dispatching that step. The shim validates transitions, atomic-writes, and preserves `parentRelease`.
+Run the matching call BEFORE dispatching that step. `state.mjs step` is the single state boundary: it appends the intent journal line (#272) and writes the transition (and, for AUDIT ok, the plan's `audited` flag) in one locked call, validates the move against the transition table and the step/status table, preserves `parentRelease`, and prints a `TIKI-STATE:` line. Never call `state.mjs transition` or `state.mjs journal` directly.
 
-Each block starts with a `state.mjs journal` line (#272) — the drop-proof intent record: even if the transition after it is dropped, the reconciler reconstructs the step from the journal. It never exits non-zero. The unconditional-emission rule below applies to journal lines exactly as to transitions: emit both, every step, regardless of dispatch.
-
-**Before GET** (fresh issue — initializes the entry; pass `--issue-number` + `--issue-title` so the work item materializes):
+**Before GET** (fresh issue — creates the entry; `--title` gives it a real title):
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step GET --title "{title}"
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status pending --to-step GET \
-  --issue-number {number} --issue-title "{title}"
+node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}"
 ```
 
-**If the shim path does not resolve** (e.g. a plugin-only project where `.claude/tiki/scripts/` was not installed, so `node .claude/tiki/scripts/state.mjs` errors with "Cannot find module"), DO NOT skip the state update — fall back to the direct-JSON write in **Legacy: direct JSON** below. (The reconciler hook still corrects state from artifacts, but emitting the transition keeps the kanban live mid-step.)
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command. (A completed issue is restarted only when the user asks: re-run with `--reopen`.)
 
-**Before REVIEW**:
+**If the shim path does not resolve** (e.g. a plugin-only project where `.claude/tiki/scripts/` was not installed, so `node .claude/tiki/scripts/state.mjs` errors with "Cannot find module"), DO NOT skip the state update — fall back to the direct-JSON write in **Legacy: direct JSON** below. (The reconciler hook still corrects state from artifacts, but emitting the step keeps the kanban live mid-step.)
+
+**Before REVIEW** (also the "start over" path for in-flight work: `executing|planning → reviewing` is legal):
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step REVIEW
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status reviewing --to-step REVIEW
+node .claude/tiki/scripts/state.mjs step issue:{number} REVIEW
 ```
 
-**Before PLAN** (phase total `N` is provisional — re-emit after plan.md writes the real count):
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+**Before PLAN** (phase total `N` is provisional — plan.md closes PLAN with the real count):
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step PLAN
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step PLAN \
+node .claude/tiki/scripts/state.mjs step issue:{number} PLAN \
   --phase-current 1 --phase-total {N} --phase-status pending
 ```
 
-**Before AUDIT** (same `status: planning`, but `pipelineStep` advances to `AUDIT`):
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+**Before AUDIT** (same `status: planning`, but `pipelineStep` advances to `AUDIT`); on a PASS verdict, close it with `--outcome ok`, which also marks the plan audited:
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step AUDIT
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step AUDIT \
-  --phase-current 1 --phase-total {N} --phase-status pending
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT
+# PASS only:
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT --outcome ok
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
 **Before EXECUTE** (each phase — `{current}` is the phase about to run, `{total}` is the plan's phase count):
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step EXECUTE
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status executing --to-step EXECUTE \
+node .claude/tiki/scripts/state.mjs step issue:{number} EXECUTE \
   --phase-current {current} --phase-total {total} --phase-status executing
 ```
 
-**Before SHIP** (after all phases pass):
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+**Before SHIP** (after all phases pass), and `--outcome ok` once the issue is closed:
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step SHIP
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status shipping --to-step SHIP
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP
+# After the issue is closed:
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome ok
 ```
 
-Run the matching block above before dispatching each step, **regardless of how you dispatch it** (Skill, raw Agent/Task, or inline). Double-emission is a safe no-op (same-status transitions are legal); omission freezes the kanban on the prior step. Never skip the parent emit on the assumption that something downstream will do it.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+Run the matching call above before dispatching each step, **regardless of how you dispatch it** (Skill, raw Agent/Task, or inline). Double-emission is a safe no-op (same-status moves are legal); omission freezes the kanban on the prior step. Never skip the parent emit on the assumption that something downstream will do it.
 
 ### Legacy: direct JSON
 
@@ -226,13 +235,13 @@ At GET, if any `release:*` entry has `status: "executing"` and contains this iss
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:yolo 42
     ```
   </error>
-  <error type="already-in-progress">
+  <error type="already-in-progress" state="none">
     Issue #{number} is already being worked on.
 
     Current status: {status}
@@ -240,9 +249,13 @@ At GET, if any `release:*` entry has `status: "executing"` and contains this iss
 
     Options:
     - Resume: `/tiki:execute {number}`
-    - Start over: `/tiki:yolo {number} --force`
+    - Start over: `/tiki:yolo {number} --force` (re-runs from REVIEW; `executing → reviewing` is legal)
   </error>
   <error type="pipeline-paused">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} {STEP} --outcome pause --reason "{reason}"
+    ```
+
     YOLO pipeline paused at {step}:
     {reason}
 
