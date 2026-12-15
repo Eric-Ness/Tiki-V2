@@ -171,6 +171,18 @@ export async function checkReleaseReadiness(tikiPath, version) {
     warnings.push(`reconcile drift check skipped: ${e.message}`);
   }
 
+  // 7. Framework invariants (eval suite answer key): the shipped artifacts
+  // must be consistent (no stale active plan or def, no ghost changelog, no
+  // auto criterion shipped without passing evidence, history complete).
+  try {
+    const inv = await import(pathToFileURL(resolve(root, "packages/framework/scripts/invariants.mjs")).href);
+    for (const v of inv.checkInvariants(tikiPath).violations) {
+      failures.push(`invariant ${v.invariant}: ${v.message}`);
+    }
+  } catch (e) {
+    warnings.push(`invariant check skipped: ${e.message}`);
+  }
+
   return { ok: failures.length === 0, failures, warnings };
 }
 

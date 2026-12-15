@@ -1,0 +1,15 @@
+{
+  "archived-release": [],
+  "closed-in-flight": [],
+  "drift-dropped-transition": ["journal-floor"],
+  "drift-ghost-release": ["changelog-has-def"],
+  "drift-stale-active-def": ["release-def-location"],
+  "drift-stale-active-plan": ["stale-active-plan"],
+  "evidence-criteria": [],
+  "fresh-get": [],
+  "mid-execute": [],
+  "release-children-done": [],
+  "reworked-shipped-issue": [],
+  "shipped-release-child": [],
+  "shipped-standalone": []
+}

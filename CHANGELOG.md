@@ -9,6 +9,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 ## [Unreleased]
 
 ### Added
+- Eval suite (`pnpm evals`, `packages/framework/evals/`): 13 framework invariants (`scripts/invariants.mjs`) checked against every golden fixture and against 8 scenarios that replay past state bugs through the real scripts. Every invariant has a mutation test proving it can fire. `/tiki:version` and the release-readiness gate now run the invariants. It found two problems on day one: desktop Reset is undone by the next reconcile (#320, kept as a known failure) and the reconciler derives EXECUTE from an unaudited plan (#321).
 - Framework-only install without the desktop app: a `.claude-plugin/marketplace.json` at the repo root makes `claude plugin marketplace add Eric-Ness/Tiki-V2` + `claude plugin install tiki@tiki-v2` work (the old README line `/plugin install tiki@Eric-Ness/Tiki-V2` never could: the part after `@` must be a marketplace name).
 - `/tiki:init` (`init-project.mjs`): set up Tiki in the current project from the terminal. Seeds `.tiki/state.json` and `config.json` if absent, appends Tiki's runtime files to `.gitignore`, checks git, the remote and `gh`. Idempotent.
 

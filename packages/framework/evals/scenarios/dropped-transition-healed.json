@@ -1,0 +1,14 @@
+{
+  "id": "dropped-transition-healed",
+  "issue": "#244",
+  "description": "A command started EXECUTE (journal) but its transition was dropped, so state still says REVIEW. The Stop-hook reconciler must heal it forward to the journal floor.",
+  "fixture": "drift-dropped-transition",
+  "steps": [{ "reconcile": {} }],
+  "expect": {
+    "violations": [],
+    "state": [
+      { "path": ["activeWork", "issue:55", "pipelineStep"], "equals": "EXECUTE" },
+      { "path": ["activeWork", "issue:55", "status"], "equals": "executing" }
+    ]
+  }
+}

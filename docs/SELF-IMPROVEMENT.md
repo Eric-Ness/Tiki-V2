@@ -253,6 +253,8 @@ Location: `packages/framework/evals/` (new).
   in the issue audit. New rule: **a bug report about state/sync is not closed until it
   has an eval case.** That is the source's "every letdown is a new row".
 
+**B1 as built:** `scripts/invariants.mjs` holds 13 invariants (step vs plan and journal, audit gate, phase totals, completed entries, parent releases, stale active plans and defs, ghost changelogs, release history, evidence for `auto` criteria, red before green). `evals/run-evals.mjs` runs three tiers: the static guard tests, every golden fixture against `evals/golden.json`, and `evals/scenarios/*.json` replayed through the real scripts with GitHub and git injected. Unfixed bugs stay in as `knownFailure` cases. `/tiki:version` and the release-readiness gate run the invariants; `invariants.mjs --record` writes `invariant-violation` findings, which is most of B2 except running it from the `Stop` hook.
+
 **B2. The verifier = a trace auditor, read-only.**
 `packages/framework/scripts/audit-trace.mjs` (new): reads `state.json`, `journal.ndjson`, plans,
 releases, `git log`, and (optionally, cached) GitHub issue state, evaluates every
@@ -340,7 +342,7 @@ is what has been missing each time a desync was "fixed" and came back.
 | 3 | A2 RED phase + `red-check` (**done, #314**) | 2 | M | TDD becomes observable |
 | 4 | A3 locked answer-key hook (**done, #314**) | 3 | S | Removes test-gaming path |
 | 5 | A6 SHIP gate on evidence (**done, #314**) | 2 | S | No unverified ships |
-| 6 | B1 eval suite (consolidate guard tests + drift fixtures + invariants) | 1 | M | Regression net for command edits |
+| 6 | B1 eval suite (consolidate guard tests + drift fixtures + invariants) (**done**: `packages/framework/evals/`, 13 invariants, 8 scenarios) | 1 | M | Regression net for command edits |
 | 7 | A4.2 judgment verifier sub-agent + A5 coach-style heal | 2 | M | Independent grading for non-mechanical criteria |
 | 8 | B3 `/tiki:improve` coach (static + scenario scoring) | 1, 6 | L | Level-2 self-improvement |
 | 9 | B4.3 live replay harness | 8 | L | Measured improvement of LLM behaviour |

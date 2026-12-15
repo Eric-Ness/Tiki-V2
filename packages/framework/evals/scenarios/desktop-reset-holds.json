@@ -1,0 +1,18 @@
+{
+  "id": "desktop-reset-holds",
+  "issue": "#320",
+  "knownFailure": "#320",
+  "description": "Desktop Reset (EXECUTE back to pending/GET) must survive the next reconcile. Today the plan and the journal still say EXECUTE, so the reconciler pushes the issue straight back.",
+  "fixture": "mid-execute",
+  "steps": [
+    { "desktop": "reset", "workId": "issue:42" },
+    { "reconcile": {} }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [
+      { "path": ["activeWork", "issue:42", "pipelineStep"], "equals": "GET" },
+      { "path": ["activeWork", "issue:42", "status"], "equals": "pending" }
+    ]
+  }
+}
