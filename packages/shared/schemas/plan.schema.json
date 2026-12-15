@@ -102,6 +102,28 @@
     "notes": {
       "type": "string",
       "description": "Additional planning notes or context"
+    },
+    "lockedFiles": {
+      "type": "array",
+      "description": "Repo-relative test files written by the test-first phase. While the issue is at EXECUTE the PreToolUse lock hook (lock-hook.mjs) blocks Edit/Write to them. Set by plan.mjs red-check; removed one at a time by plan.mjs unlock.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "unlocks": {
+      "type": "array",
+      "description": "Audit trail of locked files the user unlocked during EXECUTE (plan.mjs unlock)",
+      "items": {
+        "$ref": "#/$defs/unlockRecord"
+      }
+    },
+    "tddWarnings": {
+      "type": "array",
+      "description": "Warnings from the last plan.mjs red-check run (e.g. a check that already passed before implementation under tdd: preferred)",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "$defs": {
@@ -142,6 +164,130 @@
           "type": "string",
           "format": "date-time",
           "description": "When this criterion was verified"
+        },
+        "kind": {
+          "$ref": "#/$defs/criterionKind"
+        },
+        "check": {
+          "$ref": "#/$defs/criterionCheck"
+        },
+        "evidence": {
+          "$ref": "#/$defs/criterionEvidence"
+        },
+        "redEvidence": {
+          "$ref": "#/$defs/criterionEvidence"
+        }
+      }
+    },
+    "criterionKind": {
+      "type": "string",
+      "enum": ["auto", "manual"],
+      "description": "auto = proven by running check; manual = needs a human mark (plan.mjs verify-manual). A criterion without kind predates #314 and is treated as manual."
+    },
+    "criterionCheck": {
+      "type": "object",
+      "description": "Executable check for an auto criterion. Passes when command exits 0 AND its combined stdout+stderr matches expect. Runs a plan-authored shell command.",
+      "required": ["command", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Shell command, run from the repository root"
+        },
+        "expect": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A /regex/flags literal, or else a plain substring, matched against the combined output"
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-check timeout (default workflow.verification.checkTimeoutSeconds, 120)"
+        }
+      }
+    },
+    "criterionEvidence": {
+      "type": "object",
+      "description": "Stored proof for a criterion: a check run (plan.mjs verify-criteria --run / red-check) or a manual mark (plan.mjs verify-manual)",
+      "required": ["method", "passed", "ts"],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["check", "manual"],
+          "description": "check = a run of the criterion's check; manual = a human confirmation"
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "check: exit 0 and expect matched; manual: confirmed"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the evidence was recorded"
+        },
+        "command": {
+          "type": "string",
+          "description": "The command that ran (evidence for a different command does not count)"
+        },
+        "exitCode": {
+          "type": "integer",
+          "description": "Exit code (-1 when the process was killed or did not start)"
+        },
+        "matched": {
+          "type": "boolean",
+          "description": "Whether expect matched the combined output"
+        },
+        "timedOut": {
+          "type": "boolean",
+          "description": "True when the check hit its timeout or output cap"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock run time"
+        },
+        "outputHash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "sha256 of the combined output (ANSI codes stripped)"
+        },
+        "tail": {
+          "type": "string",
+          "description": "Last lines of the combined output (at most 2000 characters)"
+        },
+        "commit": {
+          "type": "string",
+          "description": "git HEAD when the check ran"
+        },
+        "by": {
+          "type": "string",
+          "description": "manual: who confirmed the criterion"
+        },
+        "note": {
+          "type": "string",
+          "description": "manual: what was checked"
+        }
+      }
+    },
+    "unlockRecord": {
+      "type": "object",
+      "description": "One explicit unlock of a locked test file",
+      "required": ["file", "reason", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
         }
       }
     },
@@ -211,6 +357,10 @@
         "summary": {
           "type": "string",
           "description": "Summary of what was accomplished (filled after completion)"
+        },
+        "testFirst": {
+          "type": "boolean",
+          "description": "The 'phase 0' convention: this phase only writes the failing checks. Its files become lockedFiles when plan.mjs red-check passes."
         },
         "error": {
           "type": "object",

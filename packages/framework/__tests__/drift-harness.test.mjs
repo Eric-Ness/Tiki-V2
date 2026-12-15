@@ -41,7 +41,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readJournalEntries, journalFloor } from "../scripts/state.mjs";
+import { readJournalEntries, journalFloor, criterionKind, evidenceProves } from "../scripts/state.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = path.join(__dirname, "..", "scripts");
@@ -63,6 +63,7 @@ const FIXTURE_NAMES = [
   "drift-stale-active-plan",
   "drift-stale-active-def",
   "drift-ghost-release",
+  "evidence-criteria",
 ];
 
 const tempDirs = [];
@@ -227,13 +228,17 @@ function collectPlanMismatches(expectedIssue, tikiPath, issueNumber) {
     );
   }
 
-  // Coverage-derived verification (the shared rule plan.mjs verify-criteria
-  // ports): verified iff coverage non-empty AND every covering phase completed.
+  // The checklist rule the desktop shows (#314): a criterion with a kind, or
+  // with stored evidence, is verified only by evidence that proves it
+  // (evidenceProves, the rule plan.mjs verify-criteria writes). A legacy
+  // criterion (no kind, no evidence) keeps the pre-#314 display rule:
+  // coverage non-empty AND every covering phase completed.
   if (expectedIssue.criteria) {
     const statusByNumber = new Map((plan.phases || []).map((p) => [p.number, p.status]));
     const coverage = plan.coverageMatrix || {};
     const verifiedIds = (plan.successCriteria || [])
       .filter((c) => {
+        if (criterionKind(c) !== "legacy" || c.evidence) return evidenceProves(c);
         const covering = coverage[c.id] || [];
         return covering.length > 0 && covering.every((n) => statusByNumber.get(n) === "completed");
       })
@@ -507,4 +512,34 @@ test("SC5: mutated mid-execute copy fails the framework checkers", () => {
     mismatches.some((m) => m.includes("verified criteria")),
     "derived-criteria checker must fire (SC1 loses its completed covering phase)"
   );
+});
+
+// ---------------------------------------------------------------------------
+// #314: the evidence-criteria fixture through the real scripts. On a copy:
+// the SHIP gate refuses it (SC2's last check failed), and verify-criteria's
+// evidence-only recompute keeps SC2 unverified although its phases completed.
+// ---------------------------------------------------------------------------
+
+test("evidence-criteria: ship-check and ship-finalize refuse; verify-criteria keeps SC2 unverified", () => {
+  const tiki = copyFixture("evidence-criteria");
+  const PLAN_SHIM = path.resolve(__dirname, "..", "scripts", "plan.mjs");
+  const STATE_SHIM = path.resolve(__dirname, "..", "scripts", "state.mjs");
+  const run = (shim, args) =>
+    spawnSync(process.execPath, [shim, ...args, "--tiki-path", tiki], { cwd: path.dirname(tiki), encoding: "utf-8" });
+
+  const gate = run(PLAN_SHIM, ["ship-check", "43"]);
+  assert.equal(gate.status, 1, gate.stdout + gate.stderr);
+  const out = JSON.parse(gate.stdout);
+  assert.deepEqual(out.problems, ["SC2: last check run failed (exit 1, expect not matched)"]);
+  assert.ok(out.warnings.some((w) => w.startsWith("SC5:")), out.warnings.join("\n"));
+
+  const fin = run(STATE_SHIM, ["ship-finalize", "issue:43"]);
+  assert.equal(fin.status, 1);
+  assert.match(fin.stdout, /TIKI-STATE: REJECTED issue:43 .*ship gate: SC2/);
+
+  const vc = run(PLAN_SHIM, ["verify-criteria", "43"]);
+  assert.equal(vc.status, 0, vc.stderr);
+  // The stored flag is evidence-only, so the legacy SC4 is NOT written verified
+  // (the desktop still DISPLAYS it with the legacy phase rule).
+  assert.deepEqual(JSON.parse(vc.stdout).verified, ["SC1", "SC3"]);
 });

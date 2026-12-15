@@ -16,6 +16,7 @@ import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./DetailPanel.css";
 import { tikiPathFor } from "../../utils/tikiPath";
+import type { PlanCriterionLike } from "../../utils/criteriaVerification";
 
 // WorkContext is the shared-derived desktop view model (#237). IssueDetail only
 // reads fields common to both union members (status / pipelineStep / phase /
@@ -34,10 +35,9 @@ interface PlanPhase {
   dependencies?: number[] | null;
 }
 
-interface PlanSuccessCriterion {
-  id: string;
-  category?: string;
-  description: string;
+interface PlanSuccessCriterion extends PlanCriterionLike {
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 interface TikiPlan {
@@ -185,6 +185,9 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
       issue: plan.issue ?? { number: issue.number, title: issue.title },
       createdAt: plan.createdAt ?? new Date().toISOString(),
       successCriteria: (plan.successCriteria ?? []).map((sc) => ({
+        // Keep #314 fields (kind, check, evidence, redEvidence, verified) so
+        // the checklist can show evidence and a PlanEditor save keeps them.
+        ...sc,
         id: sc.id,
         category: sc.category ?? "",
         description: sc.description,

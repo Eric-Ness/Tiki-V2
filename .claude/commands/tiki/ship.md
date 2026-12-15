@@ -18,7 +18,38 @@ Finalize an issue by committing changes, pushing to remote, and closing the GitH
     - Build succeeds
     - No uncommitted changes from unrelated work
   </step>
-  <step>Run the full test suite (see `<pre-ship-tests>` block) before committing. Halt and prompt the user if tests fail.</step>
+  <step>**SHIP gate (#314):** confirm the manual criteria with the user, then run `plan.mjs ship-check` (see `<ship-gate>`). If it refuses, record the pause and stop: do not commit.</step>
+  <step>Run the full test suite (see `<ship-gate>
+## SHIP gate: evidence, not reports (#314)
+
+**1. Manual criteria.** For each `manual` or legacy (no `kind`) criterion that is not `verified`, ask the user with `AskUserQuestion` whether it holds (say what to look at). For each one they confirm:
+
+```bash
+node .claude/tiki/scripts/plan.mjs verify-manual {number} {SC id} --by user --note "{what they checked}"
+```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
+
+A criterion the user does not confirm is not marked; name it as a follow-up in the ship report and the close comment. In a hands-off release run, skip the questions and list the unconfirmed manual criteria as follow-ups.
+
+**2. The gate.** Every `auto` criterion needs passing check evidence (from `plan.mjs verify-criteria {number} --run`) for its current command, newer than its red evidence; under `tdd: required` it also needs failing red evidence.
+
+```bash
+node .claude/tiki/scripts/plan.mjs ship-check {number}
+```
+
+**Stop rule:** if this exits non-zero, the gate refused: do NOT commit and do NOT run `ship-finalize` (it applies the same gate and would refuse too). Record the pause, show the listed problems, and tell the user to run `/tiki:execute {number}` (or `node .claude/tiki/scripts/plan.mjs verify-criteria {number} --run` once the code is fixed):
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "ship gate: criteria lack passing evidence"
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+There is no override flag. A check that is itself wrong is fixed in the plan (re-plan and re-audit), not skipped at SHIP.
+</ship-gate>
+
+<pre-ship-tests>` block) before committing. Halt and prompt the user if tests fail.</step>
   <step>**Fire the `pre-ship` lifecycle hook** before staging/committing (see `<lifecycle-hooks>`). If it BLOCKS (non-zero exit), record the pause with the literal `step ... SHIP --outcome pause` line there and stop — do not commit.</step>
   <step>**Back up state before the teardown:** create a timestamped backup of `state.json` (keep the last 10, delete older ones):
     ```bash
@@ -41,8 +72,8 @@ Before shipping, verify:
 - [ ] No phases in failed state
 
 **Success Criteria Met:**
-- [ ] All success criteria have been addressed
-- [ ] Criteria verification documented in phase summaries
+- [ ] Every `auto` criterion has passing check evidence newer than its red run (`plan.mjs ship-check`, enforced again by `ship-finalize`)
+- [ ] Every `manual` (and legacy) criterion was confirmed by the user, or is carried as a named follow-up
 
 **Code Quality:**
 - [ ] Tests pass (if applicable)
@@ -212,8 +243,8 @@ This issue has been implemented and shipped.
 {List of files created or modified}
 
 ### Verification
-All success criteria verified:
-{List of criteria with check marks}
+{For each criterion: ☑/☐ id, description, and its evidence: "check passed {time}" with the command for auto, "confirmed by {who}" for manual}
+{Unconfirmed manual criteria, if any, as follow-ups}
 
 ---
 *Shipped via Tiki*
@@ -267,7 +298,7 @@ node .claude/tiki/scripts/state.mjs step issue:{number} SHIP
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-**After the pre-ship checks pass and BEFORE `git commit`**, finalize with ONE call. It appends the history record, then removes `issue:{number}` from `activeWork` (a release child stays with `status: "completed"` and its `parentRelease`), then archives the plan to `.tiki/plans/archive/` (in the main repo's `.tiki`, also from a worktree), then journals SHIP `ok`. Re-running it is safe: it only finishes what is missing.
+**After the pre-ship checks pass and BEFORE `git commit`**, finalize with ONE call. It appends the history record, then removes `issue:{number}` from `activeWork` (a release child stays with `status: "completed"` and its `parentRelease`), then archives the plan to `.tiki/plans/archive/` (in the main repo's `.tiki`, also from a worktree), then journals SHIP `ok`. Re-running it is safe: it only finishes what is missing. It applies the SHIP gate first (#314): when an `auto` criterion lacks passing evidence it prints `TIKI-STATE: REJECTED ... ship gate: ...`, writes nothing, and exits 1; then use the `ship-gate` error branch.
 
 ```bash
 node .claude/tiki/scripts/state.mjs ship-finalize issue:{number} --title "{issue title}"
@@ -320,6 +351,15 @@ Write the message (see `<commit-format>`) to a temporary file outside the repo, 
     {list of failed checks}
 
     Please fix these issues before shipping.
+  </error>
+  <error type="ship-gate">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome pause --reason "ship gate: criteria lack passing evidence"
+    ```
+
+    SHIP gate refused issue #{number}: {problems from plan.mjs ship-check}
+
+    Fix the code, then re-run the checks (`/tiki:execute {number}`, or `node .claude/tiki/scripts/plan.mjs verify-criteria {number} --run`) and `/tiki:ship {number}` again.
   </error>
   <error type="tests-failed">
     ```bash

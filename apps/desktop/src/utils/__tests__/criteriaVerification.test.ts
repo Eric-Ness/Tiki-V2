@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   deriveCriteriaChecklist,
   criteriaChecklistProgress,
+  evidenceSummary,
+  evidenceProves,
   type ChecklistPlanLike,
 } from "../criteriaVerification";
 
@@ -105,5 +107,87 @@ describe("criteriaChecklistProgress", () => {
 
   it("returns 0/0 for null", () => {
     expect(criteriaChecklistProgress(null)).toEqual({ verified: 0, total: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #314: executable criteria. Evidence, not phase completion, decides kind'd
+// criteria; legacy criteria keep the phase rule above.
+// ---------------------------------------------------------------------------
+
+describe("deriveCriteriaChecklist with evidence (#314)", () => {
+  const CHECK = { command: "pnpm vitest run widget", expect: "passed" };
+  const NOW = Date.parse("2026-12-15T12:00:00Z");
+  const plan = mkPlan({
+    successCriteria: [
+      // auto, passing evidence newer than red
+      {
+        id: "SC1", description: "a", kind: "auto", check: CHECK,
+        redEvidence: { method: "check", passed: false, ts: "2026-12-15T10:00:00Z", tail: "1 failed" },
+        evidence: { method: "check", passed: true, ts: "2026-12-15T11:55:00Z", exitCode: 0, tail: "1 passed" },
+      },
+      // auto, covering phase completed, but the check failed
+      {
+        id: "SC2", description: "b", kind: "auto", check: CHECK,
+        evidence: { method: "check", passed: false, ts: "2026-12-15T11:00:00Z", exitCode: 1, tail: "boom" },
+      },
+      // manual, confirmed, phase still pending
+      { id: "SC3", description: "c", kind: "manual", evidence: { method: "manual", passed: true, ts: "2026-12-14T12:00:00Z", by: "eric" } },
+      // legacy: phase rule, unchanged
+      { id: "SC4", description: "d" },
+      // auto, never run
+      { id: "SC5", description: "e", kind: "auto", check: CHECK },
+      // auto, passing evidence OLDER than red (stale)
+      {
+        id: "SC6", description: "f", kind: "auto", check: CHECK,
+        redEvidence: { method: "check", passed: false, ts: "2026-12-15T11:00:00Z" },
+        evidence: { method: "check", passed: true, ts: "2026-12-15T10:00:00Z" },
+      },
+      // manual, not confirmed
+      { id: "SC7", description: "g", kind: "manual" },
+    ],
+    phases: [
+      { number: 1, status: "completed" },
+      { number: 2, status: "pending" },
+    ],
+    coverageMatrix: { SC1: [2], SC2: [1], SC3: [2], SC4: [1], SC5: [1], SC6: [1], SC7: [1] },
+  });
+  const rows = deriveCriteriaChecklist(plan);
+  const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+
+  it("verifies only from evidence for kind'd criteria; legacy keeps the phase rule", () => {
+    expect(rows.filter((r) => r.verified).map((r) => r.id)).toEqual(["SC1", "SC3", "SC4"]);
+    expect(byId.SC1.source).toBe("evidence");
+    expect(byId.SC4.source).toBe("phases");
+    expect(byId.SC4.kind).toBe("legacy");
+    expect(criteriaChecklistProgress(plan)).toEqual({ verified: 3, total: 7 });
+  });
+
+  it("summarizes each row's evidence for the chip", () => {
+    expect(evidenceSummary(byId.SC1, NOW)).toBe("passed 5m ago");
+    expect(evidenceSummary(byId.SC2, NOW)).toBe("failed 1h ago (exit 1)");
+    expect(evidenceSummary(byId.SC3, NOW)).toBe("confirmed by eric 1d ago");
+    expect(evidenceSummary(byId.SC4, NOW)).toBeNull();
+    expect(evidenceSummary(byId.SC5, NOW)).toBe("check not run");
+    expect(evidenceSummary(byId.SC6, NOW)).toBe("passed 2h ago, but stale");
+    expect(evidenceSummary(byId.SC7, NOW)).toBe("needs manual check");
+  });
+
+  it("a legacy criterion with a manual mark is verified by it even when its phases are pending", () => {
+    const rows2 = deriveCriteriaChecklist(
+      mkPlan({
+        successCriteria: [{ id: "SC1", description: "x", evidence: { method: "manual", passed: true, ts: "2026-12-14T00:00:00Z", by: "u" } }],
+        phases: [{ number: 1, status: "pending" }],
+        coverageMatrix: { SC1: [1] },
+      }),
+    );
+    expect(rows2[0].verified).toBe(true);
+    expect(rows2[0].source).toBe("evidence");
+  });
+
+  it("evidenceProves mirrors the shared rule", () => {
+    expect(evidenceProves({ id: "SC1", description: "", kind: "auto", check: CHECK, evidence: { method: "manual", passed: true, ts: "2026-12-14T00:00:00Z" } })).toBe(false);
+    expect(evidenceProves({ id: "SC1", description: "", kind: "auto", check: CHECK, evidence: { method: "check", passed: true, ts: "2026-12-14T00:00:00Z", command: "other" } })).toBe(false);
+    expect(evidenceProves({ id: "SC1", description: "", kind: "auto", check: CHECK, evidence: { method: "check", passed: true, ts: "2026-12-14T00:00:00Z", command: CHECK.command } })).toBe(true);
   });
 });

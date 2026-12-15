@@ -49,6 +49,29 @@ export interface ParallelConfig {
   enabled?: boolean;
 }
 
+/** Test-first policy for `plan.mjs red-check` (#314) */
+export type TddMode =
+  | 'required'
+  | 'preferred'
+  | 'off';
+
+/** Executable success criteria and test-first evidence (#314) */
+export interface VerificationConfig {
+  /**
+   * Test-first policy (default 'preferred'). required: a check that already
+   * passes before implementation fails red-check, and SHIP needs red evidence
+   * for every auto criterion. preferred: recorded as a plan warning. off:
+   * red-check is skipped.
+   */
+  tdd?: TddMode;
+  /** Timeout per check run (default 120) */
+  checkTimeoutSeconds?: number;
+  /** Output cap per check run; exceeding it fails the check (default 16 MiB) */
+  maxOutputBytes?: number;
+  /** Shell that runs checks (default: Git Bash on Windows when found, else the platform shell) */
+  shell?: string;
+}
+
 /** Workflow behavior for the GET -> SHIP pipeline */
 export interface WorkflowConfig {
   /** Test-running behavior */
@@ -57,6 +80,8 @@ export interface WorkflowConfig {
   autoHeal?: AutoHealConfig;
   /** Parallel execution configuration */
   parallel?: ParallelConfig;
+  /** Executable success criteria / test-first evidence */
+  verification?: VerificationConfig;
 }
 
 /** Changelog generation customization (RELEASE) */
@@ -103,6 +128,11 @@ export const CONFIG_DEFAULTS = {
     },
     parallel: {
       enabled: true,
+    },
+    verification: {
+      tdd: 'preferred' as TddMode,
+      checkTimeoutSeconds: 120,
+      maxOutputBytes: 16 * 1024 * 1024,
     },
   },
   backupRetention: 10,

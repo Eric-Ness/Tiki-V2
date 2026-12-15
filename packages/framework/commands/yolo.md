@@ -44,11 +44,13 @@ YOLO mode is designed for well-defined issues where you trust the automated work
 <pause-conditions>
 YOLO mode will pause and ask for input when:
 
-1. **Audit fails** - Plan has blocking issues
-2. **Phase fails** - Verification didn't pass
-3. **Tests fail** - Before shipping
-4. **Push fails** - Git issues
-5. **Ambiguous requirements** - Can't derive clear success criteria
+1. **Audit fails** - Plan has blocking issues (including an `auto` criterion without a check, #314)
+2. **Red check fails** - `plan.mjs red-check` found a check that already passes before implementation under `tdd: required` (see `execute.md` `<test-first>`)
+3. **Phase fails** - Verification didn't pass
+4. **Tests fail** - Before shipping
+5. **Ship gate refuses** - An `auto` criterion has no passing evidence newer than its red run (`plan.mjs ship-check`)
+6. **Push fails** - Git issues
+7. **Ambiguous requirements** - Can't derive clear success criteria
 
 **Every pause is recorded before you stop.** Run the literal line for the step you are on (`{STEP}` is GET, REVIEW, PLAN, AUDIT, EXECUTE or SHIP); use `--outcome fail` instead when the step itself failed (a phase failed verification after auto-heal, or the push failed):
 

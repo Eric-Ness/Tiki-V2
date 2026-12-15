@@ -18,11 +18,20 @@ import { CSS } from "@dnd-kit/utilities";
 import { useProjectsStore } from "../../stores";
 import "./PlanEditor.css";
 import { tikiPathFor } from "../../utils/tikiPath";
+import type { ChecklistEvidence } from "../../utils/criteriaVerification";
 
 export interface EditorSuccessCriterion {
   id: string;
   category: string;
   description: string;
+  // #314 executable-criteria fields. Carried through untouched so a save
+  // from the editor never strips a check or its evidence.
+  kind?: string | null;
+  check?: { command: string; expect?: string; timeoutSeconds?: number } | null;
+  evidence?: ChecklistEvidence | null;
+  redEvidence?: ChecklistEvidence | null;
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 export interface EditorPhase {

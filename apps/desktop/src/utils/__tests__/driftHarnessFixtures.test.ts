@@ -161,6 +161,7 @@ it('fixture set is complete (all canonical workspaces present)', () => {
       'drift-ghost-release',
       'drift-stale-active-def',
       'drift-stale-active-plan',
+      'evidence-criteria',
       'fresh-get',
       'mid-execute',
       'reworked-shipped-issue',

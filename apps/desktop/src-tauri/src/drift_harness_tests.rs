@@ -33,7 +33,7 @@ use crate::commands::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const FIXTURE_NAMES: [&str; 11] = [
+const FIXTURE_NAMES: [&str; 12] = [
     "fresh-get",
     "mid-execute",
     "closed-in-flight",
@@ -45,6 +45,7 @@ const FIXTURE_NAMES: [&str; 11] = [
     "drift-stale-active-plan",
     "drift-stale-active-def",
     "drift-ghost-release",
+    "evidence-criteria",
 ];
 
 fn fixtures_root() -> PathBuf {

@@ -118,15 +118,17 @@ test('install reports, but never deletes, an orphaned .tiki/state/current.json',
   assert.ok(lines.some((l) => l.includes('.tiki/state/current.json')), 'install must warn about it');
 });
 
-test('install is idempotent and registers all three hooks', async () => {
+test('install is idempotent and registers every Tiki hook (with its matcher)', async () => {
   const project = await tmpProject();
   install(project);
   install(project);
   const settings = JSON.parse(fs.readFileSync(path.join(project, '.claude', 'settings.json'), 'utf8'));
-  for (const [event, { cmd }] of Object.entries(HOOK_COMMANDS)) {
+  assert.deepEqual(Object.keys(HOOK_COMMANDS).sort(), ['PreToolUse', 'Stop', 'SubagentStop', 'UserPromptSubmit']);
+  for (const [event, { cmd, matcher }] of Object.entries(HOOK_COMMANDS)) {
     const groups = settings.hooks[event];
     assert.equal(groups.length, 1, `${event} must have exactly one Tiki group`);
     assert.equal(groups[0].hooks[0].command, cmd);
+    assert.equal(groups[0].matcher, matcher, `${event} matcher`);
   }
 });
 
@@ -184,8 +186,9 @@ test('this repo has no legacy command files installed', () => {
 
 test('HOOK_COMMANDS match the repo .claude/settings.json (the desktop installer pins the same file)', () => {
   const settings = JSON.parse(fs.readFileSync(path.join(ROOT, '.claude', 'settings.json'), 'utf8'));
-  for (const [event, { cmd }] of Object.entries(HOOK_COMMANDS)) {
-    const cmds = (settings.hooks?.[event] ?? []).flatMap((g) => g.hooks ?? []).map((h) => h.command);
-    assert.ok(cmds.includes(cmd), `${event} must run \`${cmd}\` in .claude/settings.json`);
+  for (const [event, { cmd, matcher }] of Object.entries(HOOK_COMMANDS)) {
+    const group = (settings.hooks?.[event] ?? []).find((g) => (g.hooks ?? []).some((h) => h.command === cmd));
+    assert.ok(group, `${event} must run \`${cmd}\` in .claude/settings.json`);
+    assert.equal(group.matcher, matcher, `${event} matcher in .claude/settings.json`);
   }
 });

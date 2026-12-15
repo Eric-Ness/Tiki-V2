@@ -68,6 +68,13 @@ For each requirement, derive a testable criterion:
 - Documentation: "{Feature} is documented in {location}"
 
 Prefix each with an ID: SC1, SC2, SC3, etc.
+
+**Make criteria executable (#314).** A criterion is graded by a check, not by the agent that did the work. For each one decide its `kind`:
+
+- `auto` (the default; prefer it): a shell command whose output proves the criterion. Propose `check: { command, expect }`. The check passes when `command` exits 0 AND its combined stdout+stderr contains `expect` (a plain substring, or a `/regex/flags` literal). Name the test that WILL prove it, even if it does not exist yet: it must FAIL on today's code (the red check runs before implementation) and pass once the issue is done. Good checks are narrow: `pnpm -C apps/desktop vitest run releaseBadge` expecting `/1 passed/`, a `node --test` file expecting `# fail 0`, or a `grep -c` that must print `0` for a bug class. Avoid checks that pass on any tree (`true`, a whole suite that already passes, a bare build).
+- `manual`: only when no script can decide it (visual layout, wording, a judgment call). Say what a person must look at. SHIP asks the user to confirm it.
+
+Checks run plan-authored shell commands from the repository root, so keep them read-only (tests, greps, builds): never a command that writes, deploys or pushes.
 </success-criteria-extraction>
 
 <output>
@@ -80,11 +87,11 @@ Prefix each with an ID: SC1, SC2, SC3, etc.
 {Bulleted list of what must be built or changed}
 
 ### Success Criteria
-| ID | Category | Criterion |
-|----|----------|-----------|
-| SC1 | {category} | {What needs to be true} |
-| SC2 | {category} | {What needs to be true} |
-| ... | ... | ... |
+| ID | Category | Criterion | Kind | Check (auto) |
+|----|----------|-----------|------|--------------|
+| SC1 | {category} | {What needs to be true} | auto | `{command}` expects `{expect}` |
+| SC2 | {category} | {What needs to be true} | manual | {what a person checks} |
+| ... | ... | ... | ... | ... |
 
 ### Technical Scope
 **Files likely affected:**

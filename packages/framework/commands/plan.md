@@ -26,6 +26,8 @@ Break a GitHub issue into a sequence of executable phases. Each phase should be 
     - Which success criteria it addresses
     - Dependencies on other phases (if any)
   </step>
+  <step>Give every success criterion a `kind`, and every `auto` criterion a `check: { command, expect }` (see `<executable-criteria>`). AUDIT fails a plan whose auto criterion has no check.</step>
+  <step>Make the first phase the test-first phase (`testFirst: true`) that writes the failing checks (see `<test-first>`), unless no criterion is `auto`</step>
   <step>Build a coverage matrix ensuring all success criteria are addressed</step>
   <step>Save the plan with `plan.mjs write` (see `<plan-file-write>`). Never create the plan file with the Write tool: from a release-wave worktree a relative path misses the main repo's `.tiki`.</step>
   <step>Present the plan summary and ask for approval</step>
@@ -63,7 +65,8 @@ If no relevant docs are found, proceed without a Research Context block (do not 
 - Tests should pass after each phase (if applicable)
 
 **Phase Ordering:**
-- Foundation first: types, interfaces, schemas
+- Test-first: phase 1 writes the failing checks (`<test-first>`)
+- Foundation next: types, interfaces, schemas
 - Core logic second: main functionality
 - Integration third: connecting pieces
 - Polish last: error handling, edge cases, docs
@@ -73,6 +76,36 @@ If no relevant docs are found, proceed without a Research Context block (do not 
 - Prefer automated verification (tests, type checks, builds)
 - Manual verification only when necessary
 </planning-principles>
+
+<executable-criteria>
+## Executable success criteria (#314)
+
+A criterion is proven by running a check, never by a phase reporting it finished. Carry REVIEW's criteria into the plan with these fields:
+
+- `kind: "auto"` + `check: { "command": "...", "expect": "..." }`. The check passes when `command` exits 0 AND its combined stdout+stderr contains `expect` (a plain substring, or a `/regex/flags` literal such as `/Tests\s+3 passed/`). Optional `timeoutSeconds` (default 120). The command runs from the repository root in a shell (Git Bash on Windows), so write bash syntax and keep it read-only: tests, greps, builds.
+- `kind: "manual"` only for what no script can decide (visual, wording, judgment). SHIP asks the user to confirm it.
+
+Rules that scripts enforce:
+- AUDIT (`plan.mjs audit-check`, and the `AUDIT --outcome ok` step call) fails a plan with an `auto` criterion without `check.command` and `check.expect`, or whose `expect` regex does not compile.
+- `plan.mjs red-check` runs every check BEFORE implementation; each must fail then (a check that already passes proves nothing).
+- `plan.mjs verify-criteria --run` runs them after implementation and is the only thing that marks an auto criterion verified.
+- SHIP refuses unless every auto criterion has passing evidence newer than its red run.
+
+A criterion without `kind` is a legacy (pre-#314) criterion: it still loads, counts as manual, and AUDIT warns about it.
+</executable-criteria>
+
+<test-first>
+## Phase 0: write failing checks
+
+When any criterion is `auto`, the plan starts with the test-first phase. It is called "phase 0" by convention but numbered `1`, because phase numbers start at 1:
+
+- `"testFirst": true`, title "Write failing checks".
+- It writes ONLY the tests (or fixtures) that the auto checks run, and lists exactly those files in `files`. No implementation.
+- `addressesCriteria` is empty: writing a test does not satisfy a criterion. Later phases implement the change and address the criteria.
+- Its verification: "each auto check fails on the current code" (EXECUTE proves it with `plan.mjs red-check`).
+
+After red-check, the test-first phase's `files` become the plan's `lockedFiles`: while the issue is at EXECUTE, a `PreToolUse` hook blocks Edit/Write to them, so no later phase or auto-heal can change the answer key to make it pass. Under `workflow.verification.tdd: "off"` in `.tiki/config.json` (docs-only or config-only projects) the phase and red-check are skipped.
+</test-first>
 
 <phase-template>
 For each phase, capture:
@@ -186,12 +219,33 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
     {
       "id": "SC1",
       "category": "functional",
-      "description": "What must be true for success"
+      "description": "What must be true for success",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop vitest run src/utils/__tests__/widget.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      }
+    },
+    {
+      "id": "SC2",
+      "category": "functional",
+      "description": "The widget looks right in the sidebar",
+      "kind": "manual"
     }
   ],
   "phases": [
     {
       "number": 1,
+      "title": "Write failing checks",
+      "status": "pending",
+      "testFirst": true,
+      "content": "Write the widget test that SC1's check runs. No implementation.",
+      "verification": ["Each auto check fails on the current code (plan.mjs red-check)"],
+      "addressesCriteria": [],
+      "files": ["apps/desktop/src/utils/__tests__/widget.test.ts"]
+    },
+    {
+      "number": 2,
       "title": "Phase title",
       "status": "pending",
       "content": "Detailed instructions for this phase...",
@@ -199,12 +253,14 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
         "Specific check 1",
         "Specific check 2"
       ],
-      "addressesCriteria": ["SC1"],
-      "files": ["path/to/file.ts"]
+      "addressesCriteria": ["SC1", "SC2"],
+      "files": ["path/to/file.ts"],
+      "dependencies": [1]
     }
   ],
   "coverageMatrix": {
-    "SC1": [1, 2]
+    "SC1": [2],
+    "SC2": [2]
   }
 }
 ```
@@ -217,6 +273,8 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
 - Use `verification` as an **array of strings** (NOT a single string)
 - Use `addressesCriteria` (NOT `addresses_criteria`)
 - `category` is one of `functional`, `testing`, `performance`, `security`, `documentation`, `other`
+- `kind` is `auto` or `manual`; an `auto` criterion MUST have `check.command` and `check.expect` (see `<executable-criteria>`)
+- `testFirst: true` marks the phase-0 test-writing phase; never put `evidence`, `redEvidence`, `verified` or `lockedFiles` in a new plan (scripts write them)
 </plan-file-format>
 
 <plan-file-write>

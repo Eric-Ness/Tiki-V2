@@ -10,6 +10,7 @@
  *                                  (command bodies + the hook reference this path)
  *   .claude/settings.json        ← UserPromptSubmit invocation journal + Stop/SubagentStop
  *                                  reconciler hooks (Stop also detects dropped steps, #306)
+ *                                  + PreToolUse test-lock hook (lock-hook.mjs, #314)
  *
  * This is the "desktop / dogfood copy-install" channel. The other channel is the
  * Claude Code plugin (packages/framework/.claude-plugin + hooks/hooks.json), which
@@ -41,8 +42,13 @@ const PLUGIN_JSON = join(__dirname, '.claude-plugin', 'plugin.json');
 // Mirrored by `ensure_reconciler_hook` in apps/desktop/src-tauri/src/commands.rs.
 const RECONCILE_CMD = 'node .claude/tiki/scripts/reconcile-state.mjs --quiet';
 const PROMPT_HOOK_CMD = 'node .claude/tiki/scripts/prompt-hook.mjs';
+// PreToolUse (#314): blocks Edit/Write to an executing issue's locked
+// test-first files. `matcher` limits it to the file-editing tools.
+const LOCK_HOOK_CMD = 'node .claude/tiki/scripts/lock-hook.mjs';
+export const LOCK_HOOK_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit';
 export const HOOK_COMMANDS = {
   UserPromptSubmit: { cmd: PROMPT_HOOK_CMD, marker: 'prompt-hook.mjs' },
+  PreToolUse: { cmd: LOCK_HOOK_CMD, marker: 'lock-hook.mjs', matcher: LOCK_HOOK_MATCHER },
   Stop: { cmd: `${RECONCILE_CMD} --detect-drops`, marker: 'reconcile-state.mjs' },
   SubagentStop: { cmd: RECONCILE_CMD, marker: 'reconcile-state.mjs' },
 };
@@ -55,8 +61,8 @@ export function currentCommandNames() {
 }
 
 /**
- * Ensure the Tiki hooks (UserPromptSubmit invocation journal, Stop drop
- * detection + reconciler, SubagentStop reconciler) exist in settings.json
+ * Ensure the Tiki hooks (UserPromptSubmit invocation journal, PreToolUse test
+ * lock, Stop drop detection + reconciler, SubagentStop reconciler) exist in settings.json
  * without clobbering other settings or other hooks. Idempotent AND
  * migration-aware: any prior hook entry whose command mentions the same script
  * (e.g. an older path or flag set) is removed before the canonical entry is
@@ -74,7 +80,7 @@ export function ensureReconcilerHook(settingsFile) {
   if (typeof settings !== 'object' || settings === null) settings = {};
   settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
 
-  for (const [event, { cmd, marker }] of Object.entries(HOOK_COMMANDS)) {
+  for (const [event, { cmd, marker, matcher }] of Object.entries(HOOK_COMMANDS)) {
     const groups = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
     const cleaned = groups.filter((group) => {
       const inner = group && Array.isArray(group.hooks) ? group.hooks : [];
@@ -82,7 +88,11 @@ export function ensureReconcilerHook(settingsFile) {
         (h) => h && typeof h.command === 'string' && h.command.includes(marker),
       );
     });
-    cleaned.push({ hooks: [{ type: 'command', command: cmd }] });
+    cleaned.push(
+      matcher
+        ? { matcher, hooks: [{ type: 'command', command: cmd }] }
+        : { hooks: [{ type: 'command', command: cmd }] },
+    );
     settings.hooks[event] = cleaned;
   }
 
@@ -130,7 +140,7 @@ export function install(projectRoot, { log = () => {} } = {}) {
   // Register the reconciler hook (the enforcement that keeps pipeline state
   // correct even when an imperative transition is dropped — epic #244).
   ensureReconcilerHook(settingsFile);
-  log(`  Registered Tiki hooks (UserPromptSubmit + Stop + SubagentStop) in ${settingsFile}`);
+  log(`  Registered Tiki hooks (UserPromptSubmit + PreToolUse + Stop + SubagentStop) in ${settingsFile}`);
 
   // Stamp the installed framework version so consumers (desktop app,
   // /tiki:version) can detect when commands are out of date.

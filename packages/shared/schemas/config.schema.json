@@ -19,6 +19,9 @@
         },
         "parallel": {
           "$ref": "#/$defs/parallelConfig"
+        },
+        "verification": {
+          "$ref": "#/$defs/verificationConfig"
         }
       }
     },
@@ -92,6 +95,33 @@
         "enabled": {
           "type": "boolean",
           "description": "Whether independent phases may run in parallel (default true)"
+        }
+      }
+    },
+    "verificationConfig": {
+      "type": "object",
+      "description": "Executable success criteria and test-first evidence (#314): plan.mjs red-check / verify-criteria --run / ship-check",
+      "additionalProperties": false,
+      "properties": {
+        "tdd": {
+          "type": "string",
+          "enum": ["required", "preferred", "off"],
+          "description": "Test-first policy for plan.mjs red-check (default preferred). required: a check that already passes before implementation fails red-check, and SHIP needs red evidence for every auto criterion. preferred: it is recorded as a warning (plan tddWarnings). off: red-check is skipped."
+        },
+        "checkTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Timeout per success-criterion check run (default 120)"
+        },
+        "maxOutputBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "description": "Output cap per check run; exceeding it fails the check (default 16777216)"
+        },
+        "shell": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Shell that runs checks (default: Git Bash on Windows when found, else the platform shell)"
         }
       }
     },

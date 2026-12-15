@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { EditorPlan } from "./PlanEditor";
 import {
   deriveCriteriaChecklist,
+  evidenceSummary,
   type CriterionVerification,
 } from "../../utils/criteriaVerification";
 import "./SuccessCriteriaChecklist.css";
@@ -11,11 +12,13 @@ interface SuccessCriteriaChecklistProps {
 }
 
 /**
- * Live success-criteria checklist. Each row ticks off as the phases that cover
- * the criterion complete. The checked state is derived from phase completion
- * (not the persisted `verified` flag) so it stays correct even before EXECUTE
- * writes verification back to the plan file. Re-renders on the existing plan
- * watcher refresh — the parent re-reads the plan and passes a new `plan` prop.
+ * Live success-criteria checklist. Since #314 an `auto` criterion ticks off
+ * only when its stored check evidence passes, and a `manual` one when someone
+ * confirmed it; each row shows that evidence (passed/failed, when, and the
+ * output tail on hover or expand). Legacy criteria (no `kind`) keep the old
+ * rule: they tick off as the phases that cover them complete. Re-renders on
+ * the plan watcher refresh: the parent re-reads the plan and passes a new
+ * `plan` prop.
  */
 export function SuccessCriteriaChecklist({ plan }: SuccessCriteriaChecklistProps) {
   const rows = useMemo<CriterionVerification[]>(
@@ -26,6 +29,10 @@ export function SuccessCriteriaChecklist({ plan }: SuccessCriteriaChecklistProps
               successCriteria: plan.successCriteria.map((sc) => ({
                 id: sc.id,
                 description: sc.description,
+                kind: sc.kind,
+                check: sc.check,
+                evidence: sc.evidence,
+                redEvidence: sc.redEvidence,
               })),
               phases: plan.phases.map((p) => ({
                 number: p.number,
@@ -85,6 +92,7 @@ export function CriteriaChecklistView({
             </span>
             <span className="criteria-checklist__id">{row.id}</span>
             <span className="criteria-checklist__desc">{row.description}</span>
+            <EvidenceChip row={row} />
             {row.coveringPhases.length > 0 && (
               <span
                 className="criteria-checklist__phases"
@@ -100,5 +108,42 @@ export function CriteriaChecklistView({
         ))}
       </ul>
     </details>
+  );
+}
+
+/**
+ * The evidence for one row: a status chip whose tooltip holds the command and
+ * output tail, plus an expandable copy of the tail. Renders nothing for a
+ * legacy criterion without a manual mark (the old checklist row, unchanged).
+ */
+export function EvidenceChip({ row, now }: { row: CriterionVerification; now?: number }) {
+  const summary = evidenceSummary(row, now);
+  if (summary === null) return null;
+  const ev = row.evidence;
+  const state =
+    row.verified ? "passed" : ev && ev.passed === false ? "failed" : "pending";
+  const tail = ev?.tail ?? (row.verified ? undefined : row.redEvidence?.tail);
+  const titleParts = [
+    row.command ? `$ ${row.command}` : null,
+    ev?.ts ? `at ${ev.ts}` : null,
+    ev?.note ?? null,
+    tail ?? null,
+  ].filter((p): p is string => typeof p === "string" && p !== "");
+  return (
+    <>
+      <span
+        className={`criteria-checklist__evidence-chip criteria-checklist__evidence-chip--${state}`}
+        title={titleParts.join("\n")}
+        data-testid={`evidence-${row.id}`}
+      >
+        {summary}
+      </span>
+      {tail && (
+        <details className="criteria-checklist__evidence-tail">
+          <summary>output</summary>
+          <pre>{tail}</pre>
+        </details>
+      )}
+    </>
   );
 }

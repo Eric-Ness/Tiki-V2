@@ -1,0 +1,40 @@
+{
+  "description": "Executable success criteria (#314) mid-EXECUTE. Phases 1-3 completed (phase 1 is the test-first phase), phase 4 executing. Verification comes from stored evidence, never phase completion: SC1 (auto) has passing check evidence newer than its red run; SC2 (auto) is fully covered by completed phases but its last check FAILED, so it stays unverified; SC3 (manual) is confirmed by the user although its phase is still executing; SC4 has no kind (legacy) and keeps the old phase-coverage display rule; SC5 (manual) is unconfirmed. The SHIP gate refuses this plan (SC2).",
+  "state": {
+    "activeWork": {
+      "issue:43": {
+        "status": "executing",
+        "pipelineStep": "EXECUTE",
+        "phase": { "current": 4, "total": 4, "status": "executing" }
+      }
+    },
+    "historyIssuesInclude": [],
+    "journalFloor": { "issue:43": "EXECUTE" }
+  },
+  "issues": {
+    "43": {
+      "githubState": { "state": "open" },
+      "display": {
+        "column": "execute",
+        "label": "Executing",
+        "pipelineState": "active",
+        "badge": "Open"
+      },
+      "kanban": { "toExecute": "reorder", "toShipping": "dispatch-ship" },
+      "planLocation": "active",
+      "planPhaseStatuses": ["completed", "completed", "completed", "executing"],
+      "phaseProgress": { "current": 3, "total": 4 },
+      "criteria": { "verifiedIds": ["SC1", "SC3", "SC4"], "unverifiedIds": ["SC2", "SC5"] }
+    }
+  },
+  "releases": [],
+  "doctor": {
+    "stateValid": true,
+    "activeWorkCount": 1,
+    "releaseChecks": [],
+    "recentReleasesMissingJson": [],
+    "staleActivePlans": [],
+    "unverifiedShippedCriteria": [],
+    "summary": { "status": "healthy", "actions": [] }
+  }
+}
