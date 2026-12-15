@@ -77,6 +77,7 @@ for (const c of fixtures.cases) {
       );
     }
     if (t.parentRelease) args.push("--parent-release", t.parentRelease);
+    if (t.reopen) args.push("--reopen");
 
     const res = runShim(tiki, args);
     assert.equal(res.status, 0, `state.mjs transition failed: ${res.stderr || res.stdout}`);

@@ -22,8 +22,8 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { WorkStatus } from '../types/state.js';
-import { VALID_TRANSITIONS } from '../types/transitions.js';
+import type { PipelineStep, WorkStatus } from '../types/state.js';
+import { VALID_TRANSITIONS, REOPEN_FROM, STEP_STATUSES } from '../types/transitions.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..', '..', '..');
@@ -93,7 +93,11 @@ function parseRustImpl(): Record<WorkStatus, Set<WorkStatus>> {
   if (idx < 0) {
     throw new Error('could not locate "match (from, to) {" in state_transition.rs');
   }
-  const body = src.slice(idx);
+  // Stop at the end of is_legal_transition so later functions (requires_reopen,
+  // step_allows_status) and the test module are not parsed as table arms.
+  const rest = src.slice(idx);
+  const fnEnd = rest.search(/\r?\n\}\r?\n/);
+  const body = fnEnd >= 0 ? rest.slice(0, fnEnd) : rest;
 
   const table: Record<WorkStatus, Set<WorkStatus>> = emptyTable();
   // Each true-arm: `( From , To ) | ( From , To ) | ... => true,`
@@ -152,17 +156,121 @@ describe('three-way transition table parity', () => {
     });
   });
 
-  it('parser sanity — JS shim has at least one entry for every non-terminal status', () => {
+  it('parser sanity — JS shim has at least one entry for every status', () => {
     for (const from of ALL_STATUSES) {
-      if (from === 'completed') continue; // terminal, empty by design
       expect(js[from].size, `js[${from}].size`).toBeGreaterThan(0);
     }
   });
 
-  it('parser sanity — Rust impl has at least one entry for every non-terminal status', () => {
+  it('parser sanity — Rust impl has at least one entry for every status', () => {
     for (const from of ALL_STATUSES) {
-      if (from === 'completed') continue;
       expect(rust[from].size, `rust[${from}].size`).toBeGreaterThan(0);
     }
+  });
+
+  // #305: the new edges must be present in all three implementations.
+  const NEW_EDGES_305: Array<[WorkStatus, WorkStatus]> = [
+    ['shipping', 'paused'],
+    ['failed', 'shipping'],
+    ['failed', 'completed'],
+    ['executing', 'planning'],
+    ['executing', 'reviewing'],
+    ['executing', 'pending'], // desktop Reset (user decision)
+    ['planning', 'reviewing'],
+    ['completed', 'pending'],
+  ];
+  it('shipping -> pending stays refused in all three implementations', () => {
+    expect(VALID_TRANSITIONS.shipping.has('pending')).toBe(false);
+    expect(js.shipping.has('pending')).toBe(false);
+    expect(rust.shipping.has('pending')).toBe(false);
+  });
+  it.each(NEW_EDGES_305)('#305 edge %s -> %s exists in TS, JS shim and Rust', (from, to) => {
+    expect(VALID_TRANSITIONS[from].has(to)).toBe(true);
+    expect(js[from].has(to)).toBe(true);
+    expect(rust[from].has(to)).toBe(true);
+  });
+});
+
+/**
+ * #305 reopen gate: the set of statuses whose outgoing edges need an explicit
+ * reopen flag must match in all three implementations.
+ */
+describe('reopen gate parity (#305)', () => {
+  it('state.mjs REOPEN_FROM matches transitions.ts', () => {
+    const src = readFileSync(resolve(repoRoot, 'packages/framework/scripts/state.mjs'), 'utf-8');
+    const m = src.match(/const REOPEN_FROM = new Set\(\[([^\]]*)\]\)/);
+    expect(m, 'REOPEN_FROM block in state.mjs').toBeTruthy();
+    const items = m![1].split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    expect(items.sort()).toEqual([...REOPEN_FROM].sort());
+  });
+
+  it('state_transition.rs requires_reopen gates exactly REOPEN_FROM', () => {
+    const src = readFileSync(resolve(repoRoot, 'apps/desktop/src-tauri/src/state_transition.rs'), 'utf-8');
+    const body = src.slice(src.indexOf('pub fn requires_reopen'));
+    const m = body.match(/matches!\(from,\s*([^)]*)\)/);
+    expect(m, 'requires_reopen matches!(from, ...)').toBeTruthy();
+    const variants = m![1]
+      .split('|')
+      .map((v) => v.trim().replace(/^WorkStatus::/, '').toLowerCase())
+      .filter(Boolean);
+    expect(variants.sort()).toEqual([...REOPEN_FROM].sort());
+  });
+});
+
+/**
+ * #305 step/status validation parity: STEP_STATUSES (transitions.ts) vs the
+ * STEP_STATUSES block in state.mjs vs `step_allows_status` in Rust.
+ */
+const ALL_STEPS: PipelineStep[] = ['GET', 'REVIEW', 'PLAN', 'AUDIT', 'EXECUTE', 'SHIP'];
+
+function parseJsStepStatuses(): Record<string, Set<string>> {
+  const src = readFileSync(resolve(repoRoot, 'packages/framework/scripts/state.mjs'), 'utf-8');
+  const block = src.match(/const STEP_STATUSES = \{([\s\S]*?)\n\};/);
+  if (!block) throw new Error('could not locate "const STEP_STATUSES = { ... };" in state.mjs');
+  const out: Record<string, Set<string>> = {};
+  const re = /(\w+):\s*new Set\(\[([^\]]*)\]\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block[1])) !== null) {
+    out[m[1]] = new Set(
+      m[2].split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean),
+    );
+  }
+  return out;
+}
+
+function parseRustStepStatuses(): Record<string, Set<string>> {
+  const src = readFileSync(resolve(repoRoot, 'apps/desktop/src-tauri/src/state_transition.rs'), 'utf-8');
+  const start = src.indexOf('pub fn step_allows_status');
+  if (start < 0) throw new Error('could not locate step_allows_status in state_transition.rs');
+  const rest = src.slice(start);
+  const fnEnd = rest.search(/\r?\n\}\r?\n/);
+  const fnBody = fnEnd >= 0 ? rest.slice(0, fnEnd) : rest;
+  const out: Record<string, Set<string>> = {};
+  for (const step of ALL_STEPS) out[step] = new Set();
+  const armRe = /((?:\(\s*[\w:]+\s*,\s*\w+\s*\)\s*\|?\s*)+)=>\s*true/g;
+  let m: RegExpExecArray | null;
+  while ((m = armRe.exec(fnBody)) !== null) {
+    const pairRe = /\(\s*([\w:]+)\s*,\s*(\w+)\s*\)/g;
+    let p: RegExpExecArray | null;
+    while ((p = pairRe.exec(m[1])) !== null) {
+      const status = p[2].toLowerCase();
+      const stepRaw = p[1].replace(/^S::/, '');
+      const steps = stepRaw === '_' ? ALL_STEPS : [stepRaw.toUpperCase() as PipelineStep];
+      for (const st of steps) {
+        if (!out[st]) throw new Error(`step_allows_status has unknown step '${p[1]}'`);
+        out[st].add(status);
+      }
+    }
+  }
+  return out;
+}
+
+describe('step/status validation parity (#305)', () => {
+  const js = parseJsStepStatuses();
+  const rust = parseRustStepStatuses();
+  it.each(ALL_STEPS.map((s) => [s] as const))('%s: JS shim and Rust match transitions.ts', (step) => {
+    const expected = [...STEP_STATUSES[step]].sort();
+    expect([...(js[step] ?? [])].sort()).toEqual(expected);
+    expect([...(rust[step] ?? [])].sort()).toEqual(expected);
   });
 });
