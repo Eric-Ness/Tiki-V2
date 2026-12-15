@@ -829,6 +829,13 @@ pub struct DiagnosticsReport {
     /// healthy.
     #[serde(default)]
     pub stale_active_plans: Vec<StaleActivePlan>,
+    /// Runtime state files that git still tracks (#307), as project-relative
+    /// forward-slash paths (`.tiki/state.json`, `.tiki/journal.ndjson`). They
+    /// are per-machine and rewritten constantly; tracked, every checkout /
+    /// merge / pull replaces live state with a commit snapshot. Empty =
+    /// healthy (untracked, not a git repo, or git unavailable).
+    #[serde(default)]
+    pub tracked_runtime_state: Vec<String>,
 }
 
 /// One active-location plan file whose issue already finished (#301) — surfaced

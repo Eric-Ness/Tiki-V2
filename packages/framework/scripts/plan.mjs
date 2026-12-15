@@ -12,7 +12,14 @@
  * `resolveTikiPath` + the VALID_* enum constants imported from state.mjs (single
  * enum source — NO second copy), Node built-ins only, die() exit codes.
  *
+ * Plan create and archive are script-owned too (#308): commands never use the
+ * Write tool or `mv` on plan files, because a release-wave worktree's relative
+ * paths miss the main repo's .tiki. Every subcommand resolves the MAIN .tiki
+ * via state.mjs resolveTikiPath.
+ *
  * Usage:
+ *   node plan.mjs write <issue> --json <file|-> [--tiki-path <path>] [--dry-run]
+ *   node plan.mjs archive <issue> [--tiki-path <path>] [--dry-run]
  *   node plan.mjs phase <issue> --number N --status S
  *        [--summary "..."] [--completed-at ISO] [--started-at ISO] [--error "..."]
  *        [--tiki-path <path>] [--dry-run]
@@ -31,7 +38,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { resolveTikiPath, VALID_PHASE_STATUS, tmpPathFor, renameWithRetry } from "./state.mjs";
+import {
+  resolveTikiPath,
+  VALID_PHASE_STATUS,
+  tmpPathFor,
+  renameWithRetry,
+  archivePlanFile,
+} from "./state.mjs";
 
 const VALID_PHASE_STATUS_SET = new Set(VALID_PHASE_STATUS);
 
@@ -674,10 +687,102 @@ function cmdValidate(args) {
   if (errors.length > 0) process.exit(1);
 }
 
+/**
+ * write <issue> --json <file|-> (#308): create or replace plans/issue-N.json in
+ * the MAIN repo's .tiki. The plan must pass plan.schema.json in full (a new
+ * plan has no legacy errors to grandfather) and its issue.number must match
+ * <issue>. createdAt is filled in when absent; replacing an existing plan
+ * keeps its createdAt and stamps updatedAt.
+ */
+function cmdWrite(args) {
+  const number = requireIssueNumber(args._[1]);
+  const source = args.json;
+  if (source === undefined || source === true) {
+    die(1, "write requires --json <file|-> (use '-' to read the plan JSON from stdin)");
+  }
+  let raw;
+  if (source === "-") {
+    try {
+      raw = fs.readFileSync(0, "utf-8");
+    } catch (e) {
+      die(2, `failed to read the plan from stdin: ${e.message}`);
+    }
+  } else {
+    const file = path.resolve(String(source));
+    if (!fs.existsSync(file)) die(1, `--json file not found: ${file}`);
+    raw = fs.readFileSync(file, "utf-8");
+  }
+  let plan;
+  try {
+    plan = JSON.parse(raw);
+  } catch (e) {
+    die(1, `--json input is not valid JSON: ${e.message}`);
+  }
+  if (plan === null || typeof plan !== "object" || Array.isArray(plan)) {
+    die(1, "--json input must be a plan object");
+  }
+  if (plan.issue?.number !== number) {
+    die(1, `plan.issue.number (${JSON.stringify(plan.issue?.number)}) does not match <issue> ${number}`);
+  }
+
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const planFile = path.join(tikiPath, "plans", `issue-${number}.json`);
+  let previous;
+  try {
+    previous = JSON.parse(fs.readFileSync(planFile, "utf-8"));
+  } catch {
+    previous = undefined;
+  }
+  const now = new Date().toISOString();
+  if (plan.createdAt === undefined) plan.createdAt = previous?.createdAt ?? now;
+  if (previous !== undefined) plan.updatedAt = now;
+
+  const errors = validatePlan(plan);
+  if (errors.length > 0) {
+    die(1, `refusing to write ${planFile}: the plan breaks plan.schema.json:\n  ${errors.join("\n  ")}`);
+  }
+
+  if (args["dry-run"] !== true) {
+    fs.mkdirSync(path.dirname(planFile), { recursive: true });
+    writeJsonAtomic(planFile, plan, undefined);
+  }
+  process.stdout.write(
+    JSON.stringify(
+      { issue: number, file: planFile, phases: plan.phases.length, replaced: previous !== undefined },
+      null,
+      2
+    ) + "\n"
+  );
+}
+
+/**
+ * archive <issue> (#308): move plans/issue-N.json into plans/archive/ in the
+ * MAIN repo's .tiki. Idempotent: an already-archived plan exits 0. Uses the
+ * same archivePlanFile as `state.mjs ship-finalize`.
+ */
+function cmdArchive(args) {
+  const number = requireIssueNumber(args._[1]);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  let res;
+  try {
+    res = archivePlanFile(tikiPath, number, { dryRun: args["dry-run"] === true });
+  } catch (e) {
+    die(2, `failed to archive plan issue-${number}: ${e.message}`);
+  }
+  if (res.status === "missing") {
+    die(1, `no plan for issue ${number} in ${path.join(tikiPath, "plans")} or its archive/`);
+  }
+  process.stdout.write(JSON.stringify({ issue: number, ...res }, null, 2) + "\n");
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const sub = args._[0];
   switch (sub) {
+    case "write":
+      return cmdWrite(args);
+    case "archive":
+      return cmdArchive(args);
     case "phase":
       return cmdPhase(args);
     case "verify-criteria":
@@ -689,7 +794,7 @@ function main() {
     default:
       die(
         1,
-        `unknown subcommand '${sub ?? ""}' (expected: phase | verify-criteria | audited | validate)`
+        `unknown subcommand '${sub ?? ""}' (expected: write | archive | phase | verify-criteria | audited | validate)`
       );
   }
 }

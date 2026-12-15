@@ -48,9 +48,9 @@ state update, so the reconciler can derive the step from disk):
 | `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria, phases with files, verification strings, dependencies, coverage matrix | `step issue:N PLAN`, then `step … PLAN --outcome ok --phase-*` | plan file exists |
 | `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification) | `step issue:N AUDIT`; on pass `step … AUDIT --outcome ok` (also sets `audited`) | `audited: true` in the plan |
 | `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | per phase: `step issue:N EXECUTE --phase-*`, `plan.mjs phase`, `plan.mjs verify-criteria`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs`; `step … EXECUTE --outcome fail\|pause` on failure branches; `step issue:N SHIP` when done | `phases[].status` |
-| `/tiki:ship N` | Tests, commits, pushes, closes the issue, then tears down state | `step issue:N SHIP`, then `step … SHIP --outcome ok` + `remove` + `append-history`, then archives the plan with `mv`; `--outcome pause` on test/hook/verification failure, `--outcome fail` on push failure | archived plan + closed issue + history record |
+| `/tiki:ship N` | Tests, tears down state, then commits, pushes, closes the issue | `step issue:N SHIP`, then ONE `state.mjs ship-finalize issue:N` BEFORE `git commit` (history record → remove, or `completed` for a release child → plan archive → SHIP `ok` journal line, #307), so the ship commit contains the teardown; `--outcome pause` on test/hook/verification failure, `--outcome fail` on push failure | archived plan + history record (in the commit) + closed issue |
 | `/tiki:yolo N` | Runs all six in sequence | as above | as above |
-| `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo`), then version bump, PR, CI, merge, tag | `step release:vX EXECUTE --release-issues …`, `release-wave`, `step release:vX SHIP`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` |
+| `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo N --parent-release vX`), then version bump, PR, CI, merge, tag | `state.mjs release create` (def), `step release:vX EXECUTE --release-issues …`, `release-wave`, `step release:vX SHIP` (before the readiness gate), `release archive`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` (moved by `state.mjs release archive`, or by the reconciler once every child is completed and the tag exists, #312) |
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
 | `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
 | `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
@@ -86,8 +86,13 @@ alone is about 1,000). Commands are Markdown with XML blocks (`<instructions>`,
 
 ## 3. On-disk state
 
-Everything lives in `.tiki/` at the project root. In this repo `.tiki/` is committed to
-git, including `state.json` and `journal.ndjson` (see §7 for why that matters).
+Everything lives in `.tiki/` at the project root. In this repo plans, release defs,
+changelogs, research, config and hooks are committed to git. The runtime files
+`state.json`, `journal.ndjson`, `state.json.lock` and `insights/` are **not** tracked
+(`.gitignore`, #307): tracked, every checkout, stash, merge or pull wrote a commit snapshot
+over live state. The desktop doctor warns when they are tracked (`trackedRuntimeState`),
+and the release-readiness gate no longer needs `state.json` (a CI checkout has none; the
+archived, audited plans are the ship evidence).
 
 ```text
 .tiki/
@@ -104,7 +109,9 @@ git, including `state.json` and `journal.ndjson` (see §7 for why that matters).
   onboarding/             scaffold drafts
   hooks/hooks.json        lifecycle hook registry (all samples disabled)
   backups/                state.json snapshots (gitignored)
-  state.json.lock         writer lock (transient)
+  state.json.lock         writer lock (transient, gitignored)
+
+Untracked (per machine): state.json, journal.ndjson, state.json.lock, insights/, backups/.
 ```
 
 ### `state.json` (schema: `packages/shared/schemas/state.schema.json`)
@@ -153,20 +160,33 @@ description, verified, verifiedAt}], phases[{number, title, status, content,
 verification[], addressesCriteria, files, dependencies, startedAt, completedAt, summary,
 error}], coverageMatrix{criterionId: [phaseNumbers]}, research, notes`.
 
-Plans are written by Claude with the Write tool (PLAN) and archived with `mv` (SHIP); only
-in-place field updates go through `plan.mjs`. `plan.mjs` validates the plan against
-`plan.schema.json` before every write and refuses a write that adds a schema error
-(errors a legacy plan already had do not block it); `plan.mjs validate N` lists them. Plans
-created with the Write tool are not checked unless the command runs `validate`.
+Plans are script-owned end to end (#308): PLAN creates them with `plan.mjs write N --json -`
+(full schema validation, issue number must match, `createdAt` filled in), field updates go
+through `plan.mjs phase|verify-criteria|audited`, and SHIP archives them through
+`state.mjs ship-finalize` (or `plan.mjs archive N`). Every one resolves the MAIN repo's
+`.tiki` from a linked worktree, so release-wave sub-agents write where the reconciler and
+the desktop look. In-place writes refuse a change that adds a schema error (errors a
+legacy plan already had do not block it); `plan.mjs validate N` lists them. A guard test
+(`artifact-ownership.test.mjs`) fails if a command creates or moves a plan by hand.
+
+### Release definitions
+
+`releases/vX.json` (desktop `TikiRelease` shape: `version, name?, status, issues[{number,
+title}], createdAt`, plus `shipped, completedAt` once archived) is owned by
+`state.mjs release create|archive` (#312), which resolves the main `.tiki` and runs under
+the state lock. `create` leaves an existing def alone and refuses an archived version;
+`archive` sets `status: "shipped"`, `shipped: true`, `completedAt` and moves the file to
+`releases/archive/`. The desktop's Releases section still creates defs through
+`save_tiki_release`.
 
 ## 4. Writers
 
 | Writer | Writes | Lock | Validates | Called by |
 |---|---|---|---|---|
-| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums | command prose calls **only `step`** for pipeline moves (#306). Subcommands: `step`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
-| `packages/framework/scripts/plan.mjs` | plan in-place fields | none | plan schema (no new errors) | command prose. Subcommands: `phase`, `verify-criteria`, `audited`, `validate` |
+| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`), plan archive (via `ship-finalize`), release defs (`release create\|archive`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums; release version format | command prose calls **only `step`** for pipeline moves (#306), `ship-finalize` for the SHIP teardown (#307) and `release` for defs (#312). Subcommands: `step`, `ship-finalize`, `release`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
+| `packages/framework/scripts/plan.mjs` | plan create, in-place fields, archive | none | plan schema (full on `write`; no new errors on updates) | command prose. Subcommands: `write`, `archive`, `phase`, `verify-criteria`, `audited`, `validate` |
 | `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
-| `packages/framework/scripts/reconcile-state.mjs` | `state.json` | lenient | transition table | **automatically**: `Stop` (with `--detect-drops`) and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
+| `packages/framework/scripts/reconcile-state.mjs` | `state.json`; release defs (archives a def once every child is completed and the tag exists) | lenient | transition table | **automatically**: `Stop` (with `--detect-drops`) and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
 | `packages/framework/scripts/prompt-hook.mjs` | `journal.ndjson` (`invoked` lines) | none (append) | — | **automatically**: `UserPromptSubmit` hook, for every `/tiki:*` prompt (#306) |
 | `packages/framework/scripts/detect-drops.mjs` | `insights/findings.ndjson`, `insights/drop-cursor.json` | none (append) | — | `reconcile-state.mjs --detect-drops` on `Stop`, before the reconcile pass |
 | `packages/framework/scripts/run-hook.mjs` | nothing (runs user hooks) | — | — | command prose (execute, ship) |
@@ -174,7 +194,7 @@ created with the Write tool are not checked unless the command runs `validate`.
 | `packages/framework/scripts/migrate-stale-artifacts.mjs` | plans, release defs, `state.json` | — | — | one-time (#300), manual |
 | Desktop `update_work_status` (`apps/desktop/src-tauri/src/commands.rs`) | `state.json` (Pause/Reset/Remove buttons) | `state.json.lock` (same file and timings as `state.mjs`) | transition table (Pause → paused, Reset → pending); Remove writes a `history.removed` tombstone | desktop UI (the only desktop writer; buttons are disabled for moves the table forbids) |
 | Desktop `state_transition` IPC (`apps/desktop/src-tauri/src/state_transition.rs`) | `state.json` | `state.json.lock` | transition table | **no caller in the frontend**; kept in parity with `state.mjs` by tests only |
-| Claude via Write/Edit/`mv` | plans (create/archive), release defs, changelogs | none | none | command prose |
+| Claude via Write/Edit | release changelogs, research docs, scaffold drafts (never plans or release defs since #307/#308/#312) | none | none | command prose |
 
 All writes go through temp file + rename. Each write gets its own temp name
 (`state.json.<pid>.<time>.<n>.tmp`), and a rename that Windows refuses with
@@ -231,12 +251,24 @@ journal, and only ever moves forward:
    14 days old, unless the issue is in history or its plan is archived, or a
    `history.removed` tombstone is newer than that plan or journal line (the user removed
    it; newer evidence counts as re-work and still bootstraps).
-6. Release entries: teardown only, progress is not derived.
+6. Release entries (processed after the issues, #312): lingering entries of shipped
+   releases are torn down; otherwise progress is derived from the children (a child is
+   completed when its entry says so, or with no entry when it is in history): any child
+   started → `executing`/`EXECUTE`, every child completed → `shipping`/`SHIP`, and
+   `release.completedIssues` is filled in. When every child is completed AND the tag
+   exists, the def is archived, the release and its children are recorded in history and
+   the entries are removed. The tag check (`git rev-parse refs/tags/<v>`) is injectable
+   (`reconcile(tikiPath, { tagExists })`) and runs only for fully completed releases.
+
+Ship ordering (#307): `ship-finalize` stamps its journal line and tombstone with the
+history record's `completedAt`, so no evidence of the work is newer than its ship record
+and no bootstrap rule can bring it back. A stray `step … SHIP --outcome ok` after the
+finalize is a no-op (`noop` journal line).
 
 `--print` gives a human-readable snapshot of what it would do.
 
 Journal readers used for floors and bootstrap (`readJournalEntries`) skip `invoked`,
-`rejected` and `abort` lines, so a prompt or a refused step call can never raise a floor
+`rejected`, `abort` and `noop` lines, so a prompt or a refused step call can never raise a floor
 or create an entry.
 
 ### Dropped-step detection (#306)
@@ -374,12 +406,15 @@ Protection layers, in the order they act:
 3. The `UserPromptSubmit` hook records every `/tiki:*` invocation, and the `Stop` hook
    turns "invoked but no step call" into a `dropped-step` finding (deterministic).
 4. The reconciler derives forward progress on every turn (does not invent failure or
-   pause, cannot see GitHub closures without an archived plan, does not derive release
-   progress).
+   pause, cannot see GitHub closures without an archived plan); release progress is
+   derived from the children (#312).
 5. The desktop re-reads on file events, a 15 s fingerprint poll and window focus; the
    watcher restarts itself on errors, `.tiki` replacement and a failed heartbeat (#309).
 
-6. Doctor and the drift harness (manual / test-time).
+6. Doctor: the desktop runs `tiki_doctor` when a project loads and shows a toast with an
+   "Open Diagnostics" action for stale release defs, stale active plans and tracked
+   runtime state (#312); the full report stays in Settings → Diagnostics. The drift
+   harness runs at test time.
 
 The structural reasons state still drifts, with evidence, are tracked in
 [REVIEW-2026-12.md](REVIEW-2026-12.md). In one line: completion is **reported** by the

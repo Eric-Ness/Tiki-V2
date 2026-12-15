@@ -20,6 +20,21 @@
  *     line and a `step-rejected` finding, prints `TIKI-STATE: REJECTED ...`
  *     with a STOP instruction, and exits 1.
  *
+ *     A child of an unfinished release (one that lists the issue) gets
+ *     parentRelease even when --parent-release was not passed (#308).
+ *
+ *   ship-finalize <issue> [--title "..."] [--completed-at ISO]
+ *     The whole SHIP teardown in one locked call (#307): history record,
+ *     then remove the entry (or mark a release child completed), then archive
+ *     the plan, then a SHIP `ok` journal line. ship.md runs it BEFORE
+ *     `git commit` so the ship commit contains the teardown. Idempotent.
+ *
+ *   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
+ *   release archive <version> [--completed-at ISO]
+ *     Own the release-definition lifecycle (#312): create writes
+ *     releases/<version>.json; archive marks it shipped and moves it to
+ *     releases/archive/. release.md never writes or moves defs itself.
+ *
  *   transition <work-id> --to-status <s> [--to-step <S>] [--phase-*] [--reopen] ...
  *     Mutate status / step / phase on an activeWork entry (creating it if
  *     this is the first transition). Validates against the legal table, the
@@ -37,7 +52,7 @@
  *   remove <work-id>
  *     Delete activeWork[workId] and leave a history.removed tombstone so
  *     the reconciler does not bootstrap it back from older evidence (#311).
- *     Used by ship.md when finalizing a standalone issue.
+ *     Used by release.md's teardown (ship.md uses ship-finalize since #307).
  *
  *   append-history issue --number N --title "..." [--completed-at ISO]
  *   append-history release --version V [--issues "1,2,3"] [--tag T] [--completed-at ISO]
@@ -1083,7 +1098,7 @@ function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, ti
 // has no entry. They are kept in the file for the drop detector but hidden
 // from step-floor / bootstrap readers by default, so they can never raise a
 // floor or resurrect an entry.
-const NON_STEP_EVENTS = new Set(["invoked", "rejected", "abort"]);
+const NON_STEP_EVENTS = new Set(["invoked", "rejected", "abort", "noop"]);
 
 function readJournalEntries(tikiPath, opts = {}) {
   const includeAll = opts.all === true;
@@ -1906,6 +1921,23 @@ function markPlanAudited(tikiPath, number) {
   };
 }
 
+/**
+ * The version of the one unfinished release that lists issue `number`, or
+ * undefined (none, or ambiguous). Used when a step call for a release child
+ * arrives without --parent-release (#308).
+ */
+function detectParentRelease(state, number) {
+  const hits = [];
+  for (const [key, entry] of Object.entries((state && state.activeWork) || {})) {
+    if (!key.startsWith("release:") || !entry || entry.type !== "release") continue;
+    if (entry.status === "completed") continue;
+    const issues = Array.isArray(entry.release?.issues) ? entry.release.issues : [];
+    const listed = issues.some((i) => (typeof i === "number" ? i : i?.number) === number);
+    if (listed) hits.push(entry.release?.version || key.slice("release:".length));
+  }
+  return hits.length === 1 ? hits[0] : undefined;
+}
+
 function handleStep(args) {
   const workId = args._[1];
   const step = args._[2];
@@ -1946,7 +1978,7 @@ function handleStep(args) {
     die(1, `step: invalid issue number in '${workId}'`);
   }
   const titleArg = typeof args.title === "string" && args.title ? args.title : undefined;
-  const parentRelease = typeof args["parent-release"] === "string" ? args["parent-release"] : undefined;
+  const parentReleaseArg = typeof args["parent-release"] === "string" ? args["parent-release"] : undefined;
   const releaseIssuesRaw = args["release-issues"];
 
   const tikiPath = resolveTikiPath(args["tiki-path"]);
@@ -1968,6 +2000,22 @@ function handleStep(args) {
       return;
     }
 
+    // SHIP ok for an issue ship-finalize already tore down (#307): nothing to
+    // do. Creating a fresh `completed` entry here would resurrect it, and a
+    // normal journal line newer than its ship record would let the reconciler
+    // bootstrap it back, so only a hidden `noop` line is written.
+    if (
+      !existing &&
+      isIssue &&
+      step === "SHIP" &&
+      outcome === "ok" &&
+      (state.history?.recentIssues || []).some((r) => r && r.number === number)
+    ) {
+      if (!dryRun) appendJournalEntry(tikiPath, { workId, step, event: "noop", extra: { reason: "already finalized" } });
+      report = { line: `${workId} step=SHIP outcome=ok status=none (already finalized by ship-finalize; nothing to do)` };
+      return;
+    }
+
     if (!existing && !isIssue && !releaseIssuesRaw) {
       rejectStep(tikiPath, ctx, `no entry for ${workId}; the first step of a release needs --release-issues "N,M"`);
     }
@@ -1975,13 +2023,28 @@ function handleStep(args) {
     const fromStatus = existing ? existing.status : null;
     const fromStep = existing ? existing.pipelineStep : null;
 
+    // Release children (#308): /tiki:release passes --parent-release through
+    // /tiki:yolo and /tiki:get. When the flag was dropped, an unfinished
+    // release that lists this issue still claims it, so a child is never torn
+    // down as standalone.
+    const parentRelease =
+      parentReleaseArg !== undefined
+        ? parentReleaseArg
+        : isIssue && !(existing && existing.parentRelease)
+          ? detectParentRelease(state, number)
+          : undefined;
+    if (existing && parentRelease !== undefined && existing.parentRelease !== parentRelease && step === "GET") {
+      existing.parentRelease = parentRelease;
+    }
+
     // Re-running GET on work that is already tracked (and not finished) only
     // refreshes it: it never rewinds an in-flight, paused or failed entry to
     // pending. Rework goes through REVIEW / PLAN, which have back-edges.
     if (existing && step === "GET" && (outcome === "start" || outcome === "ok") && fromStatus !== "completed") {
       if (!dryRun) {
-        if (isIssue && titleArg && existing.issue) {
-          existing.issue.title = titleArg;
+        const retitle = isIssue && titleArg && existing.issue;
+        if (retitle) existing.issue.title = titleArg;
+        if (retitle || parentRelease !== undefined) {
           existing.lastActivity = new Date().toISOString();
           writeStateAtomic(tikiPath, state);
         }
@@ -2094,6 +2157,428 @@ function handleStep(args) {
 }
 
 // ---------------------------------------------------------------------------
+// Plan archive (#307, #308).
+//
+// The ONE implementation of "move plans/issue-N.json into plans/archive/".
+// ship-finalize calls it inside its locked teardown, `plan.mjs archive` calls
+// it on its own. Both resolve the MAIN repo's .tiki (resolveTikiPath), so an
+// archive run from a release-wave worktree lands where the reconciler and the
+// desktop look. Never dies: returns a status record and throws only on an I/O
+// failure of the rename itself.
+// ---------------------------------------------------------------------------
+
+function planPaths(tikiPath, number) {
+  return {
+    active: path.join(tikiPath, "plans", `issue-${number}.json`),
+    archived: path.join(tikiPath, "plans", "archive", `issue-${number}.json`),
+  };
+}
+
+/**
+ * Move the active plan for `number` into plans/archive/. Returns
+ * `{ status, from, to }` where status is "archived" (moved now),
+ * "already-archived" (no active plan, archived copy present) or "missing"
+ * (neither exists). An older archived copy is replaced (a re-shipped issue).
+ */
+function archivePlanFile(tikiPath, number, opts = {}) {
+  const { active, archived } = planPaths(tikiPath, number);
+  if (!fs.existsSync(active)) {
+    return { status: fs.existsSync(archived) ? "already-archived" : "missing", from: active, to: archived };
+  }
+  if (opts.dryRun) return { status: "archived", from: active, to: archived, dryRun: true };
+  fs.mkdirSync(path.dirname(archived), { recursive: true });
+  renameWithRetry(active, archived, opts);
+  return { status: "archived", from: active, to: archived };
+}
+
+/** Accept `42`, `#42` or `issue:42`; returns the integer or null. */
+function parseIssueRef(raw) {
+  if (raw === undefined || raw === null || raw === true) return null;
+  const s = String(raw).replace(/^issue:/, "").replace(/^#/, "");
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+/** Idempotent history append (filter the same number, unshift the record). */
+function recordIssueInHistory(state, record) {
+  state.history = state.history || {};
+  const prior = Array.isArray(state.history.recentIssues) ? state.history.recentIssues : [];
+  state.history.recentIssues = [record, ...prior.filter((r) => !(r && r.number === record.number))];
+  state.history.lastCompletedIssue = record;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: ship-finalize (#307)
+//
+//   ship-finalize <issue> [--title "..."] [--completed-at ISO]
+//
+// The whole SHIP teardown in ONE call, run by ship.md BEFORE `git commit` so
+// the ship commit contains it. Under the state lock, in this order:
+//   1. validate (the entry may move to `completed`; else REJECTED, exit 1),
+//   2. append the history record (parentRelease kept on it),
+//   3. remove the entry (standalone, with a tombstone) or mark it completed /
+//      SHIP (release child; also recorded in the release's completedIssues),
+//   4. write state.json once (2 + 3 land together),
+//   5. archive the plan,
+//   6. journal a SHIP `ok` line stamped with the same completedAt.
+// The journal line and tombstone carry completedAt, never a later time, so
+// no evidence of the work is newer than its ship record: a reconcile pass
+// after a crash at any point cannot bootstrap the issue back.
+//
+// Idempotent: re-running after a full or partial finalize only finishes what
+// is missing (history is re-keyed by number, the plan move is skipped when
+// already archived).
+// ---------------------------------------------------------------------------
+
+function handleShipFinalize(args) {
+  const number = parseIssueRef(args._[1]);
+  if (number === null) {
+    die(1, `ship-finalize: missing/invalid <issue> (got '${args._[1]}'; use 42 or issue:42)`);
+  }
+  const workId = `issue:${number}`;
+  const titleArg = typeof args.title === "string" && args.title ? args.title : undefined;
+  const completedAt =
+    typeof args["completed-at"] === "string" ? args["completed-at"] : new Date().toISOString();
+  if (Number.isNaN(Date.parse(completedAt))) {
+    die(1, `ship-finalize: invalid --completed-at '${completedAt}'`);
+  }
+  const dryRun = args["dry-run"] === true;
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const ctx = { workId, step: "SHIP", outcome: "ok", dryRun };
+
+  let report;
+  const apply = () => {
+    const state = readState(tikiPath);
+    state.activeWork = state.activeWork || {};
+    state.history = state.history || {};
+    const entry = state.activeWork[workId];
+    if (entry && entry.type !== "issue") {
+      die(1, `ship-finalize: ${workId} is a ${entry.type} entry`);
+    }
+
+    if (entry && entry.status !== "completed") {
+      const problem = transitionProblem(entry, "completed", "SHIP");
+      if (problem) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `cannot finalize ship: ${problem}`,
+          "Run the SHIP step call first (`state.mjs step issue:N SHIP`), then finalize."
+        );
+      }
+    }
+
+    let planTitle;
+    try {
+      const { active, archived } = planPaths(tikiPath, number);
+      const file = fs.existsSync(active) ? active : archived;
+      planTitle = JSON.parse(fs.readFileSync(file, "utf-8"))?.issue?.title;
+    } catch {
+      planTitle = undefined;
+    }
+    const prior = (state.history.recentIssues || []).find((r) => r && r.number === number);
+    const title =
+      titleArg || entry?.issue?.title || planTitle || prior?.title || `Issue ${number}`;
+    const parentRelease = entry?.parentRelease;
+
+    const record = {
+      number,
+      title,
+      completedAt,
+      ...(parentRelease ? { parentRelease } : {}),
+    };
+    recordIssueInHistory(state, record);
+
+    let entryAction;
+    if (entry && parentRelease) {
+      if (entry.status !== "completed") {
+        applyTransition(state, {
+          workId,
+          toStatus: "completed",
+          toStep: "SHIP",
+          phase: null,
+          parallelExecution: null,
+          parentRelease: undefined, // preserve
+          issue: null,
+          release: null,
+        });
+      }
+      state.activeWork[workId].lastActivity = completedAt;
+      const rel = state.activeWork[`release:${parentRelease}`];
+      if (rel && rel.type === "release") {
+        rel.release = rel.release || {};
+        if (!Array.isArray(rel.release.completedIssues)) rel.release.completedIssues = [];
+        if (!rel.release.completedIssues.includes(number)) rel.release.completedIssues.push(number);
+      }
+      entryAction = `completed (release child of ${parentRelease})`;
+    } else if (entry) {
+      delete state.activeWork[workId];
+      addRemovalTombstone(state, workId, completedAt);
+      entryAction = "removed";
+    } else {
+      entryAction = "no entry";
+    }
+
+    if (!dryRun) writeStateAtomic(tikiPath, state);
+
+    let plan;
+    try {
+      plan = archivePlanFile(tikiPath, number, { dryRun });
+    } catch (e) {
+      die(2, `ship-finalize: state written, but archiving the plan failed: ${e.message} (re-run ship-finalize)`);
+    }
+
+    if (!dryRun) {
+      appendJournalEntry(tikiPath, {
+        workId,
+        step: "SHIP",
+        event: "ok",
+        extra: { ts: completedAt, finalize: true },
+      });
+    }
+    report = {
+      line: `${workId} ship-finalize status=${parentRelease ? "completed" : "done"} entry=${entryAction} history=recorded plan=${plan.status}${
+        dryRun ? " [dry-run]" : ""
+      }`,
+      record,
+      plan,
+    };
+  };
+  if (dryRun) apply();
+  else withStateLock(tikiPath, apply);
+
+  stepLine(report.line);
+}
+
+// ---------------------------------------------------------------------------
+// Release definitions (#312): releases/<version>.json lifecycle.
+//
+//   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
+//   release archive <version> [--completed-at ISO]
+//
+// The def is the desktop's TikiRelease shape: { version, name?, status,
+// issues: [{ number, title }], createdAt, updatedAt? } plus, once archived,
+// { shipped: true, completedAt } with status "shipped". Location is the truth
+// (#259): an archived def lives in releases/archive/. Both subcommands run
+// under the state lock (the reconciler archives defs inside its locked pass)
+// and resolve the MAIN repo's .tiki from a worktree.
+// ---------------------------------------------------------------------------
+
+const RELEASE_VERSION_RE = /^v?\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.]+)?$/;
+
+function toggledVersion(version) {
+  return version.startsWith("v") ? version.slice(1) : `v${version}`;
+}
+
+/**
+ * Locate a release def. `where` is "active" (releases/) or "archive"
+ * (releases/archive/). Tolerates the v-prefix variance (v1.2.json vs
+ * 1.2.json). Returns the file path or null.
+ */
+function findReleaseDefFile(tikiPath, version, where = "active") {
+  const dir = where === "archive" ? path.join(tikiPath, "releases", "archive") : path.join(tikiPath, "releases");
+  for (const name of [version, toggledVersion(version)]) {
+    const file = path.join(dir, `${name}.json`);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+function writeJsonFileAtomic(file, obj, opts = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tmpPathFor(file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf-8");
+    renameWithRetry(tmp, file, opts);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
+}
+
+/**
+ * Archive the active def for `version`: status "shipped", shipped: true,
+ * completedAt, written to releases/archive/<same name>.json, then the active
+ * file is removed. Returns { status: "archived" | "already-archived" |
+ * "missing", from?, to? }. Throws only on I/O failure. Shared by
+ * `release archive` and the reconciler's derived release teardown.
+ */
+function archiveReleaseDef(tikiPath, version, opts = {}) {
+  const active = findReleaseDefFile(tikiPath, version, "active");
+  if (!active) {
+    const archived = findReleaseDefFile(tikiPath, version, "archive");
+    return archived ? { status: "already-archived", to: archived } : { status: "missing" };
+  }
+  const def = JSON.parse(fs.readFileSync(active, "utf-8"));
+  const to = path.join(tikiPath, "releases", "archive", path.basename(active));
+  if (opts.dryRun) return { status: "archived", from: active, to, dryRun: true };
+  const archivedDef = {
+    ...def,
+    status: "shipped",
+    shipped: true,
+    completedAt: opts.completedAt || def.completedAt || new Date().toISOString(),
+  };
+  writeJsonFileAtomic(to, archivedDef, opts);
+  fs.unlinkSync(active);
+  return { status: "archived", from: active, to };
+}
+
+/**
+ * Parse one JSON value, or a stream of JSON values (NDJSON, or `gh issue view`
+ * outputs concatenated by a shell loop). Returns an array of values.
+ */
+function parseJsonValues(raw) {
+  const text = String(raw).trim();
+  if (!text) return [];
+  try {
+    const one = JSON.parse(text);
+    return Array.isArray(one) ? one : [one];
+  } catch {
+    /* fall through to the streaming split */
+  }
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{" || ch === "[") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        const value = JSON.parse(text.slice(start, i + 1));
+        if (Array.isArray(value)) out.push(...value);
+        else out.push(value);
+        start = -1;
+      }
+    }
+  }
+  if (depth !== 0) throw new Error("unbalanced JSON input");
+  return out;
+}
+
+function readJsonSource(source, label) {
+  if (source === "-") {
+    try {
+      return fs.readFileSync(0, "utf-8");
+    } catch (e) {
+      die(2, `${label}: failed to read stdin: ${e.message}`);
+    }
+  }
+  const file = path.resolve(String(source));
+  if (!fs.existsSync(file)) die(1, `${label}: file not found: ${file}`);
+  return fs.readFileSync(file, "utf-8");
+}
+
+/** Normalize the def issue list; dies on a malformed item. */
+function normalizeReleaseIssues(items) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const number = typeof item === "number" ? item : Number(item?.number);
+    if (!Number.isInteger(number) || number < 1) {
+      die(1, `release create: invalid issue ${JSON.stringify(item)} (need a positive integer number)`);
+    }
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const title = typeof item === "object" && typeof item.title === "string" && item.title ? item.title : `Issue ${number}`;
+    out.push({ number, title });
+  }
+  return out;
+}
+
+function handleRelease(args) {
+  const action = args._[1];
+  const version = args._[2];
+  if (action !== "create" && action !== "archive") {
+    die(1, `release: expected 'create' or 'archive' (got '${action}')`);
+  }
+  if (typeof version !== "string" || !RELEASE_VERSION_RE.test(version)) {
+    die(1, `release ${action}: invalid <version> '${version}' (e.g. v1.2 or v1.2.3)`);
+  }
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const dryRun = args["dry-run"] === true;
+
+  let line;
+  if (action === "create") {
+    let items;
+    if (typeof args["issues-json"] === "string") {
+      try {
+        items = parseJsonValues(readJsonSource(args["issues-json"], "release create"));
+      } catch (e) {
+        die(1, `release create: --issues-json is not valid JSON: ${e.message}`);
+      }
+    } else if (typeof args.issues === "string") {
+      items = parseIntList(args.issues, "--issues");
+    } else {
+      die(1, "release create requires --issues \"41,42\" or --issues-json <file|->");
+    }
+    const issues = normalizeReleaseIssues(items);
+    if (issues.length === 0) die(1, "release create: the release has no issues");
+    const name = typeof args.name === "string" && args.name ? args.name : undefined;
+
+    const apply = () => {
+      if (findReleaseDefFile(tikiPath, version, "archive")) {
+        die(1, `release create: ${version} is already archived (shipped); pick a new version`);
+      }
+      const existing = findReleaseDefFile(tikiPath, version, "active");
+      if (existing) {
+        line = `release:${version} def=exists (unchanged) file=${existing}`;
+        return;
+      }
+      const file = path.join(tikiPath, "releases", `${version}.json`);
+      const def = {
+        version,
+        ...(name ? { name } : {}),
+        status: "active",
+        issues,
+        createdAt: new Date().toISOString(),
+      };
+      if (!dryRun) writeJsonFileAtomic(file, def);
+      line = `release:${version} def=created issues=${issues.map((i) => i.number).join(",")} file=${file}${
+        dryRun ? " [dry-run]" : ""
+      }`;
+    };
+    if (dryRun) apply();
+    else withStateLock(tikiPath, apply);
+  } else {
+    const completedAt = typeof args["completed-at"] === "string" ? args["completed-at"] : undefined;
+    if (completedAt !== undefined && Number.isNaN(Date.parse(completedAt))) {
+      die(1, `release archive: invalid --completed-at '${completedAt}'`);
+    }
+    const apply = () => {
+      let res;
+      try {
+        res = archiveReleaseDef(tikiPath, version, { completedAt, dryRun });
+      } catch (e) {
+        die(2, `release archive: ${e.message}`);
+      }
+      if (res.status === "missing") {
+        die(1, `release archive: no def for ${version} in releases/ or releases/archive/`);
+      }
+      line = `release:${version} def=${res.status}${res.to ? ` file=${res.to}` : ""}${dryRun ? " [dry-run]" : ""}`;
+    };
+    if (dryRun) apply();
+    else withStateLock(tikiPath, apply);
+  }
+  stepLine(line);
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point.
 // ---------------------------------------------------------------------------
 
@@ -2136,10 +2621,16 @@ function main() {
     case "findings":
       handleFindings(args);
       return;
+    case "ship-finalize":
+      handleShipFinalize(args);
+      return;
+    case "release":
+      handleRelease(args);
+      return;
     default:
       die(
         1,
-        `unknown subcommand '${subcommand}' (expected one of: step, transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave, findings)`
+        `unknown subcommand '${subcommand}' (expected one of: step, ship-finalize, release, transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave, findings)`
       );
   }
 }
@@ -2185,6 +2676,10 @@ export {
   readFindings,
   findingsPath,
   NON_STEP_EVENTS,
+  archivePlanFile,
+  archiveReleaseDef,
+  findReleaseDefFile,
+  detectParentRelease,
   JOURNAL_FILE,
   appendJournalEntry,
   readJournalEntries,

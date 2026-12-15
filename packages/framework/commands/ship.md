@@ -20,19 +20,17 @@ Finalize an issue by committing changes, pushing to remote, and closing the GitH
   </step>
   <step>Run the full test suite (see `<pre-ship-tests>` block) before committing. Halt and prompt the user if tests fail.</step>
   <step>**Fire the `pre-ship` lifecycle hook** before staging/committing (see `<lifecycle-hooks>`). If it BLOCKS (non-zero exit), record the pause with the literal `step ... SHIP --outcome pause` line there and stop — do not commit.</step>
-  <step>Stage and commit changes with a descriptive message</step>
-  <step>Push to remote</step>
-  <step>**Fire the `post-ship` lifecycle hook** after a successful push, passing the commit SHA (see `<lifecycle-hooks>`).</step>
-  <step>Close the GitHub issue with a summary comment</step>
-  <step>**Back up state before destructive changes:** Before modifying `activeWork`, create a timestamped backup of `state.json`:
+  <step>**Back up state before the teardown:** create a timestamped backup of `state.json` (keep the last 10, delete older ones):
     ```bash
     mkdir -p .tiki/backups
     cp .tiki/state.json ".tiki/backups/state.$(date -u +%Y-%m-%dT%H-%M-%S).json"
     ```
-    This ensures state can be recovered if the ship operation corrupts data. Keep the last 10 backups and delete older ones.
   </step>
-  <step>Update `activeWork` in `.tiki/state.json` (see state-management section). If the issue has a `parentRelease` field, keep it in `activeWork` with `status: "completed"`. Otherwise, remove it from `activeWork`. In both cases, add to `history`.</step>
-  <step>Archive the plan file</step>
+  <step>**Finalize Tiki state BEFORE committing** with the one `state.mjs ship-finalize` call (see `<state-management>`). It records the issue in history, removes it from `activeWork` (or marks a release child `completed`, keeping `parentRelease`) and archives the plan, in one call. Never do these steps by hand.</step>
+  <step>Stage and commit with a descriptive message (see `<commit-step>`). The commit includes the plan's move to `.tiki/plans/archive/`, so the working tree is clean afterwards. (`.tiki/state.json` and `.tiki/journal.ndjson` are runtime files and are not tracked.)</step>
+  <step>Push to remote</step>
+  <step>**Fire the `post-ship` lifecycle hook** after a successful push, passing the commit SHA (see `<lifecycle-hooks>`).</step>
+  <step>Close the GitHub issue with a summary comment</step>
 </instructions>
 
 <pre-ship-verification>
@@ -269,21 +267,28 @@ node .claude/tiki/scripts/state.mjs step issue:{number} SHIP
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-**After the issue is closed**, record completion, then tidy up:
+**After the pre-ship checks pass and BEFORE `git commit`**, finalize with ONE call. It appends the history record, then removes `issue:{number}` from `activeWork` (a release child stays with `status: "completed"` and its `parentRelease`), then archives the plan to `.tiki/plans/archive/` (in the main repo's `.tiki`, also from a worktree), then journals SHIP `ok`. Re-running it is safe: it only finishes what is missing.
 
 ```bash
-# 1. Completed (release child: the entry stays in activeWork with parentRelease preserved):
-node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome ok
-# 2. Standalone only: remove the issue:{number} key from activeWork:
-node .claude/tiki/scripts/state.mjs remove issue:{number}
-# 3. In both cases, append the completion record to history:
-node .claude/tiki/scripts/state.mjs append-history issue --number {number} --title "{issue title}"
+node .claude/tiki/scripts/state.mjs ship-finalize issue:{number} --title "{issue title}"
 ```
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-The plan file at `.tiki/plans/issue-{number}.json` is moved to `.tiki/plans/archive/` as a regular filesystem rename (no shim involvement — it's not a state.json mutation).
+Because the finalize runs before the commit, a ship that stops after the commit (push failed, session killed) leaves nothing half-done: the history record, the removed entry and the archived plan already agree, so the reconciler has nothing to resurrect. Do not call `state.mjs remove`, `state.mjs append-history` or `step ... SHIP --outcome ok` here, and never move the plan file yourself.
 </state-management>
+
+<commit-step>
+Run this only after `ship-finalize` succeeded. Stage everything for this issue, including the archived plan (it shows up as a rename under `.tiki/plans/`), then commit:
+
+```bash
+git add -A
+git status --porcelain
+git commit -F commit-message.txt
+```
+
+Write the message (see `<commit-format>`) to a temporary file outside the repo, or pass it on stdin. After the commit, `git status --porcelain` must print nothing.
+</commit-step>
 
 <errors>
   <error type="no-argument" state="none">
@@ -334,7 +339,7 @@ The plan file at `.tiki/plans/issue-{number}.json` is moved to `.tiki/plans/arch
     Failed to push to remote:
     {error message}
 
-    Please resolve and try again.
+    The ship commit already contains the finalized state (ship-finalize ran before it), so only the push is left: resolve the problem, run `git push`, then close the issue.
   </error>
 </errors>
 

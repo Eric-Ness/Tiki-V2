@@ -35,6 +35,13 @@ entities.json
 .claude/worktrees/
 .tiki/backups/
 .tiki/issues/
+# Tiki runtime state (#307): per-machine, written by the shims, the reconciler
+# and the desktop. Tracking it let checkout/merge/pull overwrite live state.
+# Plans and release defs stay tracked.
+.tiki/state.json
+.tiki/state.json.lock
+.tiki/journal.ndjson
+.tiki/insights/
 
 
 .understand-anything/

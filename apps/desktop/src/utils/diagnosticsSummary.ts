@@ -85,6 +85,12 @@ export interface DiagnosticsReport {
    * by issue. Empty = healthy.
    */
   staleActivePlans: { issue: number; planPath: string; newestTimestamp: string | null }[];
+  /**
+   * Runtime state files git still tracks (#307), e.g. `.tiki/state.json`.
+   * Optional on the mirror so older reports (and test fixtures) still type;
+   * the Rust side always sends it (`[]` when healthy).
+   */
+  trackedRuntimeState?: string[];
 }
 
 /** Severity of a single finding row in the panel. */
@@ -169,6 +175,16 @@ export function diagnosticsSummary(report: DiagnosticsReport): DiagnosticsSummar
         .map((p) => `#${p.issue}`)
         .join(", ")} — Fix archives them`,
       action: "archiveStalePlans",
+    });
+  }
+
+  // #307: tracked runtime state is genuine drift — every checkout/merge/pull
+  // overwrites live state with a commit snapshot.
+  const trackedRuntime = report.trackedRuntimeState ?? [];
+  if (trackedRuntime.length > 0) {
+    warnings.push({
+      level: "warn",
+      message: `Runtime state is tracked in git: ${trackedRuntime.join(", ")} — add it to .gitignore and run git rm --cached`,
     });
   }
 

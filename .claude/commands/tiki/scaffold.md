@@ -132,18 +132,15 @@ separate capabilities that append to this same flow; this stage ends with a clea
     ```
     where `<#N>` is the dependent issue's own number (`idmap[its localId]`). Issues whose `dependsOn` is empty keep their `## Dependencies` `None` body and need no edit. Re-running Pass B is safe — re-applying the same resolved bodies is idempotent.</step>
 
-  <step>**Write the release definition file with the Write tool.** Group every created issue into one release so the dependency graph renders them — the graph only shows issues grouped into a release; ungrouped issues are not even nodes. **Write `.tiki/releases/{version}.json` with the Write tool** (`{version}` = the manifest's `version`; create `.tiki/releases/` if absent), with this shape:
-    ```json
-    {
-      "version": "{version}",
-      "status": "active",
-      "issues": [
-        { "number": 101, "title": "Stand up the project skeleton" }
-      ],
-      "createdAt": "{ISO 8601 timestamp now}"
-    }
+  <step>**Create the release definition with `state.mjs release create`.** Group every created issue into one release so the dependency graph renders them — the graph only shows issues grouped into a release; ungrouped issues are not even nodes. Pipe a JSON array of `{ number, title }` objects into the shim (`{version}` = the manifest's `version`); it writes `.tiki/releases/{version}.json` with `status: "active"` and `createdAt`:
+    ```bash
+    node .claude/tiki/scripts/state.mjs release create {version} --issues-json - <<'ISSUES_JSON'
+    [ { "number": 101, "title": "Stand up the project skeleton" } ]
+    ISSUES_JSON
     ```
-    Include EVERY issue from the manifest, each as a `{ number, title }` object using the resolved `#N` from `idmap` and the manifest title. This release grouping is REQUIRED — without it the dependency edges injected in Pass B have no graph to render in. (The framework cannot call `save_tiki_release` — that's a desktop-only Tauri IPC — so author this file with the Write tool, exactly as `release.md` does when no release file exists yet.)</step>
+    **Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
+
+    Include EVERY issue from the manifest, each as a `{ number, title }` object using the resolved `#N` from `idmap` and the manifest title. This release grouping is REQUIRED — without it the dependency edges injected in Pass B have no graph to render in. (Never author the def with the Write tool: `state.mjs release` owns the def lifecycle, exactly as in `release.md`.)</step>
 
   <step>**Backfill the brief front-matter.** Edit `.tiki/research/<slug>-brief.md` so its `issues: []` front-matter key lists the real created numbers, e.g. `issues: [101, 102, 103]` (ascending). This closes the loop the front-matter schema's `# backfilled with real #N after the spine is pushed` comment promised, so the brief surfaces the live issues during `/tiki:plan` and `/tiki:execute`.</step>
 
