@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 304,
+    "title": "Reconciler and kanban drop re-worked issues",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/304"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "A re-worked issue is healed forward, not deleted; its journal survives pruning",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test --test-name-pattern=\"#304\" packages/framework/__tests__/reconcile-state.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:51:37.420Z",
+        "command": "node --test --test-name-pattern=\"#304\" packages/framework/__tests__/reconcile-state.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 1345,
+        "outputHash": "sha256:f3ce0513b5a029d8b90742f9f14231e95443d7139ff6d80c0335dcc3345fddc5",
+        "tail": "ok 4 - \\#304 REWORK: legacy history records without completedAt keep the old rule (removed)\n  ---\n  duration_ms: 13.7766\n  type: 'test'\n  ...\n# Subtest: \\#304 REWORK: journal lines newer than the ship survive pruning and still bootstrap\nok 5 - \\#304 REWORK: journal lines newer than the ship survive pruning and still bootstrap\n  ---\n  duration_ms: 20.0119\n  type: 'test'\n  ...\n1..5\n# tests 5\n# suites 0\n# pass 5\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 604.52",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:51:37.420Z"
+    },
+    {
+      "id": "SC2",
+      "description": "The reworked-shipped-issue fixture holds at the framework layer",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test packages/framework/__tests__/drift-harness.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:51:53.367Z",
+        "command": "node --test packages/framework/__tests__/drift-harness.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 15943,
+        "outputHash": "sha256:07315a0fb797e17253a924e8546d2bf14e230162a3cc58442cbbea0de83f90d9",
+        "tail": "ok 19 - SC5: mutated mid-execute copy fails the framework checkers\n  ---\n  duration_ms: 26.789\n  type: 'test'\n  ...\n# Subtest: evidence-criteria: ship-check and ship-finalize refuse; verify-criteria keeps SC2 unverified\nok 20 - evidence-criteria: ship-check and ship-finalize refuse; verify-criteria keeps SC2 unverified\n  ---\n  duration_ms: 907.4985\n  type: 'test'\n  ...\n1..20\n# tests 20\n# suites 0\n# pass 20\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 15129.9988",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:51:53.367Z"
+    },
+    {
+      "id": "SC3",
+      "description": "The kanban keeps in-flight work out of Completed",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/driftHarnessFixtures.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:52:20.259Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/driftHarnessFixtures.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 26892,
+        "outputHash": "sha256:3371d9a55c76c140c0a72f87fa3d1e46fadba446e43f3d7948b5cf8b1e0b9e44",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  1 passed (1)\n      Tests  95 passed (95)\n   Start at  09:52:07\n   Duration  12.55s (transform 591ms, setup 0ms, import 769ms, tests 120ms, environment 1ms)",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:52:20.259Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits bb0d661.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ],
+    "SC2": [
+      1,
+      2
+    ],
+    "SC3": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:07.094Z"
+}

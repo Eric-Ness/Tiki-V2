@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 308,
+    "title": "Worktree plans and parentRelease",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/308"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Plan create, phase update and archive from a linked worktree land in the main .tiki; children carry parentRelease",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test packages/framework/__tests__/release-lifecycle.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:53:39.010Z",
+        "command": "node --test packages/framework/__tests__/release-lifecycle.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 9314,
+        "outputHash": "sha256:dd9115775452a4a33f47cdf4ff1f4ce17c8e370a50c0d950ceaa29e6c5085a74",
+        "tail": "ok 7 - release progress: a pending release with one child started derives EXECUTE; no child started derives nothing (\\#312)\n  ---\n  duration_ms: 27.2648\n  type: 'test'\n  ...\n# Subtest: --print report mirrors the derived release progress read-only (\\#312)\nok 8 - --print report mirrors the derived release progress read-only (\\#312)\n  ---\n  duration_ms: 16.9739\n  type: 'test'\n  ...\n1..8\n# tests 8\n# suites 0\n# pass 8\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 8707.8723",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:53:39.010Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits 31e9015.",
+      "addressesCriteria": [
+        "SC1"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:21.176Z"
+}

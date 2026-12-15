@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 309,
+    "title": "Desktop read recovery",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/309"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Store clearing, per-entry error cards, resync poll and stale marker",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/tikiReadPath.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:53:46.858Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/tikiReadPath.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 6679,
+        "outputHash": "sha256:29e6b8c39bd66175323f765ff00785e215e2405ac93c9b968beb989eb4b2eebd",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  1 passed (1)\n      Tests  15 passed (15)\n   Start at  09:53:44\n   Duration  1.84s (transform 883ms, setup 0ms, import 1.12s, tests 77ms, environment 0ms)",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:53:46.858Z"
+    },
+    {
+      "id": "SC2",
+      "description": "Watcher restarts on errors and .tiki replacement; per-entry state loading",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml watcher",
+        "expect": "/test result: ok\\. [1-9]\\d* passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:55:03.003Z",
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml watcher",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 76142,
+        "outputHash": "sha256:d508ae99ccf7e3c0ec817ee4b84c48782810942b8a6a8e03bc898ef3850c3f2f",
+        "tail": "test watcher::tests::live_rename_over_state_json_produces_a_reload ... ok\ntest watcher::tests::live_project_under_backups_folder_gets_events ... ok\ntest watcher::tests::heartbeat_restarts_a_watcher_that_silently_died ... ok\ntest watcher::tests::live_delete_and_recreate_tiki_produces_a_reload_and_reattaches ... ok\ntest watcher::tests::live_tiki_swapped_in_by_rename_produces_a_reload_and_reattaches ... ok\ntest watcher::tests::watch_errors_and_rescan_events_trigger_a_full_rescan_and_restart ... ok\n\ntest result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 2.06s\n\n     Running unittests src\\main.rs (apps\\desktop\\src-tauri\\target\\debug\\deps\\tiki_desktop-2d000e60f71423ce.exe)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n     Running tests\\state_format_compat.rs (apps\\desktop\\src-tauri\\target\\debug\\deps\\state_format_compat-92867cf931940120.exe)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:55:03.003Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits a599269, bff20eb.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ],
+    "SC2": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:24.323Z"
+}
