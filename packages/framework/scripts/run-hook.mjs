@@ -14,7 +14,7 @@
  * Like state.mjs it depends on ZERO third-party packages (the Windows pnpm
  * reparse-point block documented in CLAUDE.md makes adding deps painful).
  *
- * Hook points + env vars (from docs/DESIGN.md and docs/HOOKS.md):
+ * Hook points + env vars (from docs/HOOKS.md):
  *
  *   | Hook           | Env vars                                          |
  *   |----------------|---------------------------------------------------|
@@ -70,7 +70,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // The canonical set of lifecycle hook names. Used for validation and for the
-// default-script fallback. Mirrors docs/DESIGN.md's hook table.
+// default-script fallback. Mirrors docs/HOOKS.md's hook table.
 const KNOWN_HOOKS = new Set([
   "pre-execute",
   "post-execute",

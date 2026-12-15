@@ -14,7 +14,7 @@ Tiki turns a GitHub issue into a shipped commit through a deterministic pipeline
 
 LLM coding agents struggle with anything bigger than a single prompt. Context fills up, work drifts, success criteria get forgotten halfway through. The usual fix is to bolt on more prompting — but the real problem is that the **shape** of going from "GitHub issue" to "shipped code" is a structured pipeline with clear handoff points, and most agent tooling treats it as one blob.
 
-Tiki encodes that pipeline as workflow commands you run inside Claude Code. Each step runs in **fresh context** via sub-agents, so you can take a 12-phase issue from a cold start without ever bumping a context limit. State lives in `.tiki/state.json` so a crash, restart, or context compaction never loses your place. And the desktop app watches that state file and renders the pipeline live — kanban columns move, success criteria tick green, terminals associate with the work they're running.
+Tiki encodes that pipeline as workflow commands you run inside Claude Code. EXECUTE runs each phase in **fresh context** via sub-agents, so you can take a 12-phase issue from a cold start without bumping a context limit. Progress is recorded in `.tiki/state.json` and the plan files, so a crash, restart, or context compaction can resume where the artifacts say you are. And the desktop app watches that state file and renders the pipeline live — kanban columns move, success criteria tick green, terminals associate with the work they're running.
 
 Two pieces ship together:
 
@@ -43,7 +43,7 @@ Each step is its own slash command:
 - **`/tiki:review N`** — analyzes the issue, derives explicit success criteria
 - **`/tiki:plan N`** — breaks the work into numbered phases with file lists and dependencies
 - **`/tiki:audit N`** — validates the plan before any code is touched (file conflicts, missing deps, etc.)
-- **`/tiki:execute N`** — runs each phase in a fresh sub-agent, verifies against the success criteria, advances state between phases
+- **`/tiki:execute N`** — runs each phase in a fresh sub-agent, checks the phase's verification steps (self-reported today; see [#314](https://github.com/Eric-Ness/Tiki-V2/issues/314)), advances state between phases
 - **`/tiki:ship N`** — commits, pushes, closes the issue, appends to history
 - **`/tiki:yolo N`** — runs all six in sequence, pausing only on audit failure or phase verification failure
 
@@ -163,7 +163,7 @@ All Tiki workflow state lives in a `.tiki/` directory at the root of the project
 State mutation goes through one of two shims so transitions stay legal and atomic:
 
 - **`packages/framework/scripts/state.mjs`** — Node CLI used by framework commands
-- **`apps/desktop/src-tauri/src/state_transition.rs`** — Rust IPC used by the desktop app
+- **`apps/desktop/src-tauri/src/state_transition.rs`** — typed Rust IPC with the same table (currently unused by the UI; the desktop's Pause/Reset/Remove buttons write through `update_work_status`, see [docs/DESIGN.md](docs/DESIGN.md#4-writers))
 
 Both mirror the canonical transition table at [`packages/shared/src/types/transitions.ts`](packages/shared/src/types/transitions.ts). Direct edits to `state.json` are discouraged outside the two narrow exceptions documented in `ship.md` and `execute.md`.
 
@@ -281,18 +281,21 @@ Four design ideas do most of the load-bearing work:
 
 - **GitHub as the source of truth.** Issues, milestones, and PRs live in GitHub. Tiki doesn't reinvent issue tracking — it orchestrates work against what's already there.
 - **Fresh context per phase.** Each execute phase runs in its own sub-agent invocation. Phase summaries carry forward as text; the agent never accumulates context across phases.
-- **One state file, one shape.** `.tiki/state.json` is the single source of truth for active work. Both products read it; both products mutate it through the same transition table.
+- **One state file, one shape.** `.tiki/state.json` is the single source of truth for active work. Both products read it. The framework mutates it through `state.mjs`, and a `Stop`-hook reconciler re-derives each issue's step from its artifacts (plans, audit flag, phase status, journal) to heal missed updates. Known gaps are tracked in epic #315.
 - **Multi-context by default.** Multiple terminals can run different issues in parallel against the same project — terminal IDs are tracked per work item so the detail panel always knows which terminal is running which issue.
 
-For the full architecture document — including the parallel-execution algorithm, lifecycle hooks, error recovery, and the desktop app's component layout — see [docs/DESIGN.md](docs/DESIGN.md).
+For the full architecture — writers, transition table, reconciler rules, distribution channels and the desktop data flow — see [docs/DESIGN.md](docs/DESIGN.md). For what is still unreliable and why, see [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md).
 
 ---
 
 ## Documentation
 
-- [docs/DESIGN.md](docs/DESIGN.md) — Full architecture and design (workflow internals, IPC, state machine, parallel execution)
+- [docs/DESIGN.md](docs/DESIGN.md) — Current architecture, verified against code (writers, state machine, reconciler, desktop data flow)
+- [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) — December 2026 review: full issue audit, root causes of state drift, fix plan (epic #315)
+- [docs/SELF-IMPROVEMENT.md](docs/SELF-IMPROVEMENT.md) — Proposal: independent verifier/coach loops and test-first evidence
 - [docs/HOOKS.md](docs/HOOKS.md) — Lifecycle hook system: registry, env vars, block-vs-warn policy
-- [docs/PLANNING-NOTES.md](docs/PLANNING-NOTES.md) — Planning context and handoff notes
+- [docs/ARCHITECTURE-REVIEW-2026-06.md](docs/ARCHITECTURE-REVIEW-2026-06.md) — June 2026 architecture diagnosis
+- [docs/archive/](docs/archive/) — Superseded February 2026 design and planning docs
 - [docs/ENHANCEMENT-IDEAS.md](docs/ENHANCEMENT-IDEAS.md) — Backlog of small/medium enhancements
 - [CHANGELOG.md](CHANGELOG.md) — Human-readable release history
 - [CLAUDE.md](CLAUDE.md) — Project guidance for Claude Code (build commands, gotchas, conventions)

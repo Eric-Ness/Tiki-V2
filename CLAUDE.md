@@ -11,7 +11,7 @@ Tiki v2 is a GitHub-issue-centric workflow framework for Claude Code. It orchest
 This is a **pnpm monorepo** with three main packages:
 
 - `packages/shared` - TypeScript types and JSON schemas (`@tiki/shared`)
-- `packages/framework` - Claude Code commands (7 core workflow commands)
+- `packages/framework` - Claude Code commands (12 `/tiki:*` commands) + Node scripts they call (`scripts/*.mjs`) + plugin manifest/hooks
 - `apps/desktop` - Tauri desktop app (React frontend + Rust backend)
 
 ## Development Commands
@@ -41,40 +41,62 @@ pnpm lint                 # ESLint
 ### Tiki State System
 
 All state lives in `.tiki/` directory:
-- `.tiki/state.json` - Central state file (work keyed by ID: `issue:42`, `release:v1.2`)
-- `.tiki/plans/issue-N.json` - Phase definitions per issue
-- `.tiki/releases/v1.1.json` - Release groupings
+- `.tiki/state.json` - Central state file: `activeWork` (keyed by ID: `issue:42`, `release:v1.2`) + `history`. **Tracked in git in this repo**, so checkouts/merges can roll it back.
+- `.tiki/journal.ndjson` - Intent log (one line per command start); read by the reconciler
+- `.tiki/plans/issue-N.json` - Phase definitions per issue; shipped plans move to `plans/archive/`
+- `.tiki/releases/v1.1.json` - Release groupings; shipped defs move to `releases/archive/` ("location is truth")
+- `.tiki/config.json` - Test, auto-heal and parallel-execution settings
 - `.tiki/research/*.md` - Domain knowledge
-- `.tiki/commands/*.md` - Project-specific custom commands
-- `.tiki/hooks/*.sh` - Lifecycle scripts
+- `.tiki/hooks/hooks.json` + scripts - Lifecycle hooks (see below)
+- (`.tiki/commands/` is a reserved path constant in `@tiki/shared`; custom commands have no runtime support yet)
+
+Full architecture, writers table, transition table and reconciler rules: [docs/DESIGN.md](docs/DESIGN.md).
 
 ### Desktop App Architecture
 
 **Frontend (React + TypeScript):**
-- Components organized by feature: `layout/`, `sidebar/`, `terminal/`, `detail/`
+- Components organized by feature: `layout/`, `sidebar/`, `terminal/`, `detail/`, `kanban/`, `dependencies/`, `releases/`, `settings/`, `recovery/`, `work/`
+- Display status is derived in `src/utils/deriveDisplayStatus.ts` (kanban + detail); the Active Work sidebar still renders raw `activeWork`
 - State management via Zustand stores in `src/stores/`
 - Terminal emulation with xterm.js
 
 **Backend (Rust + Tauri):**
 - `src-tauri/src/commands.rs` - IPC commands exposed to frontend
 - `src-tauri/src/watcher.rs` - File system watcher for `.tiki/` changes
-- `src-tauri/src/state.rs` - Application state management
+- `src-tauri/src/state.rs` - serde types for `.tiki/` files (lenient legacy shims)
+- `src-tauri/src/fs_utils.rs` - resilient JSON reads, atomic writes
+- `src-tauri/src/github/` - all GitHub access via `gh`; `src-tauri/src/terminal/` - PTY
 
 ### Framework Commands
 
-Hybrid Markdown + XML format (see `packages/framework/commands/`):
-- `get.md` - Fetch GitHub issue
-- `review.md` - Analyze issue
-- `plan.md` - Break into phases
-- `audit.md` - Validate plan
-- `execute.md` - Run phases with sub-agents
-- `ship.md` - Commit, push, close
-- `yolo.md` - Full automated pipeline
+Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed copies in `.claude/commands/tiki/` must stay byte-identical (guard test `commands-sync`).
+- `get.md` - Fetch GitHub issue (`/tiki:get`)
+- `review.md` - Analyze issue, draft success criteria (`/tiki:review`)
+- `plan.md` - Break into phases (`/tiki:plan`)
+- `audit.md` - Validate plan (`/tiki:audit`)
+- `execute.md` - Run phases with sub-agents (`/tiki:execute`)
+- `ship.md` - Commit, push, close, tear down state (`/tiki:ship`)
+- `yolo.md` - Full automated pipeline (`/tiki:yolo`)
+- `release.md` - Run every issue in a release in dependency waves, then bump/PR/tag (`/tiki:release`)
+- `research.md` - Capture domain knowledge into `.tiki/research/` (`/tiki:research`)
+- `scaffold.md` - Greenfield interview → brief + epic/issue spine (`/tiki:scaffold`)
+- `claudemd.md` - Generate a project CLAUDE.md from a scaffold brief (`/tiki:claudemd`)
+- `version.md` - Show installed versions, check for updates (`/tiki:version`)
+
+### Framework Scripts (`packages/framework/scripts/`, Node built-ins only)
+
+- `state.mjs` - state.json shim: `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`
+- `plan.mjs` - plan-file field updates: `phase`, `verify-criteria`, `audited`
+- `reconcile-state.mjs` - derives state from artifacts; runs automatically on `Stop`/`SubagentStop` hooks (`--print` for a dry snapshot)
+- `run-hook.mjs` - lifecycle hook runner
+- `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
+- `mark-audited.mjs` - legacy (folded into `plan.mjs audited`)
+- `migrate-stale-artifacts.mjs` - one-time #300 cleanup
 
 ### Type System
 
 Core types in `@tiki/shared`:
-- `WorkStatus`: `'pending' | 'planning' | 'executing' | 'paused' | 'shipping' | 'completed' | 'failed'`
+- `WorkStatus`: `'pending' | 'reviewing' | 'planning' | 'executing' | 'paused' | 'shipping' | 'completed' | 'failed'`
 - `PhaseStatus`: `'pending' | 'executing' | 'completed' | 'failed' | 'skipped'`
 - `Work`: `IssueWork | ReleaseWork` - discriminated union for work items
 
@@ -89,8 +111,8 @@ Core types in `@tiki/shared`:
 
 The framework has **two** mirrored implementations of the state-transition contract:
 
-- `apps/desktop/src-tauri/src/state_transition.rs` — typed Rust IPC the desktop app calls
-- `packages/framework/scripts/state.mjs` — bash-callable Node CLI mirror for framework commands
+- `packages/framework/scripts/state.mjs` — bash-callable Node CLI used by framework commands (the real writer)
+- `apps/desktop/src-tauri/src/state_transition.rs` — typed Rust IPC. **No frontend code calls it today**; it is kept in parity by tests only. The desktop's actual writer is `update_work_status` in `commands.rs` (Pause/Reset/Remove), which takes no lock and skips the transition table.
 
 Framework commands (`.claude/commands/tiki/*.md`) must mutate `state.json` via the shim, not raw JSON writes:
 
@@ -100,7 +122,9 @@ node packages/framework/scripts/state.mjs transition issue:42 \
   --phase-current 2 --phase-total 5 --phase-status executing
 ```
 
-The canonical transition table lives at `packages/shared/src/types/transitions.ts` and both implementations mirror it. The shim validates transitions (rejects illegal pairs with exit 1), preserves `parentRelease`, and atomically writes via temp-file + rename. Acknowledged direct-JSON exceptions are noted inline in `ship.md` (history append, entry deletion) and `execute.md` (`parallelExecution` field).
+The canonical transition table lives at `packages/shared/src/types/transitions.ts` and both implementations mirror it. The shim validates transitions (rejects illegal pairs with exit 1), preserves `parentRelease`, and atomically writes via temp-file + rename. The old direct-JSON exceptions were replaced by `remove`, `append-history` and `parallel` (#275). Remaining raw writes by the model: plan files are created with the Write tool and archived with `mv`; release defs are written by prose in `release.md`.
+
+**The shim only protects calls that happen.** Every transition is a bash line in command prose that Claude may skip; no command file contains a literal `--to-status failed` or `paused`, and none says what to do when the shim exits 1. The `Stop`-hook reconciler heals forward progress only. Read [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) before changing state handling.
 
 ## Known Environment Gotchas
 
@@ -130,12 +154,15 @@ WSL is an alternative durable fix (bypasses the Windows reparse-point check enti
 
 ## Lifecycle Hooks
 
-The `.tiki/hooks/` lifecycle hook system (DESIGN.md §"Lifecycle Hooks") is **implemented** as a real runner: `packages/framework/scripts/run-hook.mjs` (Node built-ins only, mirrors `state.mjs` conventions). EXECUTE fires `pre-execute` / `phase-start` / `phase-complete` / `post-execute`; SHIP fires `pre-ship` / `post-ship`. The `execute.md` and `ship.md` command files invoke it at each point. `pre-*` hooks BLOCK on non-zero exit (pause the pipeline); `post-*` / `phase-*` hooks WARN only. Registry lives at `.tiki/hooks/hooks.json` (all sample hooks ship **disabled**). See [docs/HOOKS.md](docs/HOOKS.md) for the full contract.
+The `.tiki/hooks/` lifecycle hook system is **implemented** as a real runner: `packages/framework/scripts/run-hook.mjs` (Node built-ins only, mirrors `state.mjs` conventions). EXECUTE fires `pre-execute` / `phase-start` / `phase-complete` / `post-execute`; SHIP fires `pre-ship` / `post-ship`. The `execute.md` and `ship.md` command files ask Claude to invoke it at each point (so, like transitions, a hook fires only if that line is run). `pre-*` hooks BLOCK on non-zero exit (pause the pipeline); `post-*` / `phase-*` hooks WARN only. Registry lives at `.tiki/hooks/hooks.json` (all sample hooks ship **disabled**). See [docs/HOOKS.md](docs/HOOKS.md) for the full contract.
 
 ## Documentation
 
-- [docs/DESIGN.md](docs/DESIGN.md) - Full architecture (773 lines)
+- [docs/DESIGN.md](docs/DESIGN.md) - Current architecture, verified against code 2026-12-15 (writers, transition table, reconciler, desktop data flow)
+- [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) - December 2026 review: why state still drifts, full GitHub issue audit, fix plan
+- [docs/ARCHITECTURE-REVIEW-2026-06.md](docs/ARCHITECTURE-REVIEW-2026-06.md) - June 2026 diagnosis ("reported, not derived") and the epics it produced
+- [docs/SELF-IMPROVEMENT.md](docs/SELF-IMPROVEMENT.md) - Proposal: independent verifier + coach loops, executable success criteria, test-first evidence
 - [docs/HOOKS.md](docs/HOOKS.md) - Lifecycle hook system (registry, env vars, block-vs-warn policy)
-- [docs/PLANNING-NOTES.md](docs/PLANNING-NOTES.md) - Planning context and decisions
-- [docs/ENHANCEMENT-IDEAS.md](docs/ENHANCEMENT-IDEAS.md) - Backlog of small/medium enhancements (E1–E48)
+- [docs/ENHANCEMENT-IDEAS.md](docs/ENHANCEMENT-IDEAS.md) - Backlog of small/medium enhancements (E1–E68)
+- [docs/archive/](docs/archive/) - Superseded Feb 2026 design/planning docs
 - [CHANGELOG.md](CHANGELOG.md) - Human-readable release history

@@ -1,772 +1,279 @@
-# Tiki v2 Design Document
+# Tiki Architecture
 
-## Overview
-
-Tiki v2 is a complete rewrite of the GitHub-issue-centric workflow framework for Claude Code. This document defines the architecture, state management, command structure, and style guidelines for the rewrite.
-
-## Core Philosophy
-
-1. **GitHub as Source of Truth** - Issues and milestones live in GitHub, Tiki orchestrates work against them
-2. **Fresh Context Execution** - Break large work into phases, execute each with sub-agents to sidestep context limits
-3. **Single State File** - One `state.json` tracks all execution contexts (no fragmentation)
-4. **Lean Commands** - Minimal flags, most commands take just an issue number or version
-5. **Multi-Context Support** - Multiple terminal sessions can work on different issues/releases simultaneously
-
----
-
-## Architecture Flowchart
-
-```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                              GITHUB                                           │
-│                        (Source of Truth)                                      │
-│                                                                               │
-│    ┌─────────────┐         ┌─────────────┐         ┌─────────────┐          │
-│    │   Issues    │         │  Milestones │         │   Labels    │          │
-│    │  (#1, #2..) │         │   (v1.0..)  │         │ (bug, feat) │          │
-│    └──────┬──────┘         └──────┬──────┘         └─────────────┘          │
-└───────────┼────────────────────────┼─────────────────────────────────────────┘
-            │                        │
-            │    ┌───────────────────┘
-            │    │
-            ▼    ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                           TIKI LAYER                                          │
-│                                                                               │
-│  ┌────────────────────────────────────────────────────────────────────────┐  │
-│  │                         state.json                                      │  │
-│  │                   (Single Source of Truth)                              │  │
-│  │                                                                         │  │
-│  │  {                                                                      │  │
-│  │    "contexts": {                                                        │  │
-│  │      "ctx-abc123": {        // Terminal 1                               │  │
-│  │        "type": "issue",                                                 │  │
-│  │        "issue": 34,                                                     │  │
-│  │        "phase": { "current": 2, "total": 5 },                          │  │
-│  │        "status": "executing"                                            │  │
-│  │      },                                                                 │  │
-│  │      "ctx-def456": {        // Terminal 2                               │  │
-│  │        "type": "release",                                               │  │
-│  │        "version": "v1.1",                                               │  │
-│  │        "currentIssue": 35,                                              │  │
-│  │        "status": "executing"                                            │  │
-│  │      }                                                                  │  │
-│  │    },                                                                   │  │
-│  │    "history": { "lastIssue": 33, "lastRelease": "v1.0" }               │  │
-│  │  }                                                                      │  │
-│  └────────────────────────────────────────────────────────────────────────┘  │
-│                                                                               │
-│  ┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐  │
-│  │ plans/issue-N.json  │  │ releases/v1.1.json  │  │   research/*.md     │  │
-│  │  (phase definitions)│  │  (issue grouping)   │  │ (domain knowledge)  │  │
-│  └─────────────────────┘  └─────────────────────┘  └─────────────────────┘  │
-│                                                                               │
-└──────────────────────────────────────────────────────────────────────────────┘
-            │
-            ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                        CORE WORKFLOW                                          │
-│                                                                               │
-│     ┌─────────┐                                                               │
-│     │  INIT   │  (greenfield: new-project / brownfield: install)             │
-│     └────┬────┘                                                               │
-│          │                                                                    │
-│          ▼                                                                    │
-│     ┌─────────┐     ┌─────────┐     ┌─────────┐     ┌─────────┐             │
-│     │   GET   │────▶│ REVIEW  │────▶│  PLAN   │────▶│  AUDIT  │             │
-│     │   #34   │     │  #34    │     │   #34   │     │   #34   │             │
-│     └─────────┘     └─────────┘     └─────────┘     └────┬────┘             │
-│                                                          │                   │
-│                                                          ▼                   │
-│     ┌─────────┐                                    ┌───────────┐             │
-│     │  SHIP   │◀───────────────────────────────────│  EXECUTE  │             │
-│     │   #34   │                                    │    #34    │             │
-│     └─────────┘                                    └───────────┘             │
-│          │                                               │                   │
-│          │                                               │                   │
-│          │         ┌─────────────────────────────────────┘                   │
-│          │         │                                                         │
-│          │         ▼                                                         │
-│          │    ┌─────────────────────────────────────────────────────────┐   │
-│          │    │              PHASE EXECUTION (Sub-Agents)                │   │
-│          │    │                                                          │   │
-│          │    │   Phase 1        Phase 2        Phase 3        Phase N   │   │
-│          │    │  ┌───────┐      ┌───────┐      ┌───────┐      ┌───────┐ │   │
-│          │    │  │ Task  │─────▶│ Task  │─────▶│ Task  │─────▶│ Task  │ │   │
-│          │    │  │ Agent │      │ Agent │      │ Agent │      │ Agent │ │   │
-│          │    │  └───────┘      └───────┘      └───────┘      └───────┘ │   │
-│          │    │      │              │              │              │      │   │
-│          │    │      ▼              ▼              ▼              ▼      │   │
-│          │    │  [summary]      [summary]      [summary]      [summary]  │   │
-│          │    │      │              │              │              │      │   │
-│          │    │      └──────────────┴──────────────┴──────────────┘      │   │
-│          │    │                         │                                │   │
-│          │    │              Passed to next phase                        │   │
-│          │    └─────────────────────────────────────────────────────────┘   │
-│          │                                                                   │
-│          ▼                                                                   │
-│     ┌─────────┐                                                              │
-│     │ COMPLETE│  Issue closed on GitHub, state updated                      │
-│     └─────────┘                                                              │
-│                                                                               │
-└──────────────────────────────────────────────────────────────────────────────┘
-
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                        RELEASE WORKFLOW                                       │
-│                                                                               │
-│     ┌──────────────┐     ┌──────────────┐     ┌──────────────┐              │
-│     │ release:new  │────▶│ release:add  │────▶│ release:yolo │              │
-│     │    v1.1      │     │  #34 #35 #36 │     │     v1.1     │              │
-│     └──────────────┘     └──────────────┘     └──────┬───────┘              │
-│                                                       │                      │
-│                                         ┌─────────────┼─────────────┐        │
-│                                         │             │             │        │
-│                                         ▼             ▼             ▼        │
-│                                    ┌────────┐   ┌────────┐   ┌────────┐     │
-│                                    │ yolo   │   │ yolo   │   │ yolo   │     │
-│                                    │  #34   │   │  #35   │   │  #36   │     │
-│                                    └────────┘   └────────┘   └────────┘     │
-│                                         │             │             │        │
-│                                         └─────────────┼─────────────┘        │
-│                                                       │                      │
-│                                                       ▼                      │
-│                                              ┌──────────────┐                │
-│                                              │ release:ship │                │
-│                                              │     v1.1     │                │
-│                                              └──────────────┘                │
-│                                                                               │
-└──────────────────────────────────────────────────────────────────────────────┘
-
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                        YOLO MODE (Automated Pipeline)                         │
-│                                                                               │
-│     yolo #34                                                                  │
-│         │                                                                     │
-│         ▼                                                                     │
-│     ┌───────┐   ┌────────┐   ┌──────┐   ┌───────┐   ┌─────────┐   ┌──────┐ │
-│     │  get  │──▶│ review │──▶│ plan │──▶│ audit │──▶│ execute │──▶│ ship │ │
-│     └───────┘   └────────┘   └──────┘   └───────┘   └─────────┘   └──────┘ │
-│                                                                               │
-│     All steps automated, fresh context per phase                             │
-│                                                                               │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
+> **Last verified against code: 2026-12-15** (commit `360c48d`, v1.0.1).
+> This replaces the February 2026 design spec, now at
+> [archive/DESIGN-2026-02.md](archive/DESIGN-2026-02.md). It describes what the code
+> **does**, including where it falls short. Where the two disagree, the code wins and
+> this file should be fixed.
+>
+> Related: [REVIEW-2026-12.md](REVIEW-2026-12.md) (current weaknesses and the issue
+> audit), [ARCHITECTURE-REVIEW-2026-06.md](ARCHITECTURE-REVIEW-2026-06.md) (the June
+> diagnosis), [HOOKS.md](HOOKS.md) (lifecycle hooks),
+> [SELF-IMPROVEMENT.md](SELF-IMPROVEMENT.md) (proposed verifier/coach loops).
 
 ---
 
-## State Management
+## 1. What Tiki is
 
-### Single State File: `.tiki/state.json`
-
-The state file supports multiple concurrent execution contexts (for multiple terminals/tabs).
-
-```json
-{
-  "schemaVersion": 1,
-  "contexts": {
-    "ctx-a1b2c3": {
-      "type": "issue",
-      "createdAt": "2026-02-02T10:00:00Z",
-      "lastActivity": "2026-02-02T10:30:00Z",
-      "issue": {
-        "number": 34,
-        "title": "Add user authentication"
-      },
-      "phase": {
-        "current": 2,
-        "total": 5,
-        "status": "executing"
-      }
-    },
-    "ctx-d4e5f6": {
-      "type": "release",
-      "createdAt": "2026-02-02T09:00:00Z",
-      "lastActivity": "2026-02-02T11:00:00Z",
-      "release": {
-        "version": "v1.1",
-        "issues": [35, 36, 37],
-        "currentIssue": 36,
-        "completedIssues": [35]
-      },
-      "phase": {
-        "current": 3,
-        "total": 4,
-        "status": "executing"
-      }
-    }
-  },
-  "history": {
-    "lastCompletedIssue": {
-      "number": 33,
-      "completedAt": "2026-02-01T15:00:00Z"
-    },
-    "lastCompletedRelease": {
-      "version": "v1.0",
-      "completedAt": "2026-01-28T12:00:00Z"
-    }
-  }
-}
-```
-
-### Context ID Generation
-
-Each terminal session gets a unique context ID:
-- Generated on first command (e.g., `get 34`)
-- Stored in environment or session file
-- Allows multiple parallel executions without conflict
-
-### Plan Files: `.tiki/plans/issue-N.json`
-
-Phase definitions and progress live here (not duplicated in state.json):
-
-```json
-{
-  "issue": {
-    "number": 34,
-    "title": "Add user authentication",
-    "url": "https://github.com/org/repo/issues/34"
-  },
-  "createdAt": "2026-02-02T10:00:00Z",
-  "successCriteria": [
-    { "id": "SC1", "category": "functional", "description": "Users can log in" },
-    { "id": "SC2", "category": "testing", "description": "Auth tests pass" }
-  ],
-  "phases": [
-    {
-      "number": 1,
-      "title": "Create auth module structure",
-      "status": "completed",
-      "completedAt": "2026-02-02T10:15:00Z",
-      "content": "...",
-      "verification": ["Files created", "Module exports work"],
-      "addressesCriteria": ["SC1"],
-      "files": ["src/auth/index.ts", "src/auth/types.ts"]
-    },
-    {
-      "number": 2,
-      "title": "Implement login endpoint",
-      "status": "in_progress",
-      "content": "...",
-      "verification": ["Endpoint responds", "Returns JWT"],
-      "addressesCriteria": ["SC1"],
-      "files": ["src/auth/login.ts", "src/routes/auth.ts"]
-    }
-  ],
-  "coverageMatrix": {
-    "SC1": [1, 2, 3],
-    "SC2": [4]
-  }
-}
-```
-
----
-
-## Command Structure
-
-### Design Principles
-
-1. **Minimal arguments** - Most commands take just an issue number or version
-2. **No unnecessary flags** - Remove rarely-used options
-3. **Consistent naming** - `verb` for issue commands, `release:verb` for release commands
-4. **Natural language** - Commands read like actions
-
-### Core Commands (Issue Workflow)
-
-| Command | Arguments | Description |
-|---------|-----------|-------------|
-| `get` | `<issue>` | Fetch and display a GitHub issue |
-| `review` | `<issue>` | Analyze issue before planning |
-| `plan` | `<issue>` | Break issue into executable phases |
-| `audit` | `<issue>` | Validate plan before execution |
-| `execute` | `<issue>` | Run phases with sub-agents |
-| `ship` | `<issue>` | Commit, push, close issue |
-| `yolo` | `<issue>` | Full pipeline (get→review→plan→audit→execute→ship) |
-
-### Release Commands
-
-| Command | Arguments | Description |
-|---------|-----------|-------------|
-| `release:new` | `<version>` | Create a new release, select issues |
-| `release:add` | `<issues...>` | Add issues to current/specified release |
-| `release:status` | `[version]` | Show release progress |
-| `release:yolo` | `<version>` | Execute all issues in release |
-| `release:ship` | `<version>` | Tag, close milestone, archive |
-
-### Execution Control
-
-| Command | Arguments | Description |
-|---------|-----------|-------------|
-| `pause` | | Save current context for later |
-| `resume` | | Continue paused work |
-| `heal` | | Auto-diagnose and fix failed phase |
-| `skip` | `<phase>` | Skip a phase |
-| `redo` | `<phase>` | Re-execute a phase |
-
-### Project Setup & Maintenance
-
-| Command | Arguments | Description |
-|---------|-----------|-------------|
-| `init` | | Initialize Tiki (detects greenfield/brownfield) |
-| `update` | | Update Tiki to latest version (pulls from source repo) |
-
-### Support Commands
-
-| Command | Arguments | Description |
-|---------|-----------|-------------|
-| `state` | | Show current execution state |
-| `research` | `<topic>` | Research a domain before planning |
-| `knowledge` | `<action>` | Manage institutional knowledge |
-| `debug` | | Start debugging session |
-
----
-
-## Project Initialization
-
-### Greenfield (New Project)
-
-```
-tiki init
-├── Detect: No existing codebase
-├── Ask: Project name, type, tech stack preferences
-├── Generate: PROJECT.md, basic structure
-├── Create: Initial GitHub issues from requirements
-└── Ready: First issue available for yolo
-```
-
-### Brownfield (Existing Project)
-
-```
-tiki init
-├── Detect: Existing codebase found
-├── Analyze: Tech stack, patterns, structure
-├── Generate: PROJECT.md from analysis
-├── Ask: Confirm detected patterns, any corrections
-├── Optionally: Map existing issues to Tiki format
-└── Ready: Pick an issue to start
-```
-
-### Detection Logic
-
-```
-Is there a package.json / Cargo.toml / go.mod / etc?
-  YES → Brownfield: analyze existing stack
-  NO  → Is src/ or similar structure present?
-    YES → Brownfield: analyze structure
-    NO  → Greenfield: start from scratch
-```
-
----
-
-## Style Guide
-
-### Command Files: Hybrid Markdown + XML
-
-Based on research ([Anthropic docs](https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/use-xml-tags), [performance studies](https://medium.com/@isaiahdupree33/optimal-prompt-formats-for-llms-xml-vs-markdown-performance-insights-cef650b856db)):
-
-- **Claude parses XML tags as natural reasoning delimiters** - 23% higher accuracy on structured tasks
-- **Markdown is 15% more token-efficient** than pure XML
-- **Best practice: Hybrid** - XML tags for structure, Markdown for content
-
-#### Command File Format
-
-```markdown
----
-name: get
-description: Fetch and display a GitHub issue
-argument: <issue-number>
-tools: Bash, Read, AskUserQuestion
----
-
-# Get Issue
-
-<instructions>
-  <step>Parse the issue number from the argument</step>
-  <step>Fetch issue using `gh issue view {number} --json number,title,body,state,labels`</step>
-  <step>Display issue in readable format</step>
-  <step>Offer next actions menu via AskUserQuestion</step>
-</instructions>
-
-<output>
-## Issue #{number}: {title}
-
-**State:** {state}
-**Labels:** {labels}
-**Milestone:** {milestone}
-
-### Description
-{body}
-</output>
-
-<errors>
-  <error type="not-found">Issue #{number} not found. Check the number and try again.</error>
-  <error type="no-gh">GitHub CLI not installed. Run `gh auth login` first.</error>
-</errors>
-
-<next-actions>
-  - Review issue → `/tiki:review {number}`
-  - Plan issue → `/tiki:plan {number}`
-  - Research → `/tiki:research {topic}`
-</next-actions>
-```
-
-#### Why This Format
-
-| Element | Format | Reason |
-|---------|--------|--------|
-| Frontmatter | YAML (`---`) | Tooling compatibility, easy parsing |
-| Instructions | `<instructions>` | Claude treats as clear boundaries |
-| Steps | `<step>` tags | Prevents mixing instructions with examples |
-| Output | `<output>` | Claude knows this is template, not instruction |
-| Errors | `<errors>` | Grouped for easy reference |
-| Content | Markdown | Token-efficient, human-readable |
-
-#### Principles
-
-1. **One XML tag per concern** - instructions, output, errors, next-actions
-2. **Markdown inside tags** - Use headings, lists, code blocks within XML
-3. **No nested conditionals** - Keep logic linear; use separate commands for variants
-4. **Self-contained** - Each command file has everything needed to execute
-
-### State Files
-
-1. **Always validate on write** - Use JSON Schema
-2. **Timestamps in ISO 8601** - `2026-02-02T10:00:00Z`
-3. **IDs are prefixed** - `ctx-`, `SC`, etc.
-4. **Minimal nesting** - Prefer flat structures
-
-### Naming Conventions
-
-| Type | Convention | Example |
-|------|------------|---------|
-| Commands | lowercase verb | `get`, `plan`, `ship` |
-| Release commands | `release:verb` | `release:new`, `release:ship` |
-| Context IDs | `ctx-<random>` | `ctx-a1b2c3` |
-| Criteria IDs | `SC<number>` | `SC1`, `SC2` |
-| Phase status | lowercase | `pending`, `executing`, `completed`, `failed` |
-
----
-
-## Extensibility System
-
-Tiki v2 maintains the hook system and custom commands as the primary extensibility mechanism. This keeps the core lean while allowing project-specific customization.
-
-### Lifecycle Hooks
-
-Hooks are shell scripts that run at specific workflow points.
+Tiki is a workflow framework that runs inside Claude Code and turns a GitHub issue into
+a shipped commit through six steps:
 
 ```text
-.tiki/hooks/
-├── hooks.json          # Registry of active hooks
-├── pre-execute.sh      # Before execution starts
-├── post-execute.sh     # After all phases complete
-├── phase-start.sh      # Before each phase
-├── phase-complete.sh   # After each phase
-├── pre-ship.sh         # Before shipping
-└── post-ship.sh        # After shipping
+GET → REVIEW → PLAN → AUDIT → EXECUTE → SHIP
 ```
 
-**hooks.json Registry:**
+Two products share one version number:
 
-```json
-{
-  "hooks": {
-    "pre-execute": {
-      "script": "pre-execute.sh",
-      "enabled": true
-    },
-    "post-ship": {
-      "script": "post-ship.sh",
-      "enabled": true
-    }
-  }
-}
-```
+| Product | What it is | Where |
+|---|---|---|
+| **Framework** | Slash commands (`/tiki:*`) written as Markdown + XML prompts, plus Node scripts the prompts call to record state | `packages/framework/` |
+| **Desktop** | Tauri app (Rust backend, React frontend) with terminals, a kanban, a dependency graph and a detail panel, all rendering the `.tiki/` files | `apps/desktop/` |
+| Shared contract | JSON schemas, TypeScript types, the canonical transition table, golden fixtures | `packages/shared/` |
 
-**Environment Variables Passed to Hooks:**
+The defining property: **the pipeline's executor is an LLM following prose.** The
+commands describe what to do; Claude does it. Every state change is a bash line in a
+command file that Claude is asked to run. Scripts validate what they are given, but
+nothing forces a script to be called. Most of the reliability work in the project's
+history is about compensating for that (see §7).
 
-| Hook | Variables |
-|------|-----------|
-| pre-execute | `TIKI_ISSUE`, `TIKI_TITLE`, `TIKI_TOTAL_PHASES` |
-| post-execute | `TIKI_ISSUE`, `TIKI_PHASES_COMPLETED` |
-| phase-start | `TIKI_ISSUE`, `TIKI_PHASE`, `TIKI_PHASE_TITLE` |
-| phase-complete | `TIKI_ISSUE`, `TIKI_PHASE`, `TIKI_PHASE_STATUS` |
-| pre-ship | `TIKI_ISSUE`, `TIKI_TITLE` |
-| post-ship | `TIKI_ISSUE`, `TIKI_COMMIT_SHA` |
+## 2. The pipeline, step by step
 
-**Windows Support:** Hooks can be `.sh` (Git Bash) or `.ps1` (PowerShell).
+What each command produces, and which of those artifacts are durable (survive a missed
+state update, so the reconciler can derive the step from disk):
 
-### Custom Commands
+| Command | Does | Writes state via | Durable artifact |
+|---|---|---|---|
+| `/tiki:get N` | Fetches the issue with `gh`, shows it | `state.mjs journal` + `transition --to-status pending --to-step GET`; `state.mjs enrich` caches title/labels | none (journal line only) |
+| `/tiki:review N` | Analyses the issue, drafts success criteria | `transition --to-status reviewing --to-step REVIEW` | none |
+| `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria, phases with files, verification strings, dependencies, coverage matrix | `transition --to-status planning --to-step PLAN` | plan file exists |
+| `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification) | `plan.mjs audited N`; `transition --to-status executing --to-step AUDIT` on pass | `audited: true` in the plan |
+| `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | per phase: `transition … --phase-current`, `plan.mjs phase`, `plan.mjs verify-criteria`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs` | `phases[].status` |
+| `/tiki:ship N` | Tests, commits, pushes, closes the issue, then tears down state | `transition --to-status shipping`, then `remove` + `append-history`, then archives the plan with `mv` | archived plan + closed issue + history record |
+| `/tiki:yolo N` | Runs all six in sequence | as above | as above |
+| `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo`), then version bump, PR, CI, merge, tag | `transition release:vX…`, `release-wave`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` |
+| `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
+| `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
+| `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
+| `/tiki:version` | Shows installed framework/script versions, checks for updates | none | none |
 
-Users can add project-specific commands in `.tiki/commands/`. These extend Tiki without modifying the core.
+Command sources: `packages/framework/commands/*.md` (12 files, ~3,700 lines; `release.md`
+alone is 967). Commands are Markdown with XML blocks (`<instructions>`,
+`<state-management>`, `<sub-agent-protocol>`, `<auto-heal>`, `<lifecycle-hooks>` …).
 
-```text
-.tiki/commands/
-├── deploy.md           # Custom deploy command
-├── notify.md           # Custom notification command
-└── my-workflow.md      # Project-specific workflow
-```
+### Verification and tests (as built)
 
-Custom commands follow the same format as core commands (Markdown + XML tags) and can:
-- Be invoked via `/tiki:custom-name` or however Claude Code surfaces them
-- Call hooks
-- Use all standard tools (Bash, Read, Write, etc.)
-- Chain to core Tiki commands via Skill tool
+- PLAN writes `verification[]` strings per phase and `successCriteria[]` per plan. Both
+  are prose.
+- EXECUTE's phase sub-agent is told to "verify your work against the criteria" and report
+  results: **the agent that wrote the code grades it.**
+- `plan.mjs verify-criteria` marks a criterion `verified` when every phase covering it has
+  `status: completed`. It does not run anything.
+- Tests run after a phase only if `.tiki/config.json` `workflow.tests.runOnEachPhase` is
+  true (default false) or the phase's verification text mentions a test word. SHIP runs the
+  suite before committing when `runBeforeShip` is true (default).
+- Nothing asks for tests first. "TDD" is not a mechanism in the current framework.
+- Auto-heal (opt-in, `workflow.autoHeal`) retries failed verification up to `maxAttempts`;
+  for test failures it may change either the code or the test.
 
-**Example Custom Command:**
+[SELF-IMPROVEMENT.md](SELF-IMPROVEMENT.md) proposes how to make verification independent.
 
-```markdown
----
-name: deploy
-description: Deploy to staging after ship
-argument: <issue-number>
-tools: Bash, Read
----
+## 3. On-disk state
 
-<instructions>
-  <step>Verify issue #{argument} was shipped (check state.json)</step>
-  <step>Run deployment script: `./scripts/deploy-staging.sh`</step>
-  <step>Post deployment status to GitHub issue comment</step>
-</instructions>
-```
-
-### Hooks Can Call Custom Commands
-
-The hook system and custom commands work together:
-
-```bash
-#!/bin/bash
-# .tiki/hooks/post-ship.sh
-
-# After shipping, trigger custom deploy
-echo "Triggering deployment for issue $TIKI_ISSUE..."
-# The user's next command could be the custom deploy
-```
-
----
-
-## File Structure
+Everything lives in `.tiki/` at the project root. In this repo `.tiki/` is committed to
+git, including `state.json` and `journal.ndjson` (see §7 for why that matters).
 
 ```text
 .tiki/
-├── state.json              # Single execution state (multi-context)
-├── config.json             # Project settings
-├── plans/
-│   └── issue-N.json        # Phase definitions per issue
-├── releases/
-│   ├── v1.1.json           # Active release
-│   └── archive/            # Completed releases
-├── research/
-│   ├── index.json          # Research document index
-│   └── *.md                # Research documents
-├── knowledge/
-│   ├── index.json          # Knowledge entry index
-│   └── entries/            # Individual entries
-├── commands/               # USER custom commands (extensibility)
-│   └── *.md                # Project-specific commands
-├── hooks/                  # Lifecycle scripts
-│   ├── hooks.json          # Hook registry
-│   └── *.sh / *.ps1        # Hook scripts
-├── schemas/                # JSON Schema validation
-│   ├── state.schema.json
-│   └── plan.schema.json
-└── docs/                   # Documentation
-    └── TIKI-V2-DESIGN.md   # This file
-
-.claude/commands/tiki/      # CORE Tiki commands (the framework)
-├── get.md
-├── plan.md
-├── execute.md
-├── ship.md
-├── yolo.md
-├── release-new.md
-└── ...
+  state.json              activeWork (in-flight entries) + history (completed records)
+  journal.ndjson          intent log: one line per command start {ts, workId, step, event}
+  config.json             workflow.tests, workflow.autoHeal, parallel execution
+  plans/issue-N.json      active plans          plans/archive/   shipped plans
+  releases/vX.json        active release defs   releases/archive/ shipped defs
+  releases/vX-changelog.md                      release notes (GitHub release body)
+  research/*.md           domain notes and scaffold briefs
+  onboarding/             scaffold drafts
+  hooks/hooks.json        lifecycle hook registry (all samples disabled)
+  backups/                state.json snapshots (gitignored)
+  state.json.lock         writer lock (transient)
 ```
 
----
+### `state.json` (schema: `packages/shared/schemas/state.schema.json`)
 
-## Migration from v1
-
-### Automatic Detection
-
-When a v1 state structure is detected:
-1. Back up existing `.tiki/` to `.tiki-v1-backup/`
-2. Migrate state files to new schema
-3. Preserve plans, research, knowledge
-4. Log migration steps
-
-### Manual Cleanup
-
-After migration:
-- Remove unused conditional prompt files (124 → ~20)
-- Update CLAUDE.md with v2 patterns
-- Test with a simple issue
-
----
-
-## Implementation Phases
-
-### Phase 1: Core State & Commands
-- [x] New state.json schema with multi-context (work-scoped)
-- [x] Plan.json schema with phases, success criteria, coverage matrix
-- [x] TypeScript types matching schemas
-- [x] Schema validation utilities (Ajv-based)
-- [ ] Core commands: get, plan, execute, ship
-- [ ] State file read/write operations
-
-### Phase 2: Workflow Integration
-- [ ] review command
-- [ ] audit command
-- [ ] yolo pipeline
-
-### Phase 3: Release Layer
-- [ ] release:new, release:add
-- [ ] release:yolo, release:ship
-- [ ] release:status
-
-### Phase 4: Project Setup
-- [ ] init command (greenfield/brownfield detection)
-- [ ] update command
-- [ ] Migration from v1
-
-### Phase 5: Support Features
-- [ ] research integration
-- [ ] knowledge system
-- [ ] debug sessions
-- [ ] hooks (simplified)
-
----
-
-## Open Questions
-
-### Resolved
-
-1. **Hooks system** - ✅ **Keep it.** Hooks are essential for extensibility. They allow users to extend Tiki without modifying core commands.
-
-2. **Custom commands** - ✅ **Keep it.** The `.tiki/commands/` folder allows project-specific commands that can work with hooks.
-
-3. **Update mechanism** - ✅ **Keep current approach.** `update` command pulls latest Tiki version. Works well as-is.
-
-### Still Open
-
-1. **Context persistence** - How does a terminal session remember its context ID across commands?
-   - Option A: Environment variable (TIKI_CONTEXT)
-   - Option B: PID-based lookup
-   - Option C: File in .tiki/sessions/
-   - **Leaning toward:** Environment variable set on first command, or auto-detect from recent activity
-
-2. **Parallel execution limits** - Should there be a max number of concurrent contexts?
-   - Probably yes, to prevent state file conflicts
-   - Suggested: 3-5 concurrent contexts max
-
-3. **Context cleanup** - How long do stale contexts persist?
-   - Auto-cleanup contexts with no activity for 24h?
-   - Or manual cleanup via `state --cleanup`?
-
-4. **Research integration depth** - How much research context to pass to sub-agents?
-   - Full research docs? Summaries only? Keywords?
-
----
-
-## Version History
-
-| Version | Date | Changes |
-|---------|------|---------|
-| 0.1 | 2026-02-02 | Initial design draft |
-| 0.2 | 2026-02-02 | Added: hybrid Markdown+XML format (research-backed), extensibility system (hooks + custom commands), resolved open questions on hooks/update/custom commands |
-| 0.3 | 2026-02-02 | Implementation started: shared schemas package created with state.schema.json, plan.schema.json, TypeScript types, and Ajv validation utilities |
-| 0.4 | 2026-02-02 | Framework commands complete: get, review, plan, audit, execute, ship, yolo - all in hybrid Markdown+XML format |
-| 0.5 | 2026-02-02 | Desktop app scaffolded and running: Tauri 2.x + React + Vite, file watcher, state display UI |
-
-## Next Steps
-
-**Immediate (v0.1 remaining):**
-1. ~~Scaffold Tauri desktop app (`apps/desktop/`)~~ ✅ DONE
-2. ~~Implement state file watcher in Rust~~ ✅ DONE
-3. ~~Create basic state display panel UI~~ ✅ DONE
-4. ~~VS C++ tools installed, app compiles and runs~~ ✅ DONE
-5. GitHub issues list component
-6. Terminal integration (optional)
-7. Test framework commands with real GitHub issues
-8. Wire up frontend to receive file watcher events and refresh state
-
-**Future versions:**
-- v0.2: Release commands (`release:new`, `release:add`, etc.)
-- v0.3: Parallel execution with dependency graphs
-- v0.4: Verification & quality gates
-- v0.5: Knowledge & research system
-
----
-
-## Handoff Notes (2026-02-02)
-
-### Project Status: v0.5 - Desktop App Running
-
-Tiki v2 is a complete rewrite of the GitHub-issue-centric workflow framework. The core architecture is defined, shared schemas are built, all Phase 1 framework commands exist, and the Tauri desktop app compiles and runs.
-
-### Quick Start Commands
-
-**Run the desktop app:**
-```cmd
-# Must use x64 Native Tools Command Prompt for VS 2022
-cd C:\Users\ericn\Documents\Github\Tiki-V2\apps\desktop
-pnpm tauri:dev
+```jsonc
+{
+  "schemaVersion": 1,
+  "activeWork": {
+    "issue:42": {
+      "type": "issue",
+      "issue": { "number": 42, "title": "…", "labels": […] },
+      "status": "executing",          // pending|reviewing|planning|executing|paused|shipping|completed|failed
+      "pipelineStep": "EXECUTE",      // GET|REVIEW|PLAN|AUDIT|EXECUTE|SHIP
+      "phase": { "current": 2, "total": 5, "status": "executing" },
+      "parallelExecution": null,
+      "parentRelease": "v1.2.0",      // set for release children
+      "createdAt": "…", "lastActivity": "…",
+      "yolo": false, "auditPassed": true, "commit": null, "error": null
+    },
+    "release:v1.2.0": { "type": "release", "release": { "version": "v1.2.0", … }, … }
+  },
+  "history": {
+    "recentIssues":   [{ "number": 41, "title": "…", "completedAt": "…" }],
+    "recentReleases": [{ "version": "v1.1.0", "issues": [40, 41], "tag": "v1.1.0", "completedAt": "…" }],
+    "lastCompletedIssue": 41, "lastCompletedRelease": "v1.1.0"
+  }
+}
 ```
 
-**Build shared package:**
-```bash
-cd C:\Users\ericn\Documents\Github\Tiki-V2
-pnpm install
-pnpm build
+Lifecycle "location is truth": a plan or release def in `archive/` is shipped regardless
+of any `status` field inside it.
+
+### Plan files (schema: `packages/shared/schemas/plan.schema.json`)
+
+`issue, createdAt, updatedAt, audited, auditedAt, successCriteria[{id, category,
+description, verified, verifiedAt}], phases[{number, title, status, content,
+verification[], addressesCriteria, files, dependencies, startedAt, completedAt, summary,
+error}], coverageMatrix{criterionId: [phaseNumbers]}, research, notes`.
+
+Plans are written by Claude with the Write tool (PLAN) and archived with `mv` (SHIP); only
+in-place field updates go through `plan.mjs`. Plans are not schema-validated on write.
+
+## 4. Writers
+
+| Writer | Writes | Lock | Validates | Called by |
+|---|---|---|---|---|
+| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson` | `state.json.lock` (steals after 10 s) | transition table; enums | command prose. Subcommands: `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave` |
+| `packages/framework/scripts/plan.mjs` | plan in-place fields | none | phase-status enum | command prose. Subcommands: `phase`, `verify-criteria`, `audited` |
+| `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
+| `packages/framework/scripts/reconcile-state.mjs` | `state.json` | lenient | transition table | **automatically**: `Stop` and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
+| `packages/framework/scripts/run-hook.mjs` | nothing (runs user hooks) | — | — | command prose (execute, ship) |
+| `packages/framework/scripts/bootstrap-scripts.mjs` | `.claude/tiki/scripts/*` | — | — | plugin `SessionStart` hook |
+| `packages/framework/scripts/migrate-stale-artifacts.mjs` | plans, release defs, `state.json` | — | — | one-time (#300), manual |
+| Desktop `update_work_status` (`apps/desktop/src-tauri/src/commands.rs`) | `state.json` (Pause/Reset/Remove buttons) | **none** | **none** | desktop UI |
+| Desktop `state_transition` IPC (`apps/desktop/src-tauri/src/state_transition.rs`) | `state.json` | yes | transition table | **no caller in the frontend**; kept in parity with `state.mjs` by tests only |
+| Claude via Write/Edit/`mv` | plans (create/archive), release defs, changelogs | none | none | command prose |
+
+All script writes go through temp file + rename. Every writer uses the same temp name
+`state.json.tmp`.
+
+### Transition table
+
+Canonical: `packages/shared/src/types/transitions.ts`, mirrored in `state.mjs` (`LEGAL`)
+and `state_transition.rs`, kept equal by a parity test.
+
+| From | Allowed to |
+|---|---|
+| pending | reviewing, planning, executing, paused, failed |
+| reviewing | planning, executing, paused, failed |
+| planning | executing, paused, failed |
+| executing | shipping, paused, failed, completed |
+| shipping | completed, failed |
+| paused | pending, reviewing, planning, executing, shipping |
+| failed | pending, reviewing, planning, executing |
+| completed | — (terminal) |
+
+Same-status moves are always allowed. `pipelineStep` changes are not validated. Known
+gaps against real flows: `shipping → paused` (ship.md asks for it), `failed → shipping`,
+going back to planning/reviewing from `executing`, and reopening `completed`.
+
+### The reconciler (`reconcile-state.mjs`)
+
+Runs after every Claude turn and sub-agent turn. Derives each active issue's step from
+artifacts and the journal, and only ever moves forward:
+
+1. Skips entries with status `failed`, `paused` or `completed` ("frozen").
+2. If the issue is in `history.recentIssues`: release children → `completed`;
+   standalone entries are **deleted**.
+3. If the plan is archived and GitHub says CLOSED: derive SHIP/completed.
+4. Otherwise advance to the furthest step implied by plan existence, `audited`,
+   `phases[].status`, or a journal `start` line.
+5. Bootstrap: create a missing entry from an active plan or a journal line less than
+   14 days old, unless the issue is in history or its plan is archived.
+6. Release entries: teardown only, progress is not derived.
+
+`--print` gives a human-readable snapshot of what it would do.
+
+## 5. Distribution
+
+Two channels deliver the framework to a project:
+
+- **Copy install** (desktop "Initialize Tiki here", dogfood): `packages/framework/install.js`
+  copies `commands/*.md` → `.claude/commands/tiki/`, `scripts/*.mjs` →
+  `.claude/tiki/scripts/`, and adds the reconciler `Stop`/`SubagentStop` hooks to
+  `.claude/settings.json`. It never deletes files, so stale commands from older installs
+  remain.
+- **Plugin** (`/plugin install`): `packages/framework/.claude-plugin/plugin.json` +
+  `packages/framework/hooks/hooks.json`. Because `${CLAUDE_PLUGIN_ROOT}` does not expand
+  inside command bodies, a `SessionStart` hook (`bootstrap-scripts.mjs`) copies the scripts
+  to `.claude/tiki/scripts/` so the hard-coded paths in commands resolve (#268).
+
+Every command calls scripts by the project-relative path `node .claude/tiki/scripts/<x>.mjs`.
+In this repo, `.claude/commands/tiki/` and `.claude/tiki/scripts/` are byte-identical to
+the sources; a guard test (`commands-sync`) enforces that.
+
+## 6. Desktop app
+
+```text
+.tiki/ ──notify (recursive, 100 ms trailing debounce)──▶ watcher.rs
+          ▶ emits tiki-file-changed {stateChanged | planChanged n | releaseChanged v | researchChanged f}
+          ▶ useTikiFileSync.ts re-reads the whole file via IPC (get_state / load_tiki_releases)
+          ▶ tikiStateSync.ts pushes into Zustand tikiStateStore
+          ▶ sidebar (StateSection, IssuesSection), KanbanBoard, IssueDetail render
 ```
 
-**Install framework commands to a project:**
-```bash
-cd <your-project>
-node C:\Users\ericn\Documents\Github\Tiki-V2\packages\framework\install.js
-# Creates .claude/commands/tiki/*.md files
-```
+- **Backend** (`apps/desktop/src-tauri/src/`): `watcher.rs` (file watching), `state.rs`
+  (serde types with lenient legacy shims), `fs_utils.rs` (`read_json_resilient`: 3 tries,
+  25 ms apart; `atomic_write`), `commands.rs` (IPC: state, plans, releases, doctor,
+  project switching, init), `github/` (all GitHub access through `gh`), `terminal/` (PTY),
+  `state_transition.rs` (typed transitions, unused by the UI), `drift_harness_tests.rs`.
+- **Frontend** (`apps/desktop/src/`): feature folders under `components/` (layout,
+  sidebar, terminal, kanban, detail, dependencies, releases, settings, recovery, work),
+  Zustand stores in `stores/`, and the derivation layer in `utils/`.
+- **Derivation**: `utils/deriveDisplayStatus.ts` decides kanban column and detail status
+  from state + history + GitHub; `utils/releaseDisplayStatus.ts` uses file location only.
+  The Active Work sidebar renders raw `activeWork` without it.
+- **Refresh**: only file events trigger a state re-read. Window focus refreshes GitHub data,
+  not `.tiki/`. A failed reload is logged to the console and the previous data stays.
+- **Doctor** (Settings → Diagnostics, manual): state validity, release location drift,
+  stale active plans/defs, hook and script presence, with Fix buttons.
 
-### What's Built
+## 7. Reliability: what protects state today, and what doesn't
 
-| Component | Status | Location |
-|-----------|--------|----------|
-| Shared schemas | ✅ Complete | `packages/shared/schemas/` |
-| TypeScript types | ✅ Complete | `packages/shared/src/types/` |
-| Schema validation (Ajv) | ✅ Complete | `packages/shared/src/validation/` |
-| Framework commands (7) | ✅ Complete | `packages/framework/commands/` |
-| Install script | ✅ Complete | `packages/framework/install.js` |
-| Tauri app scaffold | ✅ Complete | `apps/desktop/` |
-| Rust file watcher | ✅ Complete | `apps/desktop/src-tauri/src/watcher.rs` |
-| IPC commands | ✅ Complete | `apps/desktop/src-tauri/src/commands.rs` |
-| React state display UI | ✅ Complete | `apps/desktop/src/App.tsx` |
+Protection layers, in the order they act:
 
-### What's NOT Built Yet
+1. Command prose asks Claude to run each transition (can be skipped).
+2. `state.mjs` validates and writes atomically under a lock (only if called).
+3. The journal records "step X started" (same code block as the transition, so usually
+   skipped together).
+4. The reconciler derives forward progress on every turn (cannot record failure or pause,
+   cannot see GitHub closures without an archived plan, does not derive release progress).
+5. The desktop re-reads on file events (no recovery from a missed event or a dead watcher).
+6. Doctor and the drift harness (manual / test-time).
 
-- GitHub issues list component in desktop app
-- Terminal integration
-- Release commands (`release:new`, `release:add`, etc.)
-- Actual testing of framework commands with GitHub issues
-- Frontend event handling for file watcher updates
+The structural reasons state still drifts, with evidence, are tracked in
+[REVIEW-2026-12.md](REVIEW-2026-12.md). In one line: completion is **reported** by the
+actor in several places and reconciled by partial backstops; nothing **derives** state
+end-to-end or notices when a report was dropped.
 
-### Key Technical Decisions
+## 8. Tests and guards
 
-1. **Tauri 2.x** - Using v2.9.1 (pinned to match @tauri-apps/api npm package)
-2. **Work-scoped state** - Keys like `issue:42` or `release:v1.2`, not terminal IDs
-3. **Hybrid Markdown+XML** - Commands use YAML frontmatter + XML tags + Markdown content
-4. **Sub-agent execution** - Each phase runs with fresh context, passes summaries forward
-5. **Success criteria first** - Backward planning from "what needs to be true"
+| Suite | Runs with | Covers |
+|---|---|---|
+| `packages/shared` (vitest) | `pnpm test:ts` | types, `canTransition`, schema↔Rust enum parity |
+| `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, source-scan guards (commands-sync, transition coverage, plugin distribution, release readiness), drift harness |
+| `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures |
+| `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, transitions, fs utils, drift fixtures through IPC |
 
-### Files to Read First (Priority Order)
+Golden fixtures: `packages/shared/fixtures/tiki-workspaces/` (9 workspaces) and
+`packages/shared/fixtures/transition-mutations.json`. They assert static snapshots at three
+layers; there is no test with a live watcher, concurrent writers, or a real command run.
 
-1. This file (`docs/DESIGN.md`) - Full architecture
-2. `docs/PLANNING-NOTES.md` - Planning context and decisions
-3. `packages/shared/schemas/state.schema.json` - State data model
-4. `packages/shared/schemas/plan.schema.json` - Plan data model
-5. `packages/framework/commands/get.md` - Reference command format
-6. `apps/desktop/src/App.tsx` - Desktop UI component
+## 9. Design decisions that still hold
 
-### Important Notes
-
-- **Windows-specific:** Must run Tauri from "x64 Native Tools Command Prompt for VS 2022"
-- **pnpm workspace:** Run `pnpm install` from repo root, not individual packages
-- **GitHub CLI required:** Framework commands depend on `gh` being authenticated
+1. **GitHub is the source of truth** for the work itself (issues, milestones, PRs).
+2. **Fresh context per phase**: EXECUTE runs each phase in its own sub-agent; summaries
+   carry forward as text.
+3. **State keyed by work id** (`issue:N`, `release:vX`), not by terminal, so several
+   terminals can run different issues at once.
+4. **Node built-ins only** for framework scripts (the Windows pnpm junction problem makes
+   dependencies expensive).
+5. **Location is truth** for shipped plans and release defs.

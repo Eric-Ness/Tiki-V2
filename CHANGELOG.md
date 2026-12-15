@@ -10,6 +10,22 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ---
 
+## [v1.0.1] — 2026-07-02
+
+Reliability release ending the recurring "state file out of sync with the desktop" drift class: a one-time cleanup of ~130 stranded artifacts, durable doctor checks, and a golden-fixture drift harness. Full detail: [`.tiki/releases/v1.0.1-changelog.md`](.tiki/releases/v1.0.1-changelog.md).
+
+### Fixed
+- **One-time artifact migration** (#300). Idempotent `migrate-stale-artifacts.mjs` (`--dry-run`, backup + manifest first) archived 118 stale plan files, moved 11 stranded release defs, and cleaned 5 ghost entries.
+
+### Added
+- **Doctor: stale active-location artifact detection + Fix actions** (#301). `tiki_doctor` reports `staleActivePlans` and flags active-location release defs, with per-row fixes in the Diagnostics panel.
+- **State-vs-desktop drift harness** (#302). Nine golden fixture workspaces asserted at three layers (state shim, desktop derivation, IPC), including four drift-injection classes taken from #300.
+
+### Notes
+- Tests: shared 135 / desktop 350 / framework 186 / cargo 112. No user-facing feature changes.
+
+---
+
 ## [v1.0.0] — 2026-06-14
 
 **Greenfield onboarding.** Go from a blank folder to a working, GitHub-wired project with a scoped backlog, without leaving the app. Full detail: [`.tiki/releases/v1.0.0-changelog.md`](.tiki/releases/v1.0.0-changelog.md).
@@ -26,7 +42,187 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Notes
 - Project/language starter templates (#293) are deferred to a later release.
-- Per-release changelogs for v0.7.4–v0.9.4 live in [`.tiki/releases/`](.tiki/releases/) and on the [Releases page](https://github.com/Eric-Ness/Tiki-V2/releases).
+- Full per-release detail for every version lives in `.tiki/releases/<tag>-changelog.md` and on the [Releases page](https://github.com/Eric-Ness/Tiki-V2/releases).
+
+---
+
+## [v0.9.4] — 2026-06-13
+
+Epic 3, "Guards that test behavior": guards and abstractions against recurring bug meta-patterns, plus a lint cleanup. Full detail: [`.tiki/releases/v0.9.4-changelog.md`](.tiki/releases/v0.9.4-changelog.md).
+
+### Added
+- **Kanban feedback on every drag** (#280). Drags the board can't dispatch now toast "drive it from the terminal"; the move table is parity-tested against the canonical transition table.
+- **Pending visual verifications checklist** (#281). Diagnostics lists unverified manual success criteria from shipped plans; release readiness soft-warns about them.
+
+### Changed
+- **Behavior-level guard tests** (#278). Every IPC struct is serde round-tripped; raw `Command::new` is banned outside the `CREATE_NO_WINDOW` wrapper.
+- **Declined abstractions built** (#279). One `compareSemver`, one `resolve_tiki_path`, and an ESLint rule for inline `?? {}` / `?? []` in selectors and hook deps.
+- **Lint clean and gated in CI** (#282).
+
+---
+
+## [v0.9.3] — 2026-06-13
+
+Two structural epics retiring the longest-standing reliability bug classes: the pipeline self-heals from dropped transitions, and the state shim has no unvalidated escape hatches. Full detail: [`.tiki/releases/v0.9.3-changelog.md`](.tiki/releases/v0.9.3-changelog.md).
+
+### Fixed
+- **Plugin-only installs now track state** (#268). A plugin `SessionStart` hook bootstraps the scripts into the project; `tiki_doctor` reports unresolved installs.
+- **Skipped phases render correctly** (#274). Rust `PhaseProgressStatus` gained `Skipped` instead of coercing it to `Completed`.
+
+### Added
+- **Self-healing reconciler** (#270, #271). Bootstraps missing `activeWork` entries from recent plans, derives SHIP from archived plan + closed issue, and reconciles `release:*` entries.
+- **Intent journal** (#272). Each command appends a `.tiki/journal.ndjson` line first, so pipeline position can be reconstructed from journal + artifacts.
+
+### Changed
+- **Schema-authoritative types** (#274). Schema-to-TS and schema-to-Rust parity tests fail CI on drift.
+- **Complete shim mutation surface** (#275). Every direct JSON write now has a validated `state.mjs`/`plan.mjs` subcommand; escape hatches deleted and guarded.
+- **Release status single-source** (#276). Directory location is the sole truth for completion; new "Normalize archived releases" Diagnostics action and readiness warning.
+
+---
+
+## [v0.9.2] — 2026-05-25
+
+Dependency-graph UX papercuts: auto-fit, smoother hover, and success criteria that survive completion. Full detail: [`.tiki/releases/v0.9.2-changelog.md`](.tiki/releases/v0.9.2-changelog.md).
+
+### Changed
+- **Graph auto-fits to view** (#266) on first load and release switch, keyed on the node set so live updates don't move the viewport.
+- **No more node hover flicker** (#266). Node components are memoized.
+
+### Fixed
+- **Success criteria vanish after an issue ships** (#266). Plan lookup now falls back to `.tiki/plans/archive/`.
+
+---
+
+## [v0.9.1] — 2026-05-25
+
+Desktop performance pass: faster cold start and lower terminal latency. Full detail: [`.tiki/releases/v0.9.1-changelog.md`](.tiki/releases/v0.9.1-changelog.md).
+
+### Changed
+- **Faster cold start** (#263). Code-split production bundle (`manualChunks` plus `React.lazy` views); the ~1.5 MB chunk drops to a ~192 kB entry.
+- **Lower terminal latency** (#264). One process-wide terminal listener dispatches by id, and PTY coalesce/idle timings were tightened.
+
+---
+
+## [v0.9.0] — 2026-05-25
+
+**Tiki Doctor**: a read-only `.tiki/` workspace health check in the desktop app, catching drift like the stale-"active" release class (#259). Full detail: [`.tiki/releases/v0.9.0-changelog.md`](.tiki/releases/v0.9.0-changelog.md).
+
+### Added
+- **`tiki_doctor` backend command** (#261). Returns a `DiagnosticsReport` covering framework version, `state.json` validity, release location/status checks, history-to-JSON parity gaps, and reconciler-hook state.
+- **Settings → Diagnostics panel** (#262). Pass/warn/info indicators with Refresh; warnings fire only on genuine drift.
+
+---
+
+## [v0.8.2] — 2026-05-24
+
+Fixes shipped releases not showing as completed, and gates releases behind a full test run. Full detail: [`.tiki/releases/v0.8.2-changelog.md`](.tiki/releases/v0.8.2-changelog.md).
+
+### Fixed
+- **Shipped releases show as "completed"** (#259). `archived` was `skip_serializing`, which stripped it from the IPC payload so the UI fell back to stale on-disk `status`.
+
+### Changed
+- **Full test gate before publishing.** The release workflow runs typecheck, build, all test suites, and clippy before any installer is built.
+
+---
+
+## [v0.8.1] — 2026-05-24
+
+Single-fix release for stale release badges. Full detail: [`.tiki/releases/v0.8.1-changelog.md`](.tiki/releases/v0.8.1-changelog.md).
+
+### Fixed
+- **Shipped releases no longer show a stale `active` badge** (#258). The file-watcher reload called `load_tiki_releases` without `includeArchived` and replaced the whole list mid-ship.
+
+---
+
+## [v0.8.0] — 2026-05-24
+
+The dependency graph gets more informative: per-node progress and a live success-criteria panel. Full detail: [`.tiki/releases/v0.8.0-changelog.md`](.tiki/releases/v0.8.0-changelog.md).
+
+### Added
+- **Durable phase progress (N/M) on every node** (#256), derived from the on-disk plan so it survives shipping.
+- **Live success-criteria panel on node click** (#257). Checklist ticks off with an `N/M verified` count as phases complete.
+
+### Changed
+- Wired up the previously dead `planChanged` watch event so plan writes re-read only the changed plan; criteria markup is now shared with the issue detail panel.
+
+---
+
+## [v0.7.8] — 2026-05-24
+
+Completed releases are no longer detail dead ends. Full detail: [`.tiki/releases/v0.7.8-changelog.md`](.tiki/releases/v0.7.8-changelog.md).
+
+### Added
+- **Rich detail for completed releases** (#255). Clicking a shipped release opens the Tiki release detail instead of the bare GitHub panel; new `read_release_changelog` and `fetch_github_release_url` commands.
+
+### Changed
+- `archived` is derived from file location (`releases/archive/`), not `status`, and never persisted.
+
+---
+
+## [v0.7.7] — 2026-05-23
+
+Terminal prompt-row fix plus a reconciler diagnostic. Full detail: [`.tiki/releases/v0.7.7-changelog.md`](.tiki/releases/v0.7.7-changelog.md).
+
+### Fixed
+- **Terminal bottom prompt row stays visible after output/resize** (#254). The output path re-pins the viewport to the bottom after writes.
+
+### Added
+- **`reconcile-state.mjs --print` doctor** (#253). Read-only recorded-vs-derived pipeline step report.
+
+---
+
+## [v0.7.6] — 2026-05-22
+
+The pipeline-tracking reconciler now works in any installed project, via whichever channel installed the framework. Full detail: [`.tiki/releases/v0.7.6-changelog.md`](.tiki/releases/v0.7.6-changelog.md).
+
+### Added
+- **Two-channel reconciler distribution** (#251). The plugin ships `hooks/hooks.json` with `Stop` + `SubagentStop` hooks; copy installs write scripts to `.claude/tiki/scripts/` and register the hooks idempotently in `.claude/settings.json`.
+
+### Changed
+- Plugin renamed `tiki-framework` to `tiki` so commands namespace as `/tiki:*`.
+- Command files reference scripts at `.claude/tiki/scripts/`, with a direct-JSON fallback for plugin-only projects.
+
+### Notes
+- The reconciler hooks require approval in Claude Code before they run.
+
+---
+
+## [v0.7.5] — 2026-05-22
+
+Fixes the recurring desktop pipeline freeze mid-run by replacing advisory "report" tracking with a state reconciler. Full detail: [`.tiki/releases/v0.7.5-changelog.md`](.tiki/releases/v0.7.5-changelog.md).
+
+### Fixed
+- **Pipeline freezes mid-run / status desync** (#244). Intermediate REVIEW/PLAN/AUDIT/EXECUTE transitions were silently dropped.
+- **`/tiki:audit` could not record its own step** (#247). `audit.md` lacked `Bash` in its tool list.
+
+### Added
+- **State reconciler + enforcement hook** (#245). `reconcile-state.mjs` derives `pipelineStep`/`status`/`phase` from on-disk artifacts, wired as `Stop` + `SubagentStop` hooks; plans now carry `audited`/`auditedAt`.
+- **Stale-tracking anomaly** (#246). Detail badge shows "Pipeline stalled" when in-flight work stops advancing.
+- **Runtime reconciliation tests** (#248). 14 fixture tests, including a drop-resilience proof.
+
+### Changed
+- **Unconditional transitions** (#247). Every step emits its transition; double-emit is a safe no-op.
+- **Stable file-sync subscription** (#249). The `tiki-file-changed` listener keys on project path.
+
+### Notes
+- Reconciler enforcement applied only in the Tiki repo until distribution shipped in v0.7.6 (#251).
+
+---
+
+## [v0.7.4] — 2026-05-22
+
+Maintainability release: a structural deep-dive backlog of god-files, duplication, and missing tests, with no user-facing behavior changes. Full detail: [`.tiki/releases/v0.7.4-changelog.md`](.tiki/releases/v0.7.4-changelog.md).
+
+### Fixed
+- **PhaseStatus type drift** (#231). The desktop dropped canonical `skipped`; it now sources the types from `@tiki/shared`.
+
+### Changed
+- **De-duplicated the workflow command files** (#230) across three drifted trees.
+- **Split `github.rs`** (#233) into a `github/` module with 13 new parse tests.
+- **Decomposed `App.tsx`** (#234) into three hooks; the bulk-YOLO cascade is now a pure, tested function.
+- **Extracted `config.rs`** (#235) from `commands.rs`.
+- **Cross-language transition parity tests** (#232) for the Node shim and Rust mirror.
+- **Desktop view-model types derived from `@tiki/shared`** (#237), so shape changes become compile errors.
 
 ---
 
@@ -90,6 +286,74 @@ First feature release surfaced from the 2026-05-20 codebase deep-dive — three 
 
 ### Internal
 - `@tiki/shared` +21 tests, desktop +25 vitest / +6 Rust, framework `node:test` 10 → 21. Test totals at ship: shared 86, desktop 144, framework 21, Rust 34. `pnpm build` + `cargo clippy --deny warnings` clean.
+
+---
+
+## [v0.6.5] — 2026-05-20
+
+Blank-screen crash fixes and crash containment. Full detail: [`.tiki/releases/v0.6.5-changelog.md`](.tiki/releases/v0.6.5-changelog.md).
+
+### Fixed
+- **Blank screen from unstable Zustand selector fallbacks** (#210). Nine selectors used inline `?? []` / `?? {}`.
+- **Blank screen v2: unstable hook arguments** (#212). The same bug class passed as hook arguments in `App.tsx`.
+
+### Added
+- **Nested `ErrorBoundary`** (#212) so a render crash is contained instead of blanking the app.
+
+---
+
+## [v0.6.4] — 2026-05-15
+
+Bulk YOLO ships, closing the last deferral from v0.6.2 #96. Full detail: [`.tiki/releases/v0.6.4-changelog.md`](.tiki/releases/v0.6.4-changelog.md).
+
+### Added
+- **Bulk YOLO cascade** (#206). A persisted per-project queue store, an auto-advance controller on the `tiki-file-changed` listener that dispatches `/tiki:yolo` per issue to one shared terminal, and a non-modal `BulkYoloDialog` with Pause/Resume/Abort.
+
+### Notes
+- Pauses on hard failure for manual resume, like `/tiki:release`. Desktop tests 114 to 122.
+
+---
+
+## [v0.6.3] — 2026-05-15
+
+Completes three of four batch-operations items deferred from v0.6.2. Full detail: [`.tiki/releases/v0.6.3-changelog.md`](.tiki/releases/v0.6.3-changelog.md).
+
+### Added
+- **Batch operations follow-up** (#203). Shift+click range selection, bulk remove-label (union of labels on the selection), and bulk assign-to-release via a pre-populated `ReleaseDialog`.
+
+### Notes
+- Desktop tests 105 to 114; bulk YOLO re-deferred to #206.
+
+---
+
+## [v0.6.2] — 2026-05-15
+
+Rate-limit visibility, hands-off releases, and the first batch-operations and kanban reorder features. Full detail: [`.tiki/releases/v0.6.2-changelog.md`](.tiki/releases/v0.6.2-changelog.md).
+
+### Added
+- **GitHub API rate-limit indicator** (#110). Footer shows `remaining/limit` with severity colors.
+- **`/tiki:release` runs hands-off with parallel-wave dispatch** (#195). No `AskUserQuestion` prompts on the success path.
+- **Auto-refresh sidebars after pipeline events** (#196).
+- **Phase summary view in IssueDetail** (#93).
+- **Kanban drag-to-reorder within columns, plus reset** (#97).
+- **Batch operations** (#96). Multi-select on kanban cards and sidebar issues with a close/label toolbar.
+
+---
+
+## [v0.6.1] — 2026-05-15
+
+UX polish continued: six interface improvements from a UI deep-dive, plus the Claude CLI resolver fix. Full detail: [`.tiki/releases/v0.6.1-changelog.md`](.tiki/releases/v0.6.1-changelog.md).
+
+### Added
+- **Status-aware Resume button on Active Work cards** (#186).
+- **Shared `<Skeleton>` primitive** (#183) with three adoption sites.
+- **Toast action buttons** (#185).
+- **Inline validation across `IssueFormModal` fields** (#184).
+- **Step-specific icons in Pipeline Timeline** (#181).
+- **Illustrated empty state for kanban columns** (#182).
+
+### Fixed
+- **Enhance-with-AI mislabeled "CLI not installed"** (#180). GUI processes inherit a login-time PATH; the resolver now finds Claude Code.
 
 ---
 
@@ -162,6 +426,46 @@ Five-issue follow-up to v0.5.3's paste fix. Most were originally queued for v0.5
 
 ### Deferred
 - `@xterm/xterm` package migration (#161) moved to v0.5.5 — the package.json swap requires a `pnpm-lock.yaml` regeneration that can't be done locally right now (Windows Defender blocks pnpm install workspace junctions on this machine).
+
+---
+
+## [v0.5.3] — 2026-05-13
+
+Narrow patch: terminal paste fix, a CI hotfix, and a cure for version drift. Full detail: [`.tiki/releases/v0.5.3-changelog.md`](.tiki/releases/v0.5.3-changelog.md).
+
+### Fixed
+- **Ctrl+V no longer double-pastes** (#155).
+- **`cargo clippy --deny warnings` failure on Linux CI** from an unused `mut` in `hidden_command`.
+
+### Notes
+- Every version file had been pinned at 0.5.0 since v0.5.0; this release re-synced them.
+- The PR workflow (#145) ran for the first time here; PRs #146-#154 had merged without CI.
+
+---
+
+## [v0.5.2] — 2026-05-13
+
+Dependency graph richness (Bundle A): the graph telegraphs work state at a glance. Full detail: [`.tiki/releases/v0.5.2-changelog.md`](.tiki/releases/v0.5.2-changelog.md).
+
+### Added
+- **Node height scales with plan phase count** (#152).
+- **Edges animate while work flows through them** (#151).
+- **GitHub label chips below each issue title** (#153).
+- **Hard dependencies solid, soft references dashed** (#154).
+
+---
+
+## [v0.5.1] — 2026-05-13
+
+Dependency graph fixes plus the first v2 visuals; first release to ship `/tiki:release` create-if-absent end to end. Full detail: [`.tiki/releases/v0.5.1-changelog.md`](.tiki/releases/v0.5.1-changelog.md).
+
+### Fixed
+- **Release JSON visibility gap** (#147). `/tiki:release` auto-creates `.tiki/releases/{version}.json`; `load_tiki_releases` gained `include_archived`.
+- **Dependency graph version dropdown sorts semver-correctly** (#148).
+- **Parser finds markdown "Related:" sections** (#150).
+
+### Added
+- **Dependency Graph v2** (#149). Swimlanes, in-node progress fills, and hover-to-trace lineage.
 
 ---
 
