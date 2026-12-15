@@ -95,9 +95,18 @@
  *              mirroring check-release-readiness.mjs) → reconstruct the release
  *              history record (issues from the archived def, tag = version,
  *              idempotent filter+unshift) and remove the entry;
- *          (c) anything else is in flight → untouched. No release PROGRESS is
- *          ever healed (advance-only semantics for releases deferred), and
- *          FROZEN_STATUSES applies to releases too.
+ *          (c) anything else is in flight. FROZEN_STATUSES applies to
+ *          releases too.
+ *      5b. AMENDMENT (#312): in-flight releases get DERIVED PROGRESS from
+ *          their children (releaseChildren / deriveReleaseTarget): any child
+ *          started → executing/EXECUTE, every child completed →
+ *          shipping/SHIP (advance-only, legality pre-guarded), and
+ *          release.completedIssues is filled in. When every child is
+ *          completed AND the tag exists, the def is archived (state.mjs
+ *          archiveReleaseDef), the release and its children are recorded in
+ *          history and their entries removed. The tag check is injectable via
+ *          reconcile(tikiPath, { tagExists }) and runs ONLY for releases whose
+ *          children are all completed (default: `git rev-parse` in the repo).
  *   6. Never blocks. Lenient locking (skip on contention) + a top-level guard so
  *      --quiet always exits 0. A missed pass is harmless; the next turn retries.
  *
@@ -127,6 +136,9 @@ import {
   pruneJournal,
   tmpPathFor,
   renameWithRetry,
+  archiveReleaseDef,
+  findReleaseDefFile,
+  addRemovalTombstone,
 } from "./state.mjs";
 import { detectDroppedSteps, readHookPayload } from "./detect-drops.mjs";
 
@@ -371,6 +383,86 @@ function appendReleaseHistoryRecord(history, record) {
   history.recentReleases = [record, ...prior.filter((r) => !(r && r.version === record.version))];
 }
 
+// ---------------------------------------------------------------------------
+// Release progress (#312). A release's step comes from its children:
+//   no child started                 -> nothing to derive
+//   some child started or completed  -> executing / EXECUTE
+//   every child completed            -> shipping / SHIP
+//   every child completed + tag      -> archive the def, record the release
+//                                       in history, tear the entries down
+// A child is "completed" when its activeWork entry says completed, or, with
+// no entry, when it is in history.recentIssues. It is "started" when it has
+// any activeWork entry.
+// ---------------------------------------------------------------------------
+
+/**
+ * Default tag check (#312): does `refs/tags/<version>` (or the v-toggled
+ * name) exist in the repo that holds `tikiPath`? Never throws; false on any
+ * failure. Injectable via reconcile(tikiPath, { tagExists }) for tests.
+ */
+export function tagExistsViaGit(tikiPath, version) {
+  try {
+    const cwd = path.dirname(tikiPath);
+    const toggled = version.startsWith("v") ? version.slice(1) : `v${version}`;
+    for (const name of [version, toggled]) {
+      const res = spawnSync("git", ["rev-parse", "-q", "--verify", `refs/tags/${name}`], {
+        cwd,
+        timeout: 5000,
+        encoding: "utf-8",
+      });
+      if (!res.error && res.status === 0) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Issue numbers of a release: the entry's list, else the active def's. */
+function releaseIssueNumbers(entry, tikiPath, version) {
+  const fromEntry = Array.isArray(entry.release?.issues) ? entry.release.issues : [];
+  let list = fromEntry;
+  if (list.length === 0) {
+    try {
+      const file = findReleaseDefFile(tikiPath, version, "active");
+      if (file) list = JSON.parse(fs.readFileSync(file, "utf-8")).issues || [];
+    } catch {
+      list = [];
+    }
+  }
+  return list
+    .map((i) => (typeof i === "number" ? i : Number(i?.number)))
+    .filter((n) => Number.isInteger(n) && n >= 1);
+}
+
+/** { numbers, completed: number[], started: number[] } for a release. */
+export function releaseChildren(state, entry, tikiPath, version) {
+  const activeWork = (state && state.activeWork) || {};
+  const recent = Array.isArray(state?.history?.recentIssues) ? state.history.recentIssues : [];
+  const numbers = releaseIssueNumbers(entry, tikiPath, version);
+  const completed = [];
+  const started = [];
+  for (const n of numbers) {
+    const child = activeWork[`issue:${n}`];
+    if (child && child.type === "issue") {
+      started.push(n);
+      if (child.status === "completed") completed.push(n);
+    } else if (recent.some((r) => r && r.number === n)) {
+      completed.push(n);
+    }
+  }
+  return { numbers, completed, started };
+}
+
+/** The (status, step) a release's children justify, or null. */
+export function deriveReleaseTarget(children) {
+  const { numbers, completed, started } = children;
+  if (numbers.length === 0) return null;
+  if (completed.length === numbers.length) return { status: "shipping", step: "SHIP" };
+  if (completed.length > 0 || started.length > 0) return { status: "executing", step: "EXECUTE" };
+  return null;
+}
+
 /**
  * Derive EXECUTE phase progress from a plan's phase statuses, or null if no
  * phase has started yet. `current` is the phase in flight (or the next one).
@@ -586,7 +678,7 @@ function phaseEqual(a, b) {
  * reconcileReleaseEntry's verdict without applying it. Returns null for
  * malformed entries (which the reconciler also skips).
  */
-function buildReleaseRow(workId, entry, history, tikiPath) {
+function buildReleaseRow(workId, entry, history, tikiPath, state, tagExists) {
   if (!entry || entry.type !== "release") return null;
 
   const recordedStatus = entry.status ?? null;
@@ -610,7 +702,33 @@ function buildReleaseRow(workId, entry, history, tikiPath) {
     derivedStep = "SHIP";
     note = "archived release def";
   } else {
-    note = "release in flight";
+    // #312: mirror the child-derived progress (read-only).
+    const children = releaseChildren(state, entry, tikiPath, version);
+    const target = deriveReleaseTarget(children);
+    const progress = `${children.completed.length}/${children.numbers.length} children completed`;
+    let tagged = false;
+    if (target && target.step === "SHIP" && typeof tagExists === "function") {
+      try {
+        tagged = tagExists(version) === true;
+      } catch {
+        tagged = false;
+      }
+    }
+    if (tagged) {
+      derivedStatus = "(released → archive)";
+      derivedStep = "SHIP";
+      note = `${progress}; tag exists`;
+    } else if (
+      target &&
+      (STEP_ORDER[target.step] ?? -1) > (STEP_ORDER[recordedStep] ?? -1) &&
+      isLegalTransition(recordedStatus, target.status)
+    ) {
+      derivedStatus = target.status;
+      derivedStep = target.step;
+      note = progress;
+    } else {
+      note = target ? `release in flight (${progress})` : "release in flight";
+    }
   }
 
   const drift = derivedStatus !== recordedStatus || derivedStep !== recordedStep;
@@ -665,7 +783,7 @@ function buildReleaseRow(workId, entry, history, tikiPath) {
  * candidate (recorded -/- since no entry exists yet) so --print previews
  * entry creation. STRICTLY read-only: --print never prunes the journal.
  */
-export function buildReport(state, tikiPath, { fetchIssueState = null } = {}) {
+export function buildReport(state, tikiPath, { fetchIssueState = null, tagExists = null } = {}) {
   const rows = [];
   const activeWork = (state && state.activeWork) || {};
   const history = (state && state.history) || {};
@@ -673,7 +791,7 @@ export function buildReport(state, tikiPath, { fetchIssueState = null } = {}) {
 
   for (const [workId, entry] of Object.entries(activeWork)) {
     if (workId.startsWith("release:")) {
-      const row = buildReleaseRow(workId, entry, history, tikiPath);
+      const row = buildReleaseRow(workId, entry, history, tikiPath, state, tagExists);
       if (row) rows.push(row);
       continue;
     }
@@ -955,14 +1073,17 @@ function reconcileEntry(state, workId, entry, history, tikiPath, fetchIssueState
 }
 
 /**
- * Reconcile a single release entry in place (#271, contract amendment 5a).
- * TEARDOWN-ONLY: (a) version already in history.recentReleases → remove the
- * lingering entry; (b) def archived but the history append was dropped →
- * reconstruct the release history record from the archived def, then remove;
- * (c) in-flight → untouched (no release progress healing). Returns a change
+ * Reconcile a single release entry in place (#271, contract amendment 5a;
+ * progress since #312): (a) version already in history.recentReleases →
+ * remove the lingering entry; (b) def archived but the history append was
+ * dropped → reconstruct the release history record from the archived def,
+ * then remove; (c) in flight → derive step/status from the children
+ * (advance-only, legality pre-guarded) and fill release.completedIssues;
+ * (d) every child completed and the tag exists → archive the def, record the
+ * release and its children in history, remove the entries. Returns a change
  * record or null.
  */
-function reconcileReleaseEntry(state, workId, entry, history, tikiPath) {
+function reconcileReleaseEntry(state, workId, entry, history, tikiPath, { tagExists = null, dryRun = false } = {}) {
   if (!entry || entry.type !== "release") return null;
   if (FROZEN_STATUSES.has(entry.status)) return null; // frozen releases too
   const version = entry.release?.version;
@@ -994,8 +1115,85 @@ function reconcileReleaseEntry(state, workId, entry, history, tikiPath) {
     return { workId, action: "release: torn down (archived def)" };
   }
 
-  // (c) In-flight release — left alone.
-  return null;
+  // (c) In flight: derive progress from the children (#312).
+  const children = releaseChildren(state, entry, tikiPath, version);
+  const target = deriveReleaseTarget(children);
+  if (!target) return null;
+
+  // (d) Every child completed AND the tag exists: the release shipped but its
+  // teardown was dropped. Archive the def, record the release, drop the
+  // entries. The tag check runs ONLY here (like the gh budget rule).
+  if (target.step === "SHIP") {
+    let tagged = false;
+    try {
+      tagged = typeof tagExists === "function" ? tagExists(version) === true : false;
+    } catch {
+      tagged = false;
+    }
+    if (tagged) {
+      const completedAt = new Date().toISOString();
+      if (!dryRun) {
+        try {
+          archiveReleaseDef(tikiPath, version, { completedAt });
+        } catch {
+          return null; // def move failed: leave everything for the next pass
+        }
+      }
+      for (const n of children.numbers) {
+        const childId = `issue:${n}`;
+        const child = state.activeWork[childId];
+        if (child && child.type === "issue" && child.parentRelease === version) {
+          if (!(history.recentIssues || []).some((r) => r && r.number === n)) {
+            appendShipHistoryRecord(history, {
+              number: n,
+              title: child.issue?.title ?? `Issue ${n}`,
+              completedAt,
+              parentRelease: version,
+            });
+          }
+          delete state.activeWork[childId];
+          addRemovalTombstone(state, childId, completedAt);
+        }
+      }
+      appendReleaseHistoryRecord(history, {
+        version,
+        issues: children.numbers,
+        completedAt,
+        tag: version,
+      });
+      delete state.activeWork[workId];
+      return { workId, action: "release: archived (children completed, tag exists)" };
+    }
+  }
+
+  const actions = [];
+  // completedIssues mirrors the children (idempotent append).
+  entry.release = entry.release || {};
+  const known = Array.isArray(entry.release.completedIssues) ? entry.release.completedIssues : [];
+  const missing = children.completed.filter((n) => !known.includes(n));
+  if (missing.length > 0) {
+    entry.release.completedIssues = [...known, ...missing];
+    actions.push(`completedIssues +${missing.join(",")}`);
+  }
+
+  const curIdx = STEP_ORDER[entry.pipelineStep] ?? -1;
+  const tgtIdx = STEP_ORDER[target.step];
+  if (tgtIdx > curIdx && isLegalTransition(entry.status, target.status)) {
+    applyTransition(state, {
+      workId,
+      toStatus: target.status,
+      toStep: target.step,
+      phase: null,
+      parallelExecution: null,
+      parentRelease: undefined,
+      issue: null,
+      release: null,
+    });
+    actions.unshift(`advanced to ${target.step}`);
+  }
+
+  if (actions.length === 0) return null;
+  return { workId, action: `release: ${actions.join("; ")}` };
 }
 
 /**
@@ -1006,7 +1204,14 @@ function reconcileReleaseEntry(state, workId, entry, history, tikiPath) {
  * only journal.ndjson, inside the same locked pass, and is skipped on
  * --dry-run.
  */
-export function reconcile(tikiPath, { dryRun = false, fetchIssueState = fetchIssueStateViaGh } = {}) {
+export function reconcile(
+  tikiPath,
+  {
+    dryRun = false,
+    fetchIssueState = fetchIssueStateViaGh,
+    tagExists = (version) => tagExistsViaGit(tikiPath, version),
+  } = {}
+) {
   const result = { changes: [], journalPruned: 0 };
 
   const pass = () => {
@@ -1024,9 +1229,17 @@ export function reconcile(tikiPath, { dryRun = false, fetchIssueState = fetchIss
       if (workId.startsWith("issue:")) {
         const change = reconcileEntry(state, workId, entry, history, tikiPath, fetchIssueState, journalEntries);
         if (change) result.changes.push(change);
-      } else if (workId.startsWith("release:")) {
-        // Teardown-only release reconciliation (#271, contract amendment 5a).
-        const change = reconcileReleaseEntry(state, workId, entry, history, tikiPath);
+      }
+    }
+    // Releases AFTER issues (#312): their progress is derived from the
+    // children, so the children are healed first in the same pass.
+    for (const [workId, entry] of Object.entries(state.activeWork)) {
+      if (workId.startsWith("release:")) {
+        // Release teardown (#271) and derived progress (#312).
+        const change = reconcileReleaseEntry(state, workId, entry, history, tikiPath, {
+          tagExists,
+          dryRun,
+        });
         if (change) result.changes.push(change);
       }
     }
@@ -1110,7 +1323,12 @@ function main() {
       const state = readStateSafe(tikiPath);
       // --print is the ONE buildReport caller that gets the real gh fetcher
       // (#271): it's interactive, so the ship-shaped gh lookups are wanted.
-      const rows = state ? buildReport(state, tikiPath, { fetchIssueState: fetchIssueStateViaGh }) : [];
+      const rows = state
+        ? buildReport(state, tikiPath, {
+            fetchIssueState: fetchIssueStateViaGh,
+            tagExists: (v) => tagExistsViaGit(tikiPath, v),
+          })
+        : [];
       process.stdout.write(formatReport(rows) + "\n");
       process.exit(0);
     }

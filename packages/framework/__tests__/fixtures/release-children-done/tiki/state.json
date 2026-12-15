@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "activeWork": {
+    "release:v2.0.0": {
+      "type": "release",
+      "release": {
+        "version": "v2.0.0",
+        "issues": [71, 72],
+        "completedIssues": []
+      },
+      "status": "executing",
+      "pipelineStep": "EXECUTE",
+      "createdAt": "2026-12-01T09:00:00.000Z",
+      "lastActivity": "2026-12-01T09:00:00.000Z"
+    },
+    "issue:71": {
+      "type": "issue",
+      "issue": { "number": 71, "title": "First child" },
+      "status": "completed",
+      "pipelineStep": "SHIP",
+      "parentRelease": "v2.0.0",
+      "createdAt": "2026-12-01T09:05:00.000Z",
+      "lastActivity": "2026-12-01T10:00:00.000Z"
+    }
+  },
+  "history": {
+    "recentIssues": [
+      { "number": 72, "title": "Second child", "completedAt": "2026-12-01T11:00:00.000Z", "parentRelease": "v2.0.0" },
+      { "number": 71, "title": "First child", "completedAt": "2026-12-01T10:00:00.000Z", "parentRelease": "v2.0.0" }
+    ]
+  }
+}

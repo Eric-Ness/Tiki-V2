@@ -1,0 +1,9 @@
+{
+  "version": "v2.0.0",
+  "status": "active",
+  "issues": [
+    { "number": 71, "title": "First child" },
+    { "number": 72, "title": "Second child" }
+  ],
+  "createdAt": "2026-12-01T09:00:00.000Z"
+}

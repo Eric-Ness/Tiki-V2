@@ -70,12 +70,24 @@ export async function checkReleaseReadiness(tikiPath, version) {
     .map((i) => (typeof i === "number" ? i : i?.number))
     .filter((n) => typeof n === "number");
 
-  // state.json (for history membership + count).
+  // state.json (for history membership + count). Since #307 state.json is a
+  // per-machine runtime file and is NOT tracked in git, so a CI checkout of the
+  // tag has none: then the history check is skipped with a warning and the
+  // archived + audited plans (tracked) are the ship evidence. A state.json that
+  // exists but does not parse is still a failure.
   let state = null;
-  try {
-    state = readJson(resolve(tikiPath, "state.json"));
-  } catch {
-    failures.push("state.json missing or unparseable");
+  const statePath = resolve(tikiPath, "state.json");
+  const haveState = existsSync(statePath);
+  if (haveState) {
+    try {
+      state = readJson(statePath);
+    } catch {
+      failures.push("state.json unparseable");
+    }
+  } else {
+    warnings.push(
+      "state.json not present (untracked runtime file since #307): history.recentIssues check skipped; archived audited plans are the ship evidence"
+    );
   }
   const recentIssues = new Set((state?.history?.recentIssues || []).map((r) => r.number));
 
@@ -112,7 +124,7 @@ export async function checkReleaseReadiness(tikiPath, version) {
         }
       }
     }
-    if (!recentIssues.has(n)) {
+    if (haveState && !recentIssues.has(n)) {
       failures.push(`issue #${n}: not in state.json history.recentIssues (did it ship?)`);
     }
   }

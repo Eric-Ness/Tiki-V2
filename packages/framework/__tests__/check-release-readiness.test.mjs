@@ -49,7 +49,9 @@ function buildTempRelease(opts = {}) {
 
   // state.json history.
   const recent = opts.recentIssues ?? [{ number: 1, completedAt: "x" }, { number: 2, completedAt: "x" }];
-  writeFileSync(join(tiki, "state.json"), JSON.stringify({ schemaVersion: 1, activeWork: {}, history: { recentIssues: recent } }));
+  if (opts.state !== false) {
+    writeFileSync(join(tiki, "state.json"), JSON.stringify({ schemaVersion: 1, activeWork: {}, history: { recentIssues: recent } }));
+  }
 
   return { root, tiki };
 }
@@ -169,3 +171,18 @@ test("verified or non-visual unverified SCs produce no visual warning", () =>
       );
     }
   ));
+
+// #307: state.json is untracked, so a CI checkout of the tag has none. The gate
+// must not depend on it being tracked: the history check is skipped (warning)
+// and the tracked archived + audited plans carry the verdict.
+test("state.json absent (untracked since #307): history check skipped with a warning, gate passes", () =>
+  withTempRelease({ state: false }, (r) => {
+    assert.equal(r.ok, true, "unexpected failures: " + r.failures.join("; "));
+    assert.ok(r.warnings.some((w) => w.includes("state.json not present")), r.warnings.join("; "));
+  }));
+
+test("state.json absent still fails an unaudited plan (#307)", () =>
+  withTempRelease({ state: false, audited1: false }, (r) => {
+    assert.equal(r.ok, false);
+    assert.ok(r.failures.some((f) => f.includes("#1") && f.includes("audited")), r.failures.join("; "));
+  }));

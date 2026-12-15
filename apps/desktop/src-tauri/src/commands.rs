@@ -1132,7 +1132,41 @@ pub fn tiki_doctor(tiki_path: Option<String>) -> Result<DiagnosticsReport, Strin
             .map(compute_legacy_artifacts)
             .unwrap_or_default(),
         workflow_findings: read_workflow_findings(&path),
+        tracked_runtime_state: compute_tracked_runtime_state(&path),
     })
+}
+
+/// Runtime files under `.tiki/` that must never be tracked in git (#307).
+const RUNTIME_STATE_FILES: [&str; 2] = ["state.json", "journal.ndjson"];
+
+/// Which of `RUNTIME_STATE_FILES` git tracks in the repo that holds
+/// `tiki_path` (#307). Runs `git ls-files` from inside `.tiki/`; returns
+/// `.tiki/<name>` for each tracked file. Any failure (no git, not a repo)
+/// yields an empty list: the check is advisory and never blocks diagnostics.
+fn compute_tracked_runtime_state(tiki_path: &Path) -> Vec<String> {
+    if !tiki_path.is_dir() {
+        return Vec::new();
+    }
+    let output = crate::github::hidden_command("git")
+        .arg("ls-files")
+        .arg("--")
+        .args(RUNTIME_STATE_FILES)
+        .current_dir(tiki_path)
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let mut tracked: Vec<String> = RUNTIME_STATE_FILES
+        .iter()
+        .filter(|name| listed.lines().any(|l| l.trim() == **name))
+        .map(|name| format!(".tiki/{name}"))
+        .collect();
+    tracked.sort();
+    tracked
 }
 
 /// Stems that mark a success-criterion description as plausibly visual/manual.
@@ -2042,6 +2076,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tiki-hook-{}-{}", tag, nanos));
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         dir
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = crate::github::hidden_command("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(status.status.success(), "git {:?} failed: {:?}", args, status);
+    }
+
+    /// #307: the doctor flags runtime state that git still tracks, and only it.
+    #[test]
+    fn tiki_doctor_flags_tracked_runtime_state() {
+        let project = temp_project("tracked-runtime");
+        let tiki = project.join(".tiki");
+        std::fs::create_dir_all(tiki.join("plans")).unwrap();
+        std::fs::write(tiki.join("state.json"), r#"{"schemaVersion":1,"activeWork":{}}"#).unwrap();
+        std::fs::write(tiki.join("journal.ndjson"), "").unwrap();
+        std::fs::write(tiki.join("plans").join("issue-1.json"), "{}").unwrap();
+
+        // Not a git repo yet: nothing to flag, no error.
+        assert!(compute_tracked_runtime_state(&tiki).is_empty());
+
+        git_in(&project, &["init", "-q"]);
+        git_in(&project, &["add", ".tiki/state.json", ".tiki/journal.ndjson", ".tiki/plans/issue-1.json"]);
+        let report = tiki_doctor(Some(tiki.to_string_lossy().to_string())).unwrap();
+        assert_eq!(
+            report.tracked_runtime_state,
+            vec![".tiki/journal.ndjson".to_string(), ".tiki/state.json".to_string()]
+        );
+
+        // Untracking them (the #307 fix) clears the finding; tracked plans are fine.
+        git_in(&project, &["rm", "-q", "--cached", ".tiki/state.json", ".tiki/journal.ndjson"]);
+        assert!(compute_tracked_runtime_state(&tiki).is_empty());
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     fn read_settings(project: &Path) -> serde_json::Value {
@@ -3841,6 +3911,7 @@ mod ipc_serialization {
             }],
             legacy_artifacts: Default::default(),
             workflow_findings: Default::default(),
+            tracked_runtime_state: vec![],
         };
         let v = serde_json::to_value(&report).unwrap();
         assert_keys_present(
@@ -3859,6 +3930,7 @@ mod ipc_serialization {
                 "staleActivePlans",
                 "legacyArtifacts",
                 "workflowFindings",
+                "trackedRuntimeState",
             ],
         );
         assert_eq!(
@@ -3869,6 +3941,7 @@ mod ipc_serialization {
             v["workflowFindings"],
             serde_json::json!({ "total": 0, "byKind": {}, "recent": [] })
         );
+        assert_eq!(v["trackedRuntimeState"], serde_json::json!([]), "#307: [] even when empty");
         // #[serde(default)] / non-optional: present even at default value.
         assert_eq!(
             v["unresolvedScriptPaths"],

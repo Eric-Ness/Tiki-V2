@@ -1,7 +1,7 @@
 ---
 name: get
 description: Fetch and display a GitHub issue
-argument: <issue-number>
+argument: <issue-number> [--parent-release <version>]
 tools: Bash, Read, Write, AskUserQuestion
 ---
 
@@ -30,6 +30,14 @@ node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}"
 ```
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command. (A completed issue is only restarted when the user asks for it: re-run the same line with `--reopen`.)
+
+**Release children:** when this command was invoked with `--parent-release {version}` (`/tiki:release` passes it through `/tiki:yolo`), pass it on, so the issue is torn down as a release child and not as a standalone issue:
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}" --parent-release {version}
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
 The step call stores `number`/`title` only. Enrich the entry with the richer GitHub metadata the desktop issue panel needs (`body`, `labels`, `labelDetails`, `state`, `url`, `createdAt`, `updatedAt`) by piping the `gh issue view` JSON straight into the `enrich` shim — it allowlists those keys and rejects anything else, so a typo can't write garbage:
 

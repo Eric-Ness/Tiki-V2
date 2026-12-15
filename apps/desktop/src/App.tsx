@@ -38,6 +38,7 @@ import { CreateRepoDialog } from "./components/CreateRepoDialog";
 import { CommandPalette, ErrorBoundary, KeyboardShortcuts } from "./components/ui";
 import { useCommandActions, useStaleWorkDetection, useTikiFileSync, useGithubFreshness, useBulkYoloCascade } from "./hooks";
 import { StateRecoveryDialog } from "./components/recovery";
+import { useLoadTimeDoctor } from "./hooks/useLoadTimeDoctor";
 import { useLayoutStore, useDetailStore, useIssuesStore, useReleasesStore, useProjectsStore, useTikiReleasesStore, useTikiStateStore, useTerminalStore, usePullRequestsStore, useCommandPaletteStore, useSettingsStore } from "./stores";
 import type { GitHubIssue } from "./stores";
 import { terminalFocusRegistry } from "./stores/terminalStore";
@@ -221,6 +222,8 @@ function App() {
   // activeProject / settings change, preserving the original behavior.
   const advanceBulkYolo = useBulkYoloCascade();
   useTikiFileSync({ activeProjectPath: activeProject?.path ?? null, prevStateRef, setState, bumpDetailRefresh, onStateChange: advanceBulkYolo });
+  // #312: surface stale defs/plans (and tracked runtime state) on project load.
+  useLoadTimeDoctor(tikiPath);
   useGithubFreshness(bumpDetailRefresh);
 
   const handleResetLayout = () => {

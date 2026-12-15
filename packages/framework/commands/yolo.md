@@ -1,7 +1,7 @@
 ---
 name: yolo
 description: Full automated pipeline - get, review, plan, audit, execute, ship
-argument: <issue-number>
+argument: <issue-number> [--parent-release <version>]
 tools: Bash, Read, Write, Edit, Glob, Grep, Task, AskUserQuestion
 ---
 
@@ -158,6 +158,14 @@ node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}"
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command. (A completed issue is restarted only when the user asks: re-run with `--reopen`.)
 
+**Invoked by `/tiki:release`** (the arguments include `--parent-release {version}`): use this GET line instead, and pass the same flag on if you dispatch `/tiki:get` (`/tiki:get {number} --parent-release {version}`):
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}" --parent-release {version}
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
 **If the shim path does not resolve** (e.g. a plugin-only project where `.claude/tiki/scripts/` was not installed, so `node .claude/tiki/scripts/state.mjs` errors with "Cannot find module"), DO NOT skip the state update — fall back to the direct-JSON write in **Legacy: direct JSON** below. (The reconciler hook still corrects state from artifacts, but emitting the step keeps the kanban live mid-step.)
 
 **Before REVIEW** (also the "start over" path for in-flight work: `executing|planning → reviewing` is legal):
@@ -196,12 +204,12 @@ node .claude/tiki/scripts/state.mjs step issue:{number} EXECUTE \
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-**Before SHIP** (after all phases pass), and `--outcome ok` once the issue is closed:
+**Before SHIP** (after all phases pass). The SHIP step itself (`ship.md`) finalizes state with `state.mjs ship-finalize` BEFORE its `git commit`; if you run SHIP inline instead of dispatching `/tiki:ship`, run that same call before committing. Never close SHIP with `step ... SHIP --outcome ok` after the commit.
 
 ```bash
 node .claude/tiki/scripts/state.mjs step issue:{number} SHIP
-# After the issue is closed:
-node .claude/tiki/scripts/state.mjs step issue:{number} SHIP --outcome ok
+# Before the ship commit (ship.md does this; idempotent if run twice):
+node .claude/tiki/scripts/state.mjs ship-finalize issue:{number} --title "{title}"
 ```
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
@@ -224,14 +232,16 @@ Match the canonical shape. Atomic write (`.tmp` + rename).
 
 ### Parent release detection & preservation
 
-At GET, if any `release:*` entry has `status: "executing"` and contains this issue number in `release.issues`, set `parentRelease: "{version}"` on the issue entry. **It MUST persist through every step.**
+`/tiki:release` invokes `/tiki:yolo {number} --parent-release {version}`. Pass the flag to the GET step call (above) and to `/tiki:get`. If it is missing, the shim still sets `parentRelease` when exactly one unfinished `release:*` entry lists this issue in `release.issues`. **It MUST persist through every step** (every later step call preserves it).
 
 ### Completion
 
+`state.mjs ship-finalize` does the whole teardown in one call:
+
 | `parentRelease`? | After SHIP |
 |------------------|------------|
-| **No** | Remove `issue:{number}` from `activeWork`. Add to `history.recentIssues` + `history.lastCompletedIssue`. |
-| **Yes** | Keep entry: set `status: "completed"`, `pipelineStep: "SHIP"`, preserve `parentRelease`. Still add to history. The release's ship cleans up children. |
+| **No** | Removes `issue:{number}` from `activeWork`. Adds it to `history.recentIssues` + `history.lastCompletedIssue`. Archives the plan. |
+| **Yes** | Keeps the entry with `status: "completed"`, `pipelineStep: "SHIP"` and `parentRelease`. Still adds it to history and archives the plan. The release's ship cleans up children. |
 </state-management>
 
 <errors>

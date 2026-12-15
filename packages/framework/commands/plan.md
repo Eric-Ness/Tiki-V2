@@ -27,7 +27,7 @@ Break a GitHub issue into a sequence of executable phases. Each phase should be 
     - Dependencies on other phases (if any)
   </step>
   <step>Build a coverage matrix ensuring all success criteria are addressed</step>
-  <step>Write the plan to `.tiki/plans/issue-{number}.json`</step>
+  <step>Save the plan with `plan.mjs write` (see `<plan-file-write>`). Never create the plan file with the Write tool: from a release-wave worktree a relative path misses the main repo's `.tiki`.</step>
   <step>Present the plan summary and ask for approval</step>
 </instructions>
 
@@ -131,7 +131,7 @@ For each phase, capture:
 
 ---
 
-*Plan written to `.tiki/plans/issue-{number}.json`*
+*Plan saved by `plan.mjs write` (path printed in its output)*
 </output>
 
 <research-capture>
@@ -185,7 +185,7 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
   "successCriteria": [
     {
       "id": "SC1",
-      "category": "functionality",
+      "category": "functional",
       "description": "What must be true for success"
     }
   ],
@@ -216,7 +216,20 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
 - Use `content` for phase body (NOT `description`)
 - Use `verification` as an **array of strings** (NOT a single string)
 - Use `addressesCriteria` (NOT `addresses_criteria`)
+- `category` is one of `functional`, `testing`, `performance`, `security`, `documentation`, `other`
 </plan-file-format>
+
+<plan-file-write>
+Pipe the plan JSON into `plan.mjs write`. It resolves the MAIN repo's `.tiki` (also from a linked worktree), checks that `issue.number` matches, validates the whole plan against `plan.schema.json`, fills `createdAt` when absent, and writes the file atomically. A schema error exits 1 and writes nothing: fix the JSON and run it again.
+
+```bash
+node .claude/tiki/scripts/plan.mjs write {number} --json - <<'PLAN_JSON'
+{ ...the plan object... }
+PLAN_JSON
+```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command until the plan validates.
+</plan-file-write>
 
 <state-management>
 After writing the plan file, close the step with its phase progress (`current: 1`, `total: N`, `status: "pending"`). Work stays `planning` until AUDIT; AUDIT marks the plan audited.

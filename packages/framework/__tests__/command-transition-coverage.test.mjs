@@ -177,7 +177,8 @@ test("named failure branches have literal step calls (EXECUTE fail/pause, SHIP p
     ["ship.md", /step issue:\{number\} SHIP --outcome pause --reason "pre-ship tests failed"/],
     ["ship.md", /step issue:\{number\} SHIP --outcome pause --reason "pre-ship hook blocked"/],
     ["ship.md", /step issue:\{number\} SHIP --outcome fail\b/],
-    ["ship.md", /step issue:\{number\} SHIP --outcome ok\b/],
+    // #307: SHIP closes with the one ship-finalize call (it journals SHIP ok).
+    ["ship.md", /state\.mjs ship-finalize issue:\{number\}/],
     ["audit.md", /step issue:\{number\} AUDIT --outcome ok\b/],
     ["release.md", /step release:\{version\} EXECUTE --outcome pause\b/],
   ];

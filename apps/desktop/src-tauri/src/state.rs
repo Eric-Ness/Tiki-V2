@@ -839,6 +839,13 @@ pub struct DiagnosticsReport {
     /// so the panel shows it as information, never as a warning.
     #[serde(default)]
     pub workflow_findings: WorkflowFindings,
+    /// Runtime state files that git still tracks (#307), as project-relative
+    /// forward-slash paths (`.tiki/state.json`, `.tiki/journal.ndjson`). They
+    /// are per-machine and rewritten constantly; tracked, every checkout /
+    /// merge / pull replaces live state with a commit snapshot. Empty =
+    /// healthy (untracked, not a git repo, or git unavailable).
+    #[serde(default)]
+    pub tracked_runtime_state: Vec<String>,
 }
 
 /// Tiki v1 leftovers (#303). The v1 commands read `.tiki/state/current.json`,
