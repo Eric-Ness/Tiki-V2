@@ -221,6 +221,22 @@ function readPlanSafe(tikiPath, number) {
   }
 }
 
+/**
+ * Bootstrap guard 7 (#303): a candidate whose issue GitHub reports CLOSED is a
+ * shipped issue whose teardown was dropped (pre-#307 ship order left the plan
+ * active with no history record), not work in flight. Re-work of a closed issue
+ * starts by reopening it, so CLOSED never hides real work. Without a fetcher,
+ * or when gh is unavailable, the candidate is kept (offline = old behaviour).
+ */
+function closedOnGitHub(fetchIssueState, number) {
+  if (typeof fetchIssueState !== "function") return false;
+  try {
+    return String(fetchIssueState(number) ?? "").toUpperCase() === "CLOSED";
+  } catch {
+    return false;
+  }
+}
+
 /** On-disk ship signal (#271 / contract 4a, also bootstrap guard 3). */
 function hasArchivedPlan(tikiPath, number) {
   return fs.existsSync(path.join(tikiPath, "plans", "archive", `issue-${number}.json`));
@@ -884,6 +900,7 @@ export function buildReport(state, tikiPath, { fetchIssueState = null, tagExists
   // "would create" rows. Read-only — findBootstrapCandidates never mutates
   // state, and --print never prunes the journal.
   for (const c of findBootstrapCandidates(state, tikiPath, Date.now(), journalEntries)) {
+    if (closedOnGitHub(fetchIssueState, c.number)) continue; // guard 7 (#303)
     rows.push({
       workId: c.workId,
       number: c.number,
@@ -1250,6 +1267,13 @@ export function reconcile(
     // creates fresh entries without a legality check when `issue` is provided,
     // so no isLegalTransition pre-guard needed.
     for (const c of findBootstrapCandidates(state, tikiPath, Date.now(), journalEntries)) {
+      if (closedOnGitHub(fetchIssueState, c.number)) {
+        // Tombstone it so later passes skip it without asking GitHub again
+        // (the #311 guard ignores evidence older than a tombstone).
+        addRemovalTombstone(state, c.workId, new Date().toISOString());
+        result.changes.push({ workId: c.workId, action: "not bootstrapped: closed on GitHub (#303)" });
+        continue;
+      }
       applyTransition(state, {
         workId: c.workId,
         toStatus: c.target.status,

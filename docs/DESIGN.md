@@ -250,7 +250,12 @@ journal, and only ever moves forward:
 5. Bootstrap: create a missing entry from an active plan or a journal line less than
    14 days old, unless the issue is in history or its plan is archived, or a
    `history.removed` tombstone is newer than that plan or journal line (the user removed
-   it; newer evidence counts as re-work and still bootstraps).
+   it; newer evidence counts as re-work and still bootstraps). "In history" and
+   "archived" only count when the ship is at least as new as the plan or journal line
+   (#304: a shipped issue worked on again is re-work, not done). Finally, a candidate
+   whose issue GitHub reports CLOSED is not created but tombstoned (#303: a tree left by
+   the pre-#307 ship order, with the plan still active and no history record); offline,
+   the candidate is kept.
 6. Release entries (processed after the issues, #312): lingering entries of shipped
    releases are torn down; otherwise progress is derived from the children (a child is
    completed when its entry says so, or with no entry when it is in history): any child

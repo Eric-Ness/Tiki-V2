@@ -12,6 +12,11 @@
  *     Nothing in that tree says the issue shipped. The structural fix is
  *     #307's ship-finalize (history + archive written in one step), so that
  *     case is recorded below as a `todo` test rather than patched here.
+ *
+ * Update (integration of #307 + #313/#303): new ships can't produce the tree
+ * (ship-finalize is atomic), and for trees left by the old ship order the
+ * reconciler now asks GitHub before bootstrapping: CLOSED means shipped, so the
+ * candidate is tombstoned instead of resurrected (bootstrap guard 7).
  */
 
 import { test, after } from 'node:test';
@@ -96,18 +101,33 @@ test('#303: a cleanup through state.mjs remove sticks across reconcile passes (#
   assert.deepEqual(activeIds(tikiPath), [], 'removed entries must not come back');
 });
 
-test(
-  '#303: a recently shipped plan with empty history is not resurrected',
-  { todo: 'still reproduces after #304/#311; structural fix is #307 ship-finalize' },
-  () => {
-    const tikiPath = fixture({ planAgeDays: 2 });
-    reconcile(tikiPath, { fetchIssueState: noGh });
-    assert.deepEqual(activeIds(tikiPath), []);
-  },
-);
+test('#303: a recently shipped plan with empty history is not resurrected when GitHub says CLOSED', () => {
+  const tikiPath = fixture({ planAgeDays: 2 });
+  let calls = 0;
+  const closed = () => {
+    calls++;
+    return 'CLOSED';
+  };
+  const r = reconcile(tikiPath, { fetchIssueState: closed });
+  assert.deepEqual(activeIds(tikiPath), []);
+  assert.ok(r.changes.every((c) => /closed on GitHub/.test(c.action)), JSON.stringify(r.changes));
+  // The tombstone means later passes don't ask GitHub again.
+  const before = calls;
+  reconcile(tikiPath, { fetchIssueState: closed });
+  assert.equal(calls, before, 'second pass must not call gh for tombstoned candidates');
+  assert.deepEqual(activeIds(tikiPath), []);
+});
 
-test('#303: the resurrection gap, pinned as it behaves today', () => {
-  // Remove this test when #307 lands and the todo above passes.
+test('#303: an OPEN issue with a fresh orphan plan is still bootstrapped (dropped GET)', () => {
+  const tikiPath = fixture({ planAgeDays: 2 });
+  reconcile(tikiPath, { fetchIssueState: () => 'OPEN' });
+  assert.deepEqual(activeIds(tikiPath), ['issue:745', 'issue:746']);
+});
+
+test('#303: offline (no GitHub answer) keeps the old bootstrap behaviour', () => {
+  // Going forward #307 ship-finalize writes history + archive atomically, so
+  // this tree can no longer be produced by /tiki:ship; it only exists in
+  // projects shipped with the old order, which need gh to tell.
   const tikiPath = fixture({ planAgeDays: 2 });
   reconcile(tikiPath, { fetchIssueState: noGh });
   assert.deepEqual(activeIds(tikiPath), ['issue:745', 'issue:746']);

@@ -15,7 +15,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { reconcile, buildReport, findBootstrapCandidates } from "../scripts/reconcile-state.mjs";
+import { reconcile as reconcileWithGh, buildReport, findBootstrapCandidates } from "../scripts/reconcile-state.mjs";
+
+// Tests never ask the real GitHub: the default fetcher (gh) would look up
+// these fixture issue numbers in whatever repo the test runs in (#303 guard 7).
+// A test that needs a GitHub answer passes its own fetchIssueState.
+const reconcile = (tikiPath, options = {}) =>
+  reconcileWithGh(tikiPath, { fetchIssueState: () => null, ...options });
 
 function makeTiki(state, plans = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tiki-reconcile-"));
