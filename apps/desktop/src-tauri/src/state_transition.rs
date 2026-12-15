@@ -201,6 +201,8 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
                     yolo: None,
                     commit: None,
                     parent_release: input.parent_release.clone(),
+                    error: None,
+                    extra: Default::default(),
                 }
             }
         };
@@ -263,8 +265,12 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
                     release: release_ref,
                     status: input.to_status.clone(),
                     pipeline_step: input.to_step.clone(),
+                    phase: None,
+                    parallel_execution: None,
                     created_at: now.clone(),
                     last_activity: Some(now.clone()),
+                    error: None,
+                    extra: Default::default(),
                 }
             }
         };
@@ -289,21 +295,25 @@ pub fn state_transition(input: TransitionInput) -> Result<TikiState, String> {
     let path = resolve_tiki_path(input.tiki_path.clone())?;
     let state_file = path.join("state.json");
 
-    // Read the existing state, or initialize a fresh one if missing.
-    let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
-        .unwrap_or_else(|| TikiState {
-            schema_version: 1,
-            active_work: HashMap::new(),
-            history: None,
-        });
+    // Same cross-process lock as state.mjs and update_work_status (#311).
+    fs_utils::with_state_lock(&path, || {
+        // Read the existing state, or initialize a fresh one if missing.
+        let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
+            .unwrap_or_else(|| TikiState {
+                schema_version: 1,
+                active_work: HashMap::new(),
+                history: None,
+                extra: Default::default(),
+            });
 
-    apply_transition(&mut state, input)?;
+        apply_transition(&mut state, input)?;
 
-    // Persist atomically so the watcher doesn't see partial JSON.
-    let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs_utils::atomic_write(&state_file, &content)?;
+        // Persist atomically so the watcher doesn't see partial JSON.
+        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        fs_utils::atomic_write(&state_file, &content)?;
 
-    Ok(state)
+        Ok(state)
+    })
 }
 
 #[cfg(test)]
@@ -316,6 +326,7 @@ mod tests {
             schema_version: 1,
             active_work: HashMap::new(),
             history: None,
+            extra: Default::default(),
         }
     }
 
@@ -330,6 +341,7 @@ mod tests {
             url: None,
             created_at: None,
             updated_at: None,
+            extra: Default::default(),
         }
     }
 
@@ -351,6 +363,8 @@ mod tests {
             yolo: None,
             commit: None,
             parent_release: parent.map(|s| s.to_string()),
+            error: None,
+            extra: Default::default(),
         };
         state
             .active_work
@@ -527,6 +541,8 @@ mod tests {
                 current: 2,
                 total: 5,
                 status: PhaseProgressStatus::Executing,
+                heal_attempts: None,
+                extra: Default::default(),
             }),
             parallel_execution: None,
             parent_release: None,
@@ -559,6 +575,8 @@ mod tests {
                 current: 1,
                 total: 3,
                 status: PhaseProgressStatus::Executing,
+                heal_attempts: None,
+                extra: Default::default(),
             });
         }
         let input = TransitionInput {

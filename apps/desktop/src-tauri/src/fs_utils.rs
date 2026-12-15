@@ -1,7 +1,8 @@
 use serde::de::DeserializeOwned;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Read and JSON-parse a file with retry tolerance for atomic-write races.
 ///
@@ -64,31 +65,175 @@ pub fn read_json_resilient<T: DeserializeOwned>(path: &Path) -> Result<Option<T>
     Err(last_err.unwrap_or_else(|| "unknown error".to_string()))
 }
 
-/// Atomically write content to a file by writing to a `.tmp` sibling first,
-/// `fsync`ing it, then renaming. The fsync closes the durability window where
-/// power loss between write and rename could revert the file to its pre-write
-/// state (some kernels buffer the write but commit the rename, or the rename
-/// is reordered ahead of the data in the journal).
+/// Per-process counter so two writes in the same nanosecond still get
+/// different temp names.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A temp-file path next to `path` that no other writer will pick (#311).
+///
+/// Every writer used to share `state.json.tmp`, so two writers could truncate
+/// each other's half-written temp file. The name carries the pid, a timestamp
+/// and a counter, and still ends in `.tmp` so the watcher ignores it and
+/// `cleanup_stale_tmp_files` sweeps leftovers.
+pub fn unique_tmp_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    path.with_file_name(format!("{}.{}.{:x}.{}.tmp", name, std::process::id(), nanos, n))
+}
+
+/// Backoff (ms) between rename attempts when Windows refuses the rename
+/// because a reader has the target open (PermissionDenied / sharing violation).
+const RENAME_BACKOFF_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// Rename with a short retry on the transient Windows errors a concurrent
+/// reader causes. Other errors fail at once.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32) // ERROR_SHARING_VIOLATION
+                    || e.raw_os_error() == Some(33); // ERROR_LOCK_VIOLATION
+                if !transient || attempt >= RENAME_BACKOFF_MS.len() {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(RENAME_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Atomically write content to a file by writing to a uniquely named `.tmp`
+/// sibling first, `fsync`ing it, then renaming. The fsync closes the
+/// durability window where power loss between write and rename could revert
+/// the file to its pre-write state (some kernels buffer the write but commit
+/// the rename, or the rename is reordered ahead of the data in the journal).
 pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
-    let tmp_path = path.with_extension("json.tmp");
+    let tmp_path = unique_tmp_path(path);
 
     // Write + fsync the temp file so its bytes are durable on disk before
     // we expose it via rename. Without this, the rename can land before the
     // data, leaving an empty/partial state.json after a crash or power loss.
-    {
+    let written = (|| -> Result<(), String> {
         let mut file = std::fs::File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {:?}: {}", tmp_path, e))?;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
         file.sync_all()
             .map_err(|e| format!("Failed to fsync temp file {:?}: {}", tmp_path, e))?;
-    } // file handle drops here, closing it before rename
+        Ok(())
+    })(); // file handle drops here, closing it before rename
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     // Atomic rename (overwrites target on Windows via MoveFileEx internally)
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("Failed to rename {:?} -> {:?}: {}", tmp_path, path, e))?;
+    if let Err(e) = rename_with_retry(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to rename {:?} -> {:?}: {}", tmp_path, path, e));
+    }
 
     Ok(())
+}
+
+/// Lock-file timings, matching `withStateLock` in `packages/framework/scripts/state.mjs`.
+const LOCK_STALE: Duration = Duration::from_secs(10);
+const LOCK_MAX_WAIT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(25);
+
+/// Removes the lock file when the holder is done, also on early return or panic.
+struct StateLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Run `f` while holding `<tiki_path>/state.json.lock`, the same cross-process
+/// lock `state.mjs` and the reconciler take (#224). Serializing the whole
+/// read-modify-write is what stops a desktop write and a framework write from
+/// losing each other's change (#311). A lock older than 10 s is treated as
+/// left behind by a dead process and taken over; after 5 s of waiting the call
+/// fails instead of writing unlocked.
+pub fn with_state_lock<T>(
+    tiki_path: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    with_state_lock_opts(tiki_path, LOCK_MAX_WAIT, LOCK_STALE, f)
+}
+
+fn with_state_lock_opts<T>(
+    tiki_path: &Path,
+    max_wait: Duration,
+    stale_after: Duration,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::fs::create_dir_all(tiki_path)
+        .map_err(|e| format!("Failed to create {:?}: {}", tiki_path, e))?;
+    let lock_path = tiki_path.join("state.json.lock");
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let age = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok());
+                match age {
+                    // Holder died and left the lock behind: take it over.
+                    Some(a) if a > stale_after => {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    // Lock vanished between open and stat: retry now.
+                    None if !lock_path.exists() => continue,
+                    _ => {}
+                }
+                if start.elapsed() > max_wait {
+                    return Err(format!(
+                        "timed out after {}ms waiting for state lock {:?}",
+                        max_wait.as_millis(),
+                        lock_path
+                    ));
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            // Windows reports a lock file that is mid-delete as PermissionDenied.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if start.elapsed() > max_wait {
+                    return Err(format!("failed to acquire state lock {:?}: {}", lock_path, e));
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(e) => {
+                return Err(format!("failed to acquire state lock {:?}: {}", lock_path, e));
+            }
+        }
+    }
+    let _guard = StateLockGuard { path: lock_path };
+    f()
 }
 
 const DEFAULT_BACKUP_RETENTION: usize = 10;
@@ -546,6 +691,86 @@ mod tests {
         // Verify state.json now holds the new content
         let after = std::fs::read_to_string(tiki.join("state.json")).unwrap();
         assert_eq!(after, valid_new);
+    }
+
+    #[test]
+    fn unique_tmp_paths_differ_per_call_and_end_in_tmp() {
+        let target = PathBuf::from("/x/.tiki/state.json");
+        let a = unique_tmp_path(&target);
+        let b = unique_tmp_path(&target);
+        assert_ne!(a, b, "two writers must not share a temp name");
+        for p in [&a, &b] {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            assert!(name.starts_with("state.json."), "{}", name);
+            assert!(name.ends_with(".tmp"), "watcher/cleanup rely on the .tmp suffix: {}", name);
+            assert_ne!(name, "state.json.tmp");
+            assert_eq!(p.parent(), target.parent());
+        }
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files_behind() {
+        let tiki = make_tiki_dir("atomic-unique");
+        let file = tiki.join("state.json");
+        atomic_write(&file, "{\"a\":1}").unwrap();
+        atomic_write(&file, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"a\":2}");
+        let leftovers: Vec<_> = std::fs::read_dir(&tiki)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+    }
+
+    #[test]
+    fn state_lock_is_released_after_the_closure() {
+        let tiki = make_tiki_dir("lock-release");
+        let out = with_state_lock(&tiki, || {
+            assert!(tiki.join("state.json.lock").exists(), "lock must be held inside");
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(out, 7);
+        assert!(!tiki.join("state.json.lock").exists(), "lock must be gone afterwards");
+        // An error inside still releases the lock.
+        let err = with_state_lock(&tiki, || -> Result<(), String> { Err("boom".into()) });
+        assert!(err.is_err());
+        assert!(!tiki.join("state.json.lock").exists());
+    }
+
+    #[test]
+    fn state_lock_waits_then_times_out_while_held() {
+        let tiki = make_tiki_dir("lock-held");
+        std::fs::write(tiki.join("state.json.lock"), "999999").unwrap();
+        let mut ran = false;
+        let res = with_state_lock_opts(
+            &tiki,
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+            || {
+                ran = true;
+                Ok(())
+            },
+        );
+        assert!(res.unwrap_err().contains("timed out"));
+        assert!(!ran, "must not run the write without the lock");
+        assert!(tiki.join("state.json.lock").exists(), "someone else's lock is left alone");
+    }
+
+    #[test]
+    fn state_lock_takes_over_a_stale_lock() {
+        let tiki = make_tiki_dir("lock-stale");
+        std::fs::write(tiki.join("state.json.lock"), "999999").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let res = with_state_lock_opts(
+            &tiki,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+            || Ok("ran"),
+        );
+        assert_eq!(res.unwrap(), "ran");
+        assert!(!tiki.join("state.json.lock").exists());
     }
 
     #[test]

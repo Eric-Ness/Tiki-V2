@@ -14,6 +14,7 @@ import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "
 import type { WorkCardView } from "../../utils/workDisplay";
 import type { PlanPhaseRecord } from "../../hooks/useActiveWorkSources";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
+import { workActionBlockReason, type WorkAction } from "./workActions";
 import "./WorkProgressCard.css";
 
 interface WorkProgressCardProps {
@@ -64,12 +65,18 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
   const activityTimestamp = work.type === 'issue' ? (work.lastActivity ?? work.createdAt) : work.createdAt;
   const staleHours = Math.floor((Date.now() - new Date(activityTimestamp).getTime()) / 3_600_000);
 
-  async function handleAction(action: 'pause' | 'reset' | 'remove') {
+  // Pause / Reset are checked against the canonical transition table; the
+  // backend enforces the same table and refuses illegal moves (#311).
+  const pauseBlocked = workActionBlockReason(work.type, work.status, 'pause');
+  const resetBlocked = workActionBlockReason(work.type, work.status, 'reset');
+
+  async function handleAction(action: WorkAction) {
     const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;
     try {
       await invoke('update_work_status', { workId, action, tikiPath });
     } catch (e) {
       console.error('update_work_status failed:', e);
+      useToastStore.getState().addToast(`Could not ${action} ${workId}: ${String(e)}`, "error", 6000);
     }
   }
 
@@ -276,9 +283,10 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
             className="work-action-btn"
             onClick={(e) => {
               e.stopPropagation();
-              handleAction('pause');
+              if (pauseBlocked === null) handleAction('pause');
             }}
-            title="Pause this work item"
+            disabled={pauseBlocked !== null}
+            title={pauseBlocked ?? "Pause this work item"}
           >
             Pause
           </button>
@@ -286,9 +294,10 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
             className="work-action-btn"
             onClick={(e) => {
               e.stopPropagation();
-              handleAction('reset');
+              if (resetBlocked === null) handleAction('reset');
             }}
-            title="Reset to pending"
+            disabled={resetBlocked !== null}
+            title={resetBlocked ?? "Reset to pending"}
           >
             Reset
           </button>

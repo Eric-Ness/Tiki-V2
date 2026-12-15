@@ -108,21 +108,30 @@ git, including `state.json` and `journal.ndjson` (see §7 for why that matters).
       "issue": { "number": 42, "title": "…", "labels": […] },
       "status": "executing",          // pending|reviewing|planning|executing|paused|shipping|completed|failed
       "pipelineStep": "EXECUTE",      // GET|REVIEW|PLAN|AUDIT|EXECUTE|SHIP
-      "phase": { "current": 2, "total": 5, "status": "executing" },
+      "phase": { "current": 2, "total": 5, "status": "executing", "healAttempts": [] },
       "parallelExecution": null,
       "parentRelease": "v1.2.0",      // set for release children
       "createdAt": "…", "lastActivity": "…",
       "yolo": false, "auditPassed": true, "commit": null, "error": null
     },
-    "release:v1.2.0": { "type": "release", "release": { "version": "v1.2.0", … }, … }
+    "release:v1.2.0": { "type": "release",
+      "release": { "version": "v1.2.0", "issues": […], "currentIssues": […], "completedBranches": […], … },
+      "phase": …, "parallelExecution": …, "error": …, … }
   },
   "history": {
     "recentIssues":   [{ "number": 41, "title": "…", "completedAt": "…" }],
     "recentReleases": [{ "version": "v1.1.0", "issues": [40, 41], "tag": "v1.1.0", "completedAt": "…" }],
-    "lastCompletedIssue": 41, "lastCompletedRelease": "v1.1.0"
+    "lastCompletedIssue": { "number": 41, … }, "lastCompletedRelease": { "version": "v1.1.0", … },
+    "removed": [{ "workId": "issue:43", "removedAt": "…" }]   // Remove tombstones (#311)
   }
 }
 ```
+
+Every field above is declared in the schema and in the Rust structs in `state.rs`; a parity
+test (`schema-rust-struct-parity.test.ts`) compares the two field by field, and the structs
+carry a `#[serde(flatten)] extra` map so a desktop write keeps fields it does not model.
+`packages/shared/fixtures/state-all-fields.json` sets every schema field and is pushed
+through the desktop write path in a round-trip test.
 
 Lifecycle "location is truth": a plan or release def in `archive/` is shipped regardless
 of any `status` field inside it.
@@ -135,25 +144,30 @@ verification[], addressesCriteria, files, dependencies, startedAt, completedAt, 
 error}], coverageMatrix{criterionId: [phaseNumbers]}, research, notes`.
 
 Plans are written by Claude with the Write tool (PLAN) and archived with `mv` (SHIP); only
-in-place field updates go through `plan.mjs`. Plans are not schema-validated on write.
+in-place field updates go through `plan.mjs`. `plan.mjs` validates the plan against
+`plan.schema.json` before every write and refuses a write that adds a schema error
+(errors a legacy plan already had do not block it); `plan.mjs validate N` lists them. Plans
+created with the Write tool are not checked unless the command runs `validate`.
 
 ## 4. Writers
 
 | Writer | Writes | Lock | Validates | Called by |
 |---|---|---|---|---|
 | `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson` | `state.json.lock` (steals after 10 s) | transition table; enums | command prose. Subcommands: `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave` |
-| `packages/framework/scripts/plan.mjs` | plan in-place fields | none | phase-status enum | command prose. Subcommands: `phase`, `verify-criteria`, `audited` |
+| `packages/framework/scripts/plan.mjs` | plan in-place fields | none | plan schema (no new errors) | command prose. Subcommands: `phase`, `verify-criteria`, `audited`, `validate` |
 | `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
 | `packages/framework/scripts/reconcile-state.mjs` | `state.json` | lenient | transition table | **automatically**: `Stop` and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
 | `packages/framework/scripts/run-hook.mjs` | nothing (runs user hooks) | — | — | command prose (execute, ship) |
 | `packages/framework/scripts/bootstrap-scripts.mjs` | `.claude/tiki/scripts/*` | — | — | plugin `SessionStart` hook |
 | `packages/framework/scripts/migrate-stale-artifacts.mjs` | plans, release defs, `state.json` | — | — | one-time (#300), manual |
-| Desktop `update_work_status` (`apps/desktop/src-tauri/src/commands.rs`) | `state.json` (Pause/Reset/Remove buttons) | **none** | **none** | desktop UI |
-| Desktop `state_transition` IPC (`apps/desktop/src-tauri/src/state_transition.rs`) | `state.json` | yes | transition table | **no caller in the frontend**; kept in parity with `state.mjs` by tests only |
+| Desktop `update_work_status` (`apps/desktop/src-tauri/src/commands.rs`) | `state.json` (Pause/Reset/Remove buttons) | `state.json.lock` (same file and timings as `state.mjs`) | transition table (Pause → paused, Reset → pending); Remove writes a `history.removed` tombstone | desktop UI (the only desktop writer; buttons are disabled for moves the table forbids) |
+| Desktop `state_transition` IPC (`apps/desktop/src-tauri/src/state_transition.rs`) | `state.json` | `state.json.lock` | transition table | **no caller in the frontend**; kept in parity with `state.mjs` by tests only |
 | Claude via Write/Edit/`mv` | plans (create/archive), release defs, changelogs | none | none | command prose |
 
-All script writes go through temp file + rename. Every writer uses the same temp name
-`state.json.tmp`.
+All writes go through temp file + rename. Each write gets its own temp name
+(`state.json.<pid>.<time>.<n>.tmp`), and a rename that Windows refuses with
+EPERM/EBUSY/EACCES (a reader has the file open) is retried with backoff (about 1.3 s in
+total) before the write fails. `state.mjs remove` also writes a tombstone.
 
 ### Transition table
 
@@ -187,7 +201,9 @@ artifacts and the journal, and only ever moves forward:
 4. Otherwise advance to the furthest step implied by plan existence, `audited`,
    `phases[].status`, or a journal `start` line.
 5. Bootstrap: create a missing entry from an active plan or a journal line less than
-   14 days old, unless the issue is in history or its plan is archived.
+   14 days old, unless the issue is in history or its plan is archived, or a
+   `history.removed` tombstone is newer than that plan or journal line (the user removed
+   it; newer evidence counts as re-work and still bootstraps).
 6. Release entries: teardown only, progress is not derived.
 
 `--print` gives a human-readable snapshot of what it would do.
@@ -224,7 +240,7 @@ the sources; a guard test (`commands-sync`) enforces that.
 
 - **Backend** (`apps/desktop/src-tauri/src/`): `watcher.rs` (file watching), `state.rs`
   (serde types with lenient legacy shims), `fs_utils.rs` (`read_json_resilient`: 3 tries,
-  25 ms apart; `atomic_write`), `commands.rs` (IPC: state, plans, releases, doctor,
+  25 ms apart; `atomic_write` with unique temp names; `with_state_lock`), `commands.rs` (IPC: state, plans, releases, doctor,
   project switching, init), `github/` (all GitHub access through `gh`), `terminal/` (PTY),
   `state_transition.rs` (typed transitions, unused by the UI), `drift_harness_tests.rs`.
 - **Frontend** (`apps/desktop/src/`): feature folders under `components/` (layout,

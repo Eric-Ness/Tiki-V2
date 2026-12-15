@@ -86,6 +86,18 @@ export interface PhaseProgress {
   total: number;
   /** Current phase status */
   status: PhaseStatus;
+  /** Auto-heal attempts recorded for this phase (state.mjs heal-attempt) */
+  healAttempts?: HealAttempt[];
+}
+
+/** One auto-heal attempt (state.mjs heal-attempt, #275) */
+export interface HealAttempt {
+  ts: Timestamp;
+  category: 'build-error' | 'type-error' | 'test-failure' | 'lint-error' | 'other';
+  outcome: 'success' | 'failure';
+  message?: string;
+  strategy?: string;
+  nextStep?: string;
 }
 
 /**
@@ -128,6 +140,12 @@ export interface IssueWork {
   parallelExecution?: ParallelExecution;
   createdAt: Timestamp;
   lastActivity: Timestamp;
+  /** Whether this issue is running in YOLO mode */
+  yolo?: boolean;
+  /** Whether the plan audit passed */
+  auditPassed?: boolean;
+  /** Commit SHA for the work */
+  commit?: string;
   error?: WorkError;
   /** Parent release version if this issue is part of a release (e.g., 'v1.2') */
   parentRelease?: string;
@@ -145,6 +163,10 @@ export interface ReleaseInfo {
   completedIssues?: number[];
   /** GitHub milestone name (if different from version) */
   milestone?: string;
+  /** Issues in the wave currently running (state.mjs release-wave --current) */
+  currentIssues?: number[];
+  /** Branches already merged by the release cascade (state.mjs release-wave --completed-branch) */
+  completedBranches?: string[];
 }
 
 /** State for a release (group of issues) */
@@ -171,6 +193,8 @@ export interface CompletedIssueRecord {
   number: number;
   title?: string;
   completedAt: Timestamp;
+  /** Release the issue shipped in, when it was part of one */
+  parentRelease?: string;
 }
 
 /** Record of a completed release */
@@ -180,6 +204,14 @@ export interface CompletedReleaseRecord {
   completedAt: Timestamp;
   /** Git tag for the release */
   tag?: string;
+  /** Free-form note about the release */
+  note?: string;
+}
+
+/** Tombstone for an activeWork entry removed by hand (#311) */
+export interface RemovedRecord {
+  workId: WorkId;
+  removedAt: Timestamp;
 }
 
 /** History of completed work */
@@ -190,6 +222,8 @@ export interface WorkHistory {
   recentIssues?: CompletedIssueRecord[];
   /** Recently completed releases */
   recentReleases?: CompletedReleaseRecord[];
+  /** Tombstones: the reconciler won't bootstrap these back from older evidence */
+  removed?: RemovedRecord[];
 }
 
 /** Work ID pattern: 'issue:42' or 'release:v1.2' */

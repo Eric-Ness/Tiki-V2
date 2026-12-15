@@ -112,7 +112,7 @@ Core types in `@tiki/shared`:
 The framework has **two** mirrored implementations of the state-transition contract:
 
 - `packages/framework/scripts/state.mjs` — bash-callable Node CLI used by framework commands (the real writer)
-- `apps/desktop/src-tauri/src/state_transition.rs` — typed Rust IPC. **No frontend code calls it today**; it is kept in parity by tests only. The desktop's actual writer is `update_work_status` in `commands.rs` (Pause/Reset/Remove), which takes no lock and skips the transition table.
+- `apps/desktop/src-tauri/src/state_transition.rs` — typed Rust IPC. **No frontend code calls it today**; it is kept in parity by tests only. The desktop's actual writer is `update_work_status` in `commands.rs` (Pause/Reset/Remove). Since #311 it takes the same `state.json.lock` as `state.mjs`, checks Pause/Reset against the transition table (`is_legal_transition`), keeps unknown fields (`#[serde(flatten)] extra` on the state structs), and Remove writes a `history.removed` tombstone that the reconciler's bootstrap honours.
 
 Framework commands (`.claude/commands/tiki/*.md`) must mutate `state.json` via the shim, not raw JSON writes:
 
