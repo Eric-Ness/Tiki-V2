@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   diagnosticsSummary,
+  workflowFindingRows,
   type DiagnosticsReport,
 } from "../diagnosticsSummary";
 
@@ -20,6 +21,8 @@ function cleanReport(overrides: Partial<DiagnosticsReport> = {}): DiagnosticsRep
     copyInstallDetected: true,
     unverifiedShippedCriteria: [],
     staleActivePlans: [],
+    legacyArtifacts: { legacyCommandFiles: [], orphanedStateView: false },
+    workflowFindings: { total: 0, byKind: {}, recent: [] },
     ...overrides,
   };
 }
@@ -226,5 +229,85 @@ describe("diagnosticsSummary", () => {
     const firstPass = levels.indexOf("pass");
     const lastWarn = levels.lastIndexOf("warn");
     expect(lastWarn).toBeLessThan(firstPass);
+  });
+});
+
+describe("legacy artifacts and workflow findings (#303, #306)", () => {
+  it("flags legacy v1 command files as a warning naming the files", () => {
+    const s = diagnosticsSummary(
+      cleanReport({
+        legacyArtifacts: {
+          legacyCommandFiles: [
+            ".claude/commands/tiki/state.md",
+            ".claude/commands/tiki/whats-next.md",
+          ],
+          orphanedStateView: false,
+        },
+      }),
+    );
+    expect(s.status).toBe("warnings");
+    const f = s.findings.find((x) => x.message.includes("legacy Tiki v1"));
+    expect(f?.level).toBe("warn");
+    expect(f?.message).toContain("state.md, whats-next.md");
+  });
+
+  it("reports an orphaned state/current.json as info only", () => {
+    const s = diagnosticsSummary(
+      cleanReport({ legacyArtifacts: { legacyCommandFiles: [], orphanedStateView: true } }),
+    );
+    expect(s.status).toBe("healthy");
+    const f = s.findings.find((x) => x.message.includes(".tiki/state/current.json"));
+    expect(f?.level).toBe("info");
+  });
+
+  it("summarizes workflow findings as info, never a warning", () => {
+    const s = diagnosticsSummary(
+      cleanReport({
+        workflowFindings: {
+          total: 3,
+          byKind: { "step-rejected": 1, "dropped-step": 2 },
+          recent: [],
+        },
+      }),
+    );
+    expect(s.status).toBe("healthy");
+    const f = s.findings.find((x) => x.message.includes("workflow finding"));
+    expect(f?.level).toBe("info");
+    expect(f?.message).toContain("3 workflow finding(s) logged (dropped-step 2, step-rejected 1)");
+  });
+
+  it("has no legacy or findings rows for a clean report", () => {
+    const s = diagnosticsSummary(cleanReport());
+    expect(s.findings.some((x) => /legacy|current\.json|workflow finding/.test(x.message))).toBe(false);
+  });
+
+  it("formats the newest findings for the panel list", () => {
+    expect(
+      workflowFindingRows({
+        total: 2,
+        byKind: {},
+        recent: [
+          {
+            ts: "2026-12-02T10:00:00Z",
+            kind: "step-rejected",
+            command: null,
+            workId: "issue:8",
+            step: "SHIP",
+            detail: "illegal",
+          },
+          {
+            ts: null,
+            kind: "dropped-step",
+            command: "execute",
+            workId: "issue:7",
+            step: "EXECUTE",
+            detail: null,
+          },
+        ],
+      }),
+    ).toEqual([
+      "2026-12-02 step-rejected issue:8 SHIP — illegal",
+      "— dropped-step issue:7 /tiki:execute EXECUTE",
+    ]);
   });
 });

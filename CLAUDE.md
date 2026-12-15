@@ -62,7 +62,7 @@ Full architecture, writers table, transition table and reconciler rules: [docs/D
 - Terminal emulation with xterm.js
 
 **Backend (Rust + Tauri):**
-- `src-tauri/src/commands.rs` - IPC commands exposed to frontend
+- `src-tauri/src/commands.rs` - IPC commands exposed to frontend; `resolve_tiki_path` errors on a missing `.tiki` path (no cwd fallback, #313), the frontend builds paths only with `utils/tikiPath.ts`
 - `src-tauri/src/watcher.rs` - File system watcher for `.tiki/` changes
 - `src-tauri/src/state.rs` - serde types for `.tiki/` files (lenient legacy shims)
 - `src-tauri/src/fs_utils.rs` - resilient JSON reads, atomic writes
@@ -93,6 +93,7 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 - `detect-drops.mjs` - writes a `dropped-step` finding for each invocation that ended its turn without its `step` call
 - `run-hook.mjs` - lifecycle hook runner
 - `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
+- `legacy-files.mjs` - Tiki v1 leftovers: `LEGACY_COMMAND_NAMES` (install.js and the desktop installer delete these from `.claude/commands/tiki/`), and a read-only check `/tiki:version` runs
 - `mark-audited.mjs` - legacy (folded into `plan.mjs audited`)
 - `migrate-stale-artifacts.mjs` - one-time #300 cleanup
 

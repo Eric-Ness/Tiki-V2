@@ -146,7 +146,7 @@ fn collect_config_warnings(config: &TikiConfig) -> Vec<String> {
 /// dot-paths (e.g. `workflow.tests.typo`).
 #[tauri::command]
 pub fn read_tiki_config(tiki_path: Option<String>) -> Result<ConfigReadResult, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let config_file = path.join("config.json");
 
     let config = fs_utils::read_json_resilient::<TikiConfig>(&config_file)?
@@ -174,7 +174,7 @@ pub fn save_tiki_config(
 
     let warnings = collect_config_warnings(&parsed);
 
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     std::fs::create_dir_all(&path)
         .map_err(|e| format!("Failed to create .tiki directory: {}", e))?;
     let config_file = path.join("config.json");

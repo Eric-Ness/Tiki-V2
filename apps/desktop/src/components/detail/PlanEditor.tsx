@@ -17,6 +17,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { useProjectsStore } from "../../stores";
 import "./PlanEditor.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 export interface EditorSuccessCriterion {
   id: string;
@@ -459,9 +460,7 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
     setSaveError(null);
     try {
       const payload = { ...draft, coverageMatrix };
-      const tikiPath = activeProject?.path
-        ? `${activeProject.path}/.tiki`
-        : undefined;
+      const tikiPath = tikiPathFor(activeProject);
       await invoke("save_plan", { issueNumber, plan: payload, tikiPath });
       onClose();
     } catch (e) {

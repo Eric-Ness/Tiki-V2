@@ -358,7 +358,7 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
 /// without a separate `get_state` round-trip.
 #[tauri::command]
 pub fn state_transition(input: TransitionInput) -> Result<TikiState, String> {
-    let path = resolve_tiki_path(input.tiki_path.clone())?;
+    let path = resolve_tiki_path(input.tiki_path.as_deref())?;
     let state_file = path.join("state.json");
 
     // Same cross-process lock as state.mjs and update_work_status (#311).

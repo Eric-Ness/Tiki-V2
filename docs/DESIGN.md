@@ -54,7 +54,7 @@ state update, so the reconciler can derive the step from disk):
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
 | `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
 | `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
-| `/tiki:version` | Shows installed framework/script versions, checks for updates, shows the findings log (`state.mjs findings`) | none | none |
+| `/tiki:version` | Shows installed framework/script versions, checks for updates, shows the findings log (`state.mjs findings`) and Tiki v1 leftovers (`legacy-files.mjs`) | none | none |
 
 Every state change a command makes goes through **one call per step boundary**,
 `state.mjs step <work-id> <STEP> [--outcome start|ok|fail|pause]` (#306). It journals and
@@ -256,7 +256,8 @@ back under new issue numbers. Detection records it instead:
    `.tiki/insights/findings.ndjson`.
 3. `state.mjs step` adds a `step-rejected` finding whenever it refuses a move.
 4. `/tiki:version` shows the log through `state.mjs findings` (counts by kind and by
-   command/step, newest entries). The desktop Diagnostics panel does not show it yet.
+   command/step, newest entries). The desktop Diagnostics panel lists the newest ten
+   (`tiki_doctor` → `workflowFindings`), as information, not a warning.
 
 
 ## 5. Distribution
@@ -267,8 +268,13 @@ Two channels deliver the framework to a project:
   copies `commands/*.md` → `.claude/commands/tiki/`, `scripts/*.mjs` →
   `.claude/tiki/scripts/`, and adds the `UserPromptSubmit` (prompt-hook) and reconciler
   `Stop` (with `--detect-drops`) / `SubagentStop` hooks to `.claude/settings.json`. The
-  desktop's own installer (`commands.rs`) still registers only the reconciler hooks. It never deletes files, so stale commands from older installs
-  remain.
+  desktop's own installer (`install_framework` in `commands.rs`) registers the same three
+  hooks (`TIKI_HOOKS`; tests pin both to this repo's `.claude/settings.json`). Both
+  installers delete Tiki v1 command files from `.claude/commands/tiki/` (#303): only names
+  on `LEGACY_COMMAND_NAMES` in `scripts/legacy-files.mjs`, never a current command or a
+  user's own file. The desktop parses that list from the embedded script. An orphaned
+  `.tiki/state/current.json` (the v1 state view, read only by v1 commands) is reported,
+  not deleted. When a v2 command is retired, add its name to that list.
 - **Plugin** (`/plugin install`): `packages/framework/.claude-plugin/plugin.json` +
   `packages/framework/hooks/hooks.json`. Because `${CLAUDE_PLUGIN_ROOT}` does not expand
   inside command bodies, a `SessionStart` hook (`bootstrap-scripts.mjs`) copies the scripts
@@ -298,11 +304,18 @@ also: 15 s get_tiki_fingerprint poll + focus/visibility re-read ──▶ the sa
   `state.rs` (serde types with lenient legacy shims), `state_load.rs` (per-entry
   `activeWork` loader behind `get_state`), `fs_utils.rs` (`read_json_resilient`: 3 tries,
   25 ms apart; `atomic_write` with unique temp names; `with_state_lock`), `commands.rs` (IPC: state, plans, releases, doctor,
-  project switching, init), `github/` (all GitHub access through `gh`), `terminal/` (PTY),
+  project switching, init; `resolve_tiki_path` is the one place an IPC `tiki_path`
+  becomes a path, and it errors when the path is missing instead of using the process
+  cwd, #313), `github/` (all GitHub access through `gh`), `terminal/` (PTY),
   `state_transition.rs` (typed transitions, unused by the UI), `drift_harness_tests.rs`.
 - **Frontend** (`apps/desktop/src/`): feature folders under `components/` (layout,
   sidebar, terminal, kanban, detail, dependencies, releases, settings, recovery, work),
-  Zustand stores in `stores/`, and the derivation layer in `utils/`.
+  Zustand stores in `stores/`, and the derivation layer in `utils/`. Every `.tiki` path
+  is built by `utils/tikiPath.ts` (`tikiPathFor(project)`, forward slash, `undefined`
+  without a project so the caller skips the IPC call). Guard tests on both sides
+  (`tikiPathGuard.test.ts`, `ipc_path_guard.rs`) fail on inline `.tiki` path building,
+  hand-rolled `tiki_path` handling, or a process-cwd read outside the startup allowlist
+  (the stale `.tmp` sweep and the first watcher start in `lib.rs`/`watcher.rs`).
 - **Derivation** (#222, #310): `utils/deriveDisplayStatus.ts` is the one status selector
   (state + history + GitHub). `utils/workDisplay.ts` feeds it for every surface: the Active
   Work sidebar card, the issue list row, the kanban board (`buildBoardColumns`), the
@@ -360,7 +373,10 @@ also: 15 s get_tiki_fingerprint poll + focus/visibility re-read ──▶ the sa
   (`update_work_status`, `state_transition`) would then rewrite unknown values as
   `"unknown"`; tolerance belongs on the read path only.
 - **Doctor** (Settings → Diagnostics, manual): state validity, release location drift,
-  stale active plans/defs, hook and script presence, with Fix buttons.
+  stale active plans/defs, hook and script presence, with Fix buttons; Tiki v1 leftovers
+  (`legacyArtifacts`: v1 command files are a warning, an orphaned
+  `.tiki/state/current.json` is info, #303); the workflow findings log
+  (`workflowFindings`, #306).
 
 ## 7. Reliability: what protects state today, and what doesn't
 

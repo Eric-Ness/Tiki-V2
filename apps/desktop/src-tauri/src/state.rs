@@ -829,6 +829,55 @@ pub struct DiagnosticsReport {
     /// healthy.
     #[serde(default)]
     pub stale_active_plans: Vec<StaleActivePlan>,
+    /// Tiki v1 leftovers in the project (#303): v1 command files still in
+    /// `.claude/commands/tiki/` and an orphaned `.tiki/state/current.json`.
+    #[serde(default)]
+    pub legacy_artifacts: LegacyArtifacts,
+    /// Summary of `.tiki/insights/findings.ndjson` (#306): `dropped-step`
+    /// (a command ended its turn without its `state.mjs step` call) and
+    /// `step-rejected` (the shim refused a step). An append-only history log,
+    /// so the panel shows it as information, never as a warning.
+    #[serde(default)]
+    pub workflow_findings: WorkflowFindings,
+}
+
+/// Tiki v1 leftovers (#303). The v1 commands read `.tiki/state/current.json`,
+/// which nothing in v2 writes, so they show frozen state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyArtifacts {
+    /// Project-relative, forward-slash paths of legacy command files, sorted
+    /// (e.g. `.claude/commands/tiki/whats-next.md`). The list of legacy names
+    /// is `LEGACY_COMMAND_NAMES` in packages/framework/scripts/legacy-files.mjs.
+    pub legacy_command_files: Vec<String>,
+    /// Whether `.tiki/state/current.json` exists.
+    pub orphaned_state_view: bool,
+}
+
+/// Summary of the workflow findings log (#306).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFindings {
+    /// Parseable lines in the log.
+    pub total: usize,
+    /// Count per `kind` (`dropped-step`, `step-rejected`, ...).
+    pub by_kind: std::collections::BTreeMap<String, usize>,
+    /// The newest entries, newest first (at most `WORKFLOW_FINDINGS_RECENT`).
+    pub recent: Vec<WorkflowFinding>,
+}
+
+/// One line of `.tiki/insights/findings.ndjson`. Fields other than `kind`
+/// are optional: the two writers (detect-drops.mjs, state.mjs) set different
+/// ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFinding {
+    pub ts: Option<String>,
+    pub kind: String,
+    pub command: Option<String>,
+    pub work_id: Option<String>,
+    pub step: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// One active-location plan file whose issue already finished (#301) — surfaced

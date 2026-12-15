@@ -261,6 +261,8 @@ describe.each(FIXTURE_NAMES)('drift harness fixture: %s', (name: string) => {
       copyInstallDetected: false,
       unverifiedShippedCriteria: d.unverifiedShippedCriteria,
       staleActivePlans: d.staleActivePlans.map((p) => ({ ...p, newestTimestamp: null })),
+      legacyArtifacts: { legacyCommandFiles: [], orphanedStateView: false },
+      workflowFindings: { total: 0, byKind: {}, recent: [] },
     };
     const summary = diagnosticsSummary(report);
     expect(summary.status).toBe(d.summary.status);

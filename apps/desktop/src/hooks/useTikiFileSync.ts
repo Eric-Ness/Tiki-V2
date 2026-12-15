@@ -38,6 +38,7 @@ import {
   type TikiState,
 } from "../utils/tikiStateSync";
 import { startTikiResync, type TikiFingerprint } from "../utils/tikiResync";
+import { tikiPathFor } from "../utils/tikiPath";
 
 interface FileEvent {
   type: "stateChanged" | "planChanged" | "releaseChanged" | "researchChanged" | "rescan";
@@ -77,7 +78,9 @@ export function useTikiFileSync({
   onStateChange,
 }: UseTikiFileSyncParams): void {
   useEffect(() => {
-    const projectTikiPath = activeProjectPath ? `${activeProjectPath}/.tiki` : undefined;
+    const projectTikiPath = tikiPathFor(activeProjectPath);
+    // Nothing to sync without a project: every .tiki IPC call needs a path (#313).
+    if (!projectTikiPath) return;
 
     const applyState = (currentState: TikiState | null) => {
       const prev = prevStateRef.current;

@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { create } from 'zustand';
 import { useIssuesStore, useProjectsStore, useTikiStateStore, type GitHubIssue } from '../stores';
 import { issueNumberOfWork, missingActiveWorkIssueNumbers } from '../utils/workDisplay';
+import { tikiPathFor } from '../utils/tikiPath';
 
 /**
  * The two inputs the sidebar and the board need beyond state.json (#310):
@@ -107,7 +108,7 @@ export function useActiveWorkSources(): void {
   // Plan phases: reloaded per issue when its plan nonce moves.
   useEffect(() => {
     if (!planKey) return;
-    const tikiPath = projectPath ? `${projectPath}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(projectPath);
     for (const part of planKey.split(',')) {
       const num = Number(part.split(':')[0]);
       const reqKey = `plan|${projectPath ?? ''}|${part}`;
