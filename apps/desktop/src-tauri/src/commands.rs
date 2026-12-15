@@ -3,6 +3,7 @@ use crate::state::{
     DiagnosticsReport, ReleaseCheck, StaleActivePlan, TikiPlan, TikiRelease, TikiReleaseStatus,
     TikiState, UnverifiedCriterion, WorkContext, WorkStatus,
 };
+use crate::state_load::{parse_state_value, LoadedState};
 use crate::watcher;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
@@ -125,8 +126,12 @@ pub fn get_tiki_path() -> Result<String, String> {
 /// Uses `fs_utils::read_json_resilient` to absorb transient races against
 /// atomic writes by the framework (state.json is rewritten on every pipeline
 /// transition, and the watcher fires reads during the rename window).
+///
+/// `activeWork` is parsed one entry at a time (`state_load`, #309): an entry
+/// that doesn't parse is returned in `invalidWork` for an error card instead
+/// of failing the whole file and hiding every other entry.
 #[tauri::command]
-pub fn get_state(tiki_path: Option<String>) -> Result<Option<TikiState>, String> {
+pub fn get_state(tiki_path: Option<String>) -> Result<Option<LoadedState>, String> {
     let path = match tiki_path {
         Some(p) => PathBuf::from(p),
         None => {
@@ -136,7 +141,10 @@ pub fn get_state(tiki_path: Option<String>) -> Result<Option<TikiState>, String>
     };
 
     let state_file = path.join("state.json");
-    fs_utils::read_json_resilient::<TikiState>(&state_file)
+    match fs_utils::read_json_resilient::<serde_json::Value>(&state_file)? {
+        Some(value) => parse_state_value(value).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Read and return a plan for a specific issue.
@@ -220,20 +228,24 @@ pub fn validate_tiki_directory(path: String) -> Result<bool, String> {
     Ok(tiki_path.exists() && tiki_path.is_dir())
 }
 
-/// Switch the file watcher to a new project directory
+/// Switch the file watcher to a new project directory.
+///
+/// The old project's watcher is ALWAYS stopped first, even when the new folder
+/// has no `.tiki` yet (#309): previously that case returned an error before
+/// switching, the frontend swallowed it, and the old project's watcher kept
+/// feeding events for the wrong project. A folder without `.tiki` is fine; the
+/// watcher waits for it to appear. Only a path that isn't a directory at all is
+/// an error, and even then the old watcher has been stopped.
 #[tauri::command]
 pub fn switch_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let project_path = PathBuf::from(&path);
+    let is_dir = project_path.is_dir();
 
-    // Validate the path has a .tiki directory
-    let tiki_path = project_path.join(".tiki");
-    if !tiki_path.exists() || !tiki_path.is_dir() {
-        return Err("Invalid project path: no .tiki directory found".to_string());
-    }
-
-    // Switch the watcher to the new path
     watcher::switch_watch_path(app, project_path)?;
 
+    if !is_dir {
+        return Err(format!("Project folder not found: {}", path));
+    }
     log::info!("Switched to project: {}", path);
     Ok(())
 }

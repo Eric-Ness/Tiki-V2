@@ -6,6 +6,7 @@ mod drift_harness_tests;
 mod fs_utils;
 mod github;
 pub mod state;
+mod state_load;
 mod state_transition;
 mod terminal;
 mod watcher;
@@ -47,6 +48,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
+            watcher::get_tiki_fingerprint,
             commands::get_plan,
             commands::get_tiki_path,
             commands::select_project_directory,
