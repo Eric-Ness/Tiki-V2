@@ -216,6 +216,49 @@ test("state.mjs release create/archive own the def lifecycle (#312)", () => {
   ]);
 });
 
+test("state.mjs release archive records the release in history, once (#317)", () => {
+  const tiki = path.join(tmpDir("tiki-relhist-"), ".tiki");
+  const tp = ["--tiki-path", tiki];
+  // An existing older release and an unrelated issue must survive.
+  fs.mkdirSync(tiki, { recursive: true });
+  fs.writeFileSync(
+    path.join(tiki, "state.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      activeWork: {},
+      history: {
+        recentIssues: [{ number: 1, title: "One", completedAt: "2026-01-01T00:00:00.000Z" }],
+        recentReleases: [{ version: "v1.4.0", issues: [1], completedAt: "2026-01-02T00:00:00.000Z", tag: "v1.4.0" }],
+      },
+    })
+  );
+  run(STATE, ["release", "create", "v1.5.0", "--issues", "5,6", ...tp]);
+
+  // Dry run reports but writes nothing.
+  assert.match(run(STATE, ["release", "archive", "v1.5.0", "--dry-run", ...tp]).stdout, /history=recorded \[dry-run\]/);
+  assert.equal(readJson(path.join(tiki, "state.json")).history.recentReleases.length, 1);
+
+  const out = run(STATE, ["release", "archive", "v1.5.0", "--completed-at", "2026-12-15T10:00:00.000Z", ...tp]);
+  assert.match(out.stdout, /def=archived .*history=recorded/);
+  const s = readJson(path.join(tiki, "state.json"));
+  assert.deepEqual(s.history.recentReleases[0], {
+    version: "v1.5.0",
+    issues: [5, 6],
+    completedAt: "2026-12-15T10:00:00.000Z",
+    tag: "v1.5.0", // defaults to the version
+  });
+  assert.equal(s.history.lastCompletedRelease.version, "v1.5.0");
+  assert.equal(s.history.recentReleases[1].version, "v1.4.0");
+  assert.equal(s.history.recentIssues.length, 1);
+
+  // Re-running (already archived) and an explicit --tag replace, never duplicate.
+  run(STATE, ["release", "archive", "v1.5.0", "--tag", "release-1.5", ...tp]);
+  const again = readJson(path.join(tiki, "state.json")).history.recentReleases;
+  assert.deepEqual(again.map((r) => r.version), ["v1.5.0", "v1.4.0"]);
+  assert.equal(again[0].tag, "release-1.5");
+  assert.equal(again[0].completedAt, "2026-12-15T10:00:00.000Z", "keeps the archived def's completedAt");
+});
+
 // ---------------------------------------------------------------------------
 // #312: derived release progress (fixture release-children-done).
 // ---------------------------------------------------------------------------

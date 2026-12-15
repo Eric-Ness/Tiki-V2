@@ -305,13 +305,11 @@ node .claude/tiki/scripts/state.mjs remove release:{version}
 # the child during the cascade.
 node .claude/tiki/scripts/state.mjs append-history issue --number {number} --title "{issue title}"
 node .claude/tiki/scripts/state.mjs remove issue:{number}
-# Append the release completion record to history:
-node .claude/tiki/scripts/state.mjs append-history release --version {version} --issues "41,42,43" --tag {version}
 ```
 
 **Stop rule:** if this exits non-zero STOP. Show the output to the user and do not continue this command.
 
-Then archive the release def (see `<release-def>`): `state.mjs release archive {version}` sets `"status": "shipped"`, `"shipped": true` and `"completedAt"`, and moves the def to `.tiki/releases/archive/` in one locked call, so location and status always agree (the #258 footgun).
+Then archive the release def (see `<release-def>`): `state.mjs release archive {version}` sets `"status": "shipped"`, `"shipped": true` and `"completedAt"`, and moves the def to `.tiki/releases/archive/` in one locked call, so location and status always agree (the #258 footgun). The same call records the release in `history.recentReleases` (issues from the def, tag defaults to `{version}`), so no separate `append-history release` is needed (#317).
 
 If this teardown is skipped, the Stop-hook reconciler finishes it: once every child is `completed` and the `{version}` tag exists, it archives the def, records the release and its children in history and removes the entries. While the cascade runs, it also derives the release's step from its children (any child started → `EXECUTE`, every child completed → `SHIP`).
 </state-management>

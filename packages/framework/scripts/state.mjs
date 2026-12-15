@@ -34,7 +34,7 @@
  *     evidence (the #314 SHIP gate; see shipGateProblems).
  *
  *   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
- *   release archive <version> [--completed-at ISO]
+ *   release archive <version> [--tag T] [--completed-at ISO]   (also records history, #317)
  *     Own the release-definition lifecycle (#312): create writes
  *     releases/<version>.json; archive marks it shipped and moves it to
  *     releases/archive/. release.md never writes or moves defs itself.
@@ -2629,6 +2629,39 @@ function archiveReleaseDef(tikiPath, version, opts = {}) {
 }
 
 /**
+ * Append (or replace) the history.recentReleases record for an archived
+ * release def (#317). Issues come from the def; completedAt from the def's
+ * archived completedAt unless overridden. Returns the record, or null when no
+ * def could be read (dry-run of a not-yet-archived def reads the active one).
+ */
+function recordArchivedReleaseHistory(tikiPath, version, res, opts = {}) {
+  const defFile = opts.dryRun ? res.from || res.to : res.to;
+  let def = {};
+  try {
+    if (defFile) def = JSON.parse(fs.readFileSync(defFile, "utf-8"));
+  } catch {
+    def = {};
+  }
+  const issues = (Array.isArray(def.issues) ? def.issues : [])
+    .map((i) => (typeof i === "number" ? i : i && i.number))
+    .filter((n) => Number.isInteger(n) && n >= 1);
+  const record = {
+    version,
+    issues,
+    completedAt: opts.completedAt || def.completedAt || new Date().toISOString(),
+    ...(opts.tag ? { tag: opts.tag } : {}),
+  };
+  if (opts.dryRun) return record;
+  const state = readState(tikiPath);
+  state.history = state.history || {};
+  const list = Array.isArray(state.history.recentReleases) ? state.history.recentReleases : [];
+  state.history.recentReleases = [record, ...list.filter((r) => r == null || r.version !== version)];
+  state.history.lastCompletedRelease = record;
+  writeStateAtomic(tikiPath, state);
+  return record;
+}
+
+/**
  * Parse one JSON value, or a stream of JSON values (NDJSON, or `gh issue view`
  * outputs concatenated by a shell loop). Returns an array of values.
  */
@@ -2771,7 +2804,17 @@ function handleRelease(args) {
       if (res.status === "missing") {
         die(1, `release archive: no def for ${version} in releases/ or releases/archive/`);
       }
-      line = `release:${version} def=${res.status}${res.to ? ` file=${res.to}` : ""}${dryRun ? " [dry-run]" : ""}`;
+      // #317: record the release in history in the same locked call, like the
+      // reconciler's derived teardown does. Idempotent (replaces any prior
+      // record for this version), so re-running archive is safe.
+      const historyRecord = recordArchivedReleaseHistory(tikiPath, version, res, {
+        tag: typeof args.tag === "string" ? args.tag : version,
+        completedAt,
+        dryRun,
+      });
+      line = `release:${version} def=${res.status}${res.to ? ` file=${res.to}` : ""} history=${
+        historyRecord ? "recorded" : "skipped"
+      }${dryRun ? " [dry-run]" : ""}`;
     };
     if (dryRun) apply();
     else withStateLock(tikiPath, apply);
