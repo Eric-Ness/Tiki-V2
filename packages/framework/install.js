@@ -5,7 +5,7 @@
  * Copies Tiki commands + scripts into a target project and registers the
  * reconciler hook, so the framework works outside the monorepo.
  *
- *   .claude/commands/tiki/*.md   ← slash commands
+ *   .claude/commands/tiki/*.md   ← slash commands (legacy v1 names removed, #303)
  *   .claude/tiki/scripts/*.mjs   ← state.mjs / reconcile-state.mjs / etc.
  *                                  (command bodies + the hook reference this path)
  *   .claude/settings.json        ← UserPromptSubmit invocation journal + Stop/SubagentStop
@@ -14,34 +14,45 @@
  * This is the "desktop / dogfood copy-install" channel. The other channel is the
  * Claude Code plugin (packages/framework/.claude-plugin + hooks/hooks.json), which
  * reaches the scripts via ${CLAUDE_PLUGIN_ROOT}. Either way the reconciler runs.
+ *
+ * Installs into the current working directory when run as a script. Importing
+ * this module runs nothing: tests call `install(projectRoot)` directly.
  */
 
-import { existsSync, mkdirSync, cpSync, readdirSync, readFileSync, writeFileSync } from 'fs';
-import { join, dirname } from 'path';
+import { existsSync, mkdirSync, cpSync, readdirSync, readFileSync, writeFileSync, realpathSync } from 'fs';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import {
+  pruneLegacyCommands,
+  findLegacyArtifacts,
+  formatLegacyReport,
+} from './scripts/legacy-files.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const COMMANDS_SOURCE = join(__dirname, 'commands');
 const SCRIPTS_SOURCE = join(__dirname, 'scripts');
-const COMMANDS_TARGET = join(process.cwd(), '.claude', 'commands', 'tiki');
-const SCRIPTS_TARGET = join(process.cwd(), '.claude', 'tiki', 'scripts');
-const SETTINGS_FILE = join(process.cwd(), '.claude', 'settings.json');
-const TIKI_DIR = join(process.cwd(), '.tiki');
-const VERSION_FILE = join(TIKI_DIR, '.framework-version');
 const PLUGIN_JSON = join(__dirname, '.claude-plugin', 'plugin.json');
 
 // Hook commands. Project-relative so they resolve from the project root in any
 // installed project (the desktop launches its terminal there). Stop also runs
 // dropped-step detection (#306); SubagentStop must not (it ends mid-turn).
+// Mirrored by `ensure_reconciler_hook` in apps/desktop/src-tauri/src/commands.rs.
 const RECONCILE_CMD = 'node .claude/tiki/scripts/reconcile-state.mjs --quiet';
 const PROMPT_HOOK_CMD = 'node .claude/tiki/scripts/prompt-hook.mjs';
-const HOOK_COMMANDS = {
+export const HOOK_COMMANDS = {
   UserPromptSubmit: { cmd: PROMPT_HOOK_CMD, marker: 'prompt-hook.mjs' },
   Stop: { cmd: `${RECONCILE_CMD} --detect-drops`, marker: 'reconcile-state.mjs' },
   SubagentStop: { cmd: RECONCILE_CMD, marker: 'reconcile-state.mjs' },
 };
+
+/** The command names (without `.md`) this framework version ships. */
+export function currentCommandNames() {
+  return readdirSync(COMMANDS_SOURCE)
+    .filter((f) => f.endsWith('.md'))
+    .map((f) => f.slice(0, -3));
+}
 
 /**
  * Ensure the Tiki hooks (UserPromptSubmit invocation journal, Stop drop
@@ -51,11 +62,11 @@ const HOOK_COMMANDS = {
  * (e.g. an older path or flag set) is removed before the canonical entry is
  * re-added.
  */
-function ensureReconcilerHook() {
+export function ensureReconcilerHook(settingsFile) {
   let settings = {};
-  if (existsSync(SETTINGS_FILE)) {
+  if (existsSync(settingsFile)) {
     try {
-      settings = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'));
+      settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
     } catch {
       settings = {}; // unparseable — start fresh rather than fail the install
     }
@@ -75,51 +86,92 @@ function ensureReconcilerHook() {
     settings.hooks[event] = cleaned;
   }
 
-  mkdirSync(dirname(SETTINGS_FILE), { recursive: true });
-  writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2) + '\n');
+  mkdirSync(dirname(settingsFile), { recursive: true });
+  writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
 }
 
-function copyDir(source, target, ext, label) {
+function copyDir(source, target, ext) {
   if (!existsSync(source)) {
-    console.error(`Error: source directory not found: ${source}`);
-    process.exit(1);
+    throw new Error(`source directory not found: ${source}`);
   }
   mkdirSync(target, { recursive: true });
   const files = readdirSync(source).filter((f) => f.endsWith(ext));
   for (const f of files) {
     cpSync(join(source, f), join(target, f));
   }
-  console.log(`  Installed ${files.length} ${label} → ${target}`);
   return files.length;
 }
 
-function install() {
-  console.log('Installing Tiki framework...\n');
+/**
+ * Install the framework into `projectRoot`. Returns
+ * `{ commandCount, scriptCount, removedLegacy, legacy }`: `removedLegacy` lists
+ * the legacy command files deleted, `legacy` is the leftover report after
+ * cleanup (an orphaned `.tiki/state/current.json` is reported, never deleted).
+ */
+export function install(projectRoot, { log = () => {} } = {}) {
+  const commandsTarget = join(projectRoot, '.claude', 'commands', 'tiki');
+  const scriptsTarget = join(projectRoot, '.claude', 'tiki', 'scripts');
+  const settingsFile = join(projectRoot, '.claude', 'settings.json');
+  const tikiDir = join(projectRoot, '.tiki');
 
-  const commandCount = copyDir(COMMANDS_SOURCE, COMMANDS_TARGET, '.md', 'commands');
-  copyDir(SCRIPTS_SOURCE, SCRIPTS_TARGET, '.mjs', 'scripts');
+  const commandCount = copyDir(COMMANDS_SOURCE, commandsTarget, '.md');
+  log(`  Installed ${commandCount} commands → ${commandsTarget}`);
+  const scriptCount = copyDir(SCRIPTS_SOURCE, scriptsTarget, '.mjs');
+  log(`  Installed ${scriptCount} scripts → ${scriptsTarget}`);
+
+  // Remove command files Tiki shipped before but no longer ships (#303). Only
+  // names on the explicit legacy list; a user's own files are never touched.
+  const current = currentCommandNames();
+  const removedLegacy = pruneLegacyCommands(commandsTarget, current);
+  if (removedLegacy.length > 0) {
+    log(`  Removed ${removedLegacy.length} legacy Tiki v1 command(s): ${removedLegacy.join(', ')}`);
+  }
 
   // Register the reconciler hook (the enforcement that keeps pipeline state
   // correct even when an imperative transition is dropped — epic #244).
-  ensureReconcilerHook();
-  console.log(`  Registered Tiki hooks (UserPromptSubmit + Stop + SubagentStop) in ${SETTINGS_FILE}`);
+  ensureReconcilerHook(settingsFile);
+  log(`  Registered Tiki hooks (UserPromptSubmit + Stop + SubagentStop) in ${settingsFile}`);
 
   // Stamp the installed framework version so consumers (desktop app,
   // /tiki:version) can detect when commands are out of date.
   if (existsSync(PLUGIN_JSON)) {
     const { version } = JSON.parse(readFileSync(PLUGIN_JSON, 'utf8'));
-    if (!existsSync(TIKI_DIR)) {
-      mkdirSync(TIKI_DIR, { recursive: true });
-    }
-    writeFileSync(VERSION_FILE, version);
-    console.log(`  Stamped: .tiki/.framework-version (${version})`);
+    mkdirSync(tikiDir, { recursive: true });
+    writeFileSync(join(tikiDir, '.framework-version'), version);
+    log(`  Stamped: .tiki/.framework-version (${version})`);
   }
 
-  console.log(`\nInstalled ${commandCount} commands.`);
+  const legacy = findLegacyArtifacts(projectRoot, current);
+  if (legacy.orphanedStateView || legacy.legacyCommandFiles.length > 0) {
+    for (const line of formatLegacyReport(legacy)) log(`  Warning: ${line}`);
+  }
+
+  return { commandCount, scriptCount, removedLegacy, legacy };
+}
+
+function main() {
+  console.log('Installing Tiki framework...\n');
+  let result;
+  try {
+    result = install(process.cwd(), { log: (line) => console.log(line) });
+  } catch (e) {
+    console.error(`Error: ${e.message}`);
+    process.exit(1);
+  }
+  console.log(`\nInstalled ${result.commandCount} commands.`);
   console.log('\nAvailable commands:');
-  for (const cmd of readdirSync(COMMANDS_SOURCE).filter((f) => f.endsWith('.md'))) {
-    console.log(`  /tiki:${cmd.replace('.md', '')}`);
+  for (const name of currentCommandNames()) {
+    console.log(`  /tiki:${name}`);
   }
 }
 
-install();
+function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) main();

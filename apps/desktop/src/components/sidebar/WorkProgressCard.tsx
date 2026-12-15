@@ -16,6 +16,7 @@ import type { PlanPhaseRecord } from "../../hooks/useActiveWorkSources";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import { workActionBlockReasonFor, type WorkAction } from "../../utils/workActions";
 import "./WorkProgressCard.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 interface WorkProgressCardProps {
   work: WorkContext;
@@ -71,7 +72,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
   const resetBlocked = workActionBlockReasonFor(work, 'reset');
 
   async function handleAction(action: WorkAction) {
-    const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(activeProject);
     try {
       await invoke('update_work_status', { workId, action, tikiPath });
     } catch (e) {

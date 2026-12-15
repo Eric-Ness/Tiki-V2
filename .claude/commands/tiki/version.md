@@ -32,6 +32,15 @@ Display the current Tiki framework and desktop version, and check if updates are
     node .claude/tiki/scripts/state.mjs findings --limit 10
     ```
   </step>
+  <step>Check for Tiki v1 leftovers (#303): v1 command files still in
+    `.claude/commands/tiki/` (`/tiki:state`, `/tiki:whats-next`, `/tiki:resume`,
+    ...) and an orphaned `.tiki/state/current.json`. Nothing in v2 reads or
+    writes that file, so the v1 commands show stale state. Read-only; always
+    exits 0:
+    ```bash
+    node .claude/tiki/scripts/legacy-files.mjs
+    ```
+  </step>
 </instructions>
 
 <output>
@@ -49,4 +58,8 @@ Display the current Tiki framework and desktop version, and check if updates are
 ### Workflow findings
 
 {Output of `state.mjs findings` verbatim: totals by kind, by command/step, newest entries. If a command shows repeated `dropped-step` findings, say which command and step it is: that is the prose to fix.}
+
+### Legacy files
+
+{Output of `legacy-files.mjs` verbatim. If it lists v1 command files, tell the user that re-running the installer (desktop Update badge, or `node packages/framework/install.js`) removes them; their own files in that folder are kept.}
 </output>

@@ -15,6 +15,7 @@ import { Skeleton } from "../ui/Skeleton";
 import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "../../utils/duration";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./DetailPanel.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 // WorkContext is the shared-derived desktop view model (#237). IssueDetail only
 // reads fields common to both union members (status / pipelineStep / phase /
@@ -161,7 +162,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   // writes. `hasWork` still reloads when tracking starts or stops.
   const hasWork = !!work;
   useEffect(() => {
-    const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(activeProject);
     setLoadingPlan(true);
     invoke<TikiPlan | null>("get_plan", { issueNumber: issue.number, tikiPath })
       .then((data) => {

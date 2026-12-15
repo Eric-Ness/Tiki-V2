@@ -16,6 +16,7 @@ import {
 } from "../../stores";
 import { isReleaseCompleted } from "../../utils/releaseDisplayStatus";
 import "./ReleasesSection.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 /** Merged release combining GitHub + local tiki data */
 interface MergedRelease {
@@ -183,7 +184,7 @@ export function ReleasesSection() {
   // Load Tiki releases from disk on mount
   const loadTikiReleases = useCallback(async () => {
     try {
-      const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+      const tikiPath = tikiPathFor(activeProject);
       // includeArchived:true so SHIPPED releases (whose def file was moved to
       // releases/archive/ on ship) stay visible and route to the rich
       // TikiReleaseDetail instead of the near-empty GitHub view (#255). This also
@@ -201,7 +202,7 @@ export function ReleasesSection() {
   // Save release to disk
   const saveTikiRelease = useCallback(async (release: TikiRelease) => {
     try {
-      const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+      const tikiPath = tikiPathFor(activeProject);
       await invoke("save_tiki_release", { release, tikiPath });
     } catch (err) {
       console.error("Failed to save Tiki release:", err);
@@ -338,7 +339,7 @@ export function ReleasesSection() {
 
   const handleDeleteRelease = useCallback(async (version: string) => {
     try {
-      const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+      const tikiPath = tikiPathFor(activeProject);
       await invoke("delete_tiki_release", { version, tikiPath });
       useTikiReleasesStore.getState().deleteRelease(version);
     } catch (err) {

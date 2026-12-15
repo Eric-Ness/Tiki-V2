@@ -16,6 +16,7 @@ import { useDependencyGraph } from './useDependencyGraph';
 import { findCriticalPath } from './criticalPath';
 import { useTikiReleasesStore, useProjectsStore, type TikiRelease } from '../../stores';
 import './DependencyGraph.css';
+import { tikiPathFor } from '../../utils/tikiPath';
 
 const nodeTypes: NodeTypes = {
   issue: IssueNode,
@@ -35,7 +36,7 @@ function DependencyGraphInner() {
 
   useEffect(() => {
     let cancelled = false;
-    const tikiPath = activeProject ? `${activeProject.path}\\.tiki` : undefined;
+    const tikiPath = tikiPathFor(activeProject);
     invoke<TikiRelease[]>('load_tiki_releases', { tikiPath, includeArchived: true })
       .then((all) => {
         if (!cancelled) setReleases(all);

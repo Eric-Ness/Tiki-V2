@@ -42,6 +42,7 @@ import { useLayoutStore, useDetailStore, useIssuesStore, useReleasesStore, usePr
 import type { GitHubIssue } from "./stores";
 import { terminalFocusRegistry } from "./stores/terminalStore";
 import { runGuardedLoad, switchTikiProject, syncTikiStateStore, type TikiState } from "./utils/tikiStateSync";
+import { tikiPathFor } from "./utils/tikiPath";
 import "./App.css";
 import "./components/layout/layout.css";
 
@@ -180,23 +181,20 @@ function App() {
       setError("");
     }
 
-    let projectTikiPath: string | undefined;
-    if (activeProject) {
-      projectTikiPath = `${activeProject.path}/.tiki`;
-      setTikiPath(projectTikiPath);
-    } else {
-      // No active project, use default cwd-based path
-      try {
-        setTikiPath(await invoke<string>("get_tiki_path"));
-      } catch (e) {
-        console.error("Error resolving tiki path:", e);
-      }
+    // No project, no state: the backend no longer falls back to its own
+    // cwd when the path is missing (#313).
+    const projectTikiPath = tikiPathFor(activeProject);
+    setTikiPath(projectTikiPath ?? "");
+    if (!projectTikiPath) {
+      prevStateRef.current = null;
+      setState(null);
+      return;
     }
 
     await runGuardedLoad(
       "state",
       projectPath,
-      () => invoke<TikiState | null>("get_state", projectTikiPath ? { tikiPath: projectTikiPath } : {}),
+      () => invoke<TikiState | null>("get_state", { tikiPath: projectTikiPath }),
       (currentState) => {
         prevStateRef.current = currentState;
         setState(currentState);

@@ -11,6 +11,7 @@ import {
   type RawTikiConfig,
   type WorkflowFormState,
 } from "./workflowConfig";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 /**
  * Project-level workflow config editor backed by `.tiki/config.json`.
@@ -24,7 +25,7 @@ export function WorkflowConfigSection() {
   const activeProject = useProjectsStore((s) => s.getActiveProject());
   const addToast = useToastStore((s) => s.addToast);
 
-  const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+  const tikiPath = tikiPathFor(activeProject);
 
   const [form, setForm] = useState<WorkflowFormState | null>(null);
   const [rawConfig, setRawConfig] = useState<RawTikiConfig | null>(null);

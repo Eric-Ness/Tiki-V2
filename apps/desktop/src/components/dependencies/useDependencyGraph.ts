@@ -7,6 +7,7 @@ import { parseDependencies } from './parseDependencies';
 import { derivePhaseProgressFromPlan } from './phaseProgress';
 import type { IssueNodeData } from './IssueNode';
 import { deriveIssueDisplay } from '../../utils/workDisplay';
+import { tikiPathFor } from '../../utils/tikiPath';
 
 type IssueNodeType = Node<IssueNodeData, 'issue'>;
 
@@ -108,9 +109,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     setIsLoading(true);
     setError(null);
 
-    const tikiPath = activeProject?.path
-      ? `${activeProject.path}/.tiki`
-      : undefined;
+    const tikiPath = tikiPathFor(activeProject);
 
     Promise.all(
       release.issues.map(async (issue) => {
@@ -189,7 +188,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     if (relevant.length === 0) return;
 
     const path = projectPathRef.current;
-    const tikiPath = path ? `${path}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(path);
     let cancelled = false;
     Promise.all(
       relevant.map((n) =>

@@ -566,10 +566,7 @@ fn hash_dirs(dirs: &[PathBuf], ext: &str) -> String {
 /// parts that changed, so edits made while the watcher is down are picked up.
 #[tauri::command]
 pub fn get_tiki_fingerprint(tiki_path: Option<String>) -> Result<TikiFingerprint, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => std::env::current_dir().map_err(|e| e.to_string())?.join(".tiki"),
-    };
+    let path = crate::commands::resolve_tiki_path(tiki_path.as_deref())?;
     Ok(tiki_fingerprint(&path, true))
 }
 
