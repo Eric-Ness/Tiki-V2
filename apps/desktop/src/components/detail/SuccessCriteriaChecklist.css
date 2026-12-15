@@ -95,6 +95,13 @@
   border-color: var(--error-color, #f87171);
 }
 
+/* plan.mjs abandon: a visible handoff, never a pass */
+.criteria-checklist__evidence-chip--abandoned {
+  color: var(--warning-color, #fbbf24);
+  border-color: var(--warning-color, #fbbf24);
+  border-style: dashed;
+}
+
 .criteria-checklist__evidence-tail {
   flex: 1 0 100%;
   margin-left: 48px;

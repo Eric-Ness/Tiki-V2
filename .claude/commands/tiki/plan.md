@@ -261,7 +261,11 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
   "coverageMatrix": {
     "SC1": [2],
     "SC2": [2]
-  }
+  },
+  "requirements": [
+    { "id": "R1", "text": "The widget reports drift", "criteria": ["SC1", "SC2"] },
+    { "id": "R2", "text": "Drift alerts by email", "outOfScope": "needs the notifier from #401" }
+  ]
 }
 ```
 
@@ -274,6 +278,7 @@ node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
 - Use `addressesCriteria` (NOT `addresses_criteria`)
 - `category` is one of `functional`, `testing`, `performance`, `security`, `documentation`, `other`
 - `kind` is `auto` or `manual`; an `auto` criterion MUST have `check.command` and `check.expect` (see `<executable-criteria>`)
+- `requirements` is the REVIEW requirements inventory: each `R<n>` has `criteria` (existing SC ids) OR `outOfScope` (a reason), never both and never neither. Carry every requirement from the review; do not drop one to make AUDIT pass
 - `testFirst: true` marks the phase-0 test-writing phase; never put `evidence`, `redEvidence`, `verified` or `lockedFiles` in a new plan (scripts write them)
 </plan-file-format>
 

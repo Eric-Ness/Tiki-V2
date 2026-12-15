@@ -13,7 +13,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 - Framework-only install without the desktop app: a `.claude-plugin/marketplace.json` at the repo root makes `claude plugin marketplace add Eric-Ness/Tiki-V2` + `claude plugin install tiki@tiki-v2` work (the old README line `/plugin install tiki@Eric-Ness/Tiki-V2` never could: the part after `@` must be a marketplace name).
 - `/tiki:init` (`init-project.mjs`): set up Tiki in the current project from the terminal. Seeds `.tiki/state.json` and `config.json` if absent, appends Tiki's runtime files to `.gitignore`, checks git, the remote and `gh`. Idempotent.
 
+- From the unlazy skill, three completion gates:
+  - **Checks that cannot fail are refused at AUDIT.** Fixed output (`echo ok`), a masked exit code (`|| true`, `; exit 0`), a pipe into `tail`/`head`/`tee` without `pipefail`, or an `expect` that matches empty output is an error; a generic `expect` such as `ok` is a warning.
+  - **`plan.mjs abandon N SC --reason --by`**: the honest way out of a criterion that cannot be met in this issue. Only the user decides it; the criterion is never verified, the checks skip it, and SHIP lists it as a handoff in the report and close comment instead of blocking. The desktop checklist shows it as an "abandoned" chip.
+  - **Requirements inventory.** REVIEW lists every required outcome of the issue; the plan stores it in `requirements`, and AUDIT refuses one that maps to no criterion without an `outOfScope` reason. Out-of-scope requirements become SHIP handoffs.
+  - Two more invariants (15): `abandoned-not-verified`, `requirements-covered`.
+
 ### Fixed
+- A plan saved from the desktop's plan editor lost every field the editor does not edit (`audited`, `lockedFiles`, `unlocks`, `notes`, ...): an audited plan went back to unaudited and the test lock was switched off. The editor draft now carries the whole plan and the Rust plan structs keep unknown fields.
 - `state.mjs release archive` now records the release in `history.recentReleases` (#317).
 - The desktop's "Initialize Tiki here" wrote a starter `.gitignore` that told users to commit `.tiki/state.json`, contradicting #307; it now ignores the same runtime files as `/tiki:init` (parity test).
 

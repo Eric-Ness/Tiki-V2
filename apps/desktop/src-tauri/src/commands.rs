@@ -3869,6 +3869,36 @@ mod ipc_serialization {
     }
 
     // ── TikiPlan + Phase ───────────────────────────────────────────────────────
+    /// get_plan -> PlanEditor -> save_plan must not strip what plan.mjs wrote:
+    /// fields the structs do not model survive a typed read + write.
+    #[test]
+    fn plan_round_trip_keeps_unmodelled_fields() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "issue": { "number": 9, "title": "t" },
+            "createdAt": "2026-01-01T00:00:00Z",
+            "notes": "retrospective plan",
+            "research": ["auth-flow"],
+            "unlocks": [{ "file": "tests/a.test.ts", "reason": "wrong fixture", "at": "2026-01-02T00:00:00Z" }],
+            "requirements": [{ "id": "R1", "text": "Users can log in", "criteria": ["SC1"] }],
+            "successCriteria": [{
+                "id": "SC1", "description": "login works", "kind": "auto",
+                "check": { "command": "node --test", "expect": "/# fail 0/" },
+                "abandoned": { "reason": "no runner", "by": "eric", "at": "2026-01-03T00:00:00Z" },
+                "futureField": 42
+            }],
+            "phases": [{ "number": 1, "title": "p", "status": "pending", "content": "c", "futurePhaseField": true }]
+        });
+        let plan: TikiPlan = serde_json::from_value(raw.clone()).unwrap();
+        let v = serde_json::to_value(&plan).unwrap();
+        for key in ["notes", "research", "unlocks", "requirements"] {
+            assert_eq!(v[key], raw[key], "plan.{key} must survive a round trip");
+        }
+        assert_eq!(v["successCriteria"][0]["abandoned"], raw["successCriteria"][0]["abandoned"]);
+        assert_eq!(v["successCriteria"][0]["futureField"], 42);
+        assert_eq!(v["phases"][0]["futurePhaseField"], true);
+    }
+
     #[test]
     fn tiki_plan_and_phase_wire_shape() {
         let plan = TikiPlan {
@@ -3892,12 +3922,14 @@ mod ipc_serialization {
                 started_at: None,
                 completed_at: Some("2026-01-02T00:00:00Z".to_string()),
                 summary: None,
+                extra: Default::default(),
             }],
             coverage_matrix: None,
             audited: Some(true),
             audited_at: None,
             locked_files: None,
             tdd_warnings: None,
+            extra: Default::default(),
         };
         let v = serde_json::to_value(&plan).unwrap();
         // createdAt always present; phases array present; optional-None keys absent.

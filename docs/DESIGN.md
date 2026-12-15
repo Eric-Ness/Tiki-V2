@@ -97,6 +97,27 @@ the code ([SELF-IMPROVEMENT.md](SELF-IMPROVEMENT.md) Loop A, slices 2-5):
   when an `auto` criterion lacks passing evidence newer than its red run (under `tdd:
   required`, also when it has no failing red run). Manual criteria that nobody confirmed are
   warnings. There is no override flag.
+- **Checks that cannot fail** (from the unlazy skill). `lintCheck` in `state.mjs` is part
+  of the criteria audit (`audit-check`, `red-check`, AUDIT `--outcome ok`): a command that
+  prints fixed output (`echo ok`), masks its exit code (`|| true`, `; exit 0`) or pipes into
+  `tail`/`head`/`tee` without `pipefail`, or an `expect` that matches empty output, is an
+  error. An `expect` that is a generic word (`ok`, `pass`) or also matches typical failure
+  output is a warning.
+- **Abandon is a handoff, not a pass.** Only the user abandons a criterion that cannot be
+  met in this issue: `plan.mjs abandon N SC3 --reason --by` (a proven criterion cannot be
+  abandoned; `--clear` undoes it). It is never `verified`; `red-check` and
+  `verify-criteria --run` skip it; `ship-check`/`ship-finalize` stop blocking on it and list
+  it under `handoffs`, which SHIP must name in the report and close comment. Invariant
+  `abandoned-not-verified`.
+- **Requirements inventory.** REVIEW lists every independently required outcome of the
+  issue; PLAN stores it in `plan.requirements` (`R<n>` with `criteria` or `outOfScope`).
+  The criteria audit refuses a requirement with neither, both, or a missing SC; a plan with
+  no inventory only warns (legacy). Out-of-scope requirements are SHIP handoffs. Invariant
+  `requirements-covered`.
+- **Desktop plan saves keep every field.** The PlanEditor draft is built by
+  `utils/editorPlan.ts` (`toEditorPlan`, spreads the whole plan) and the Rust plan structs
+  carry `#[serde(flatten)] extra`, so a desktop save no longer strips `audited`,
+  `lockedFiles`, `unlocks`, `requirements`, `abandoned` or fields added later.
 - Tests still run after a phase only if `workflow.tests.runOnEachPhase` is true or the
   phase's verification text mentions a test word; SHIP runs the suite when `runBeforeShip`
   is true (default).
@@ -228,7 +249,7 @@ the state lock. `create` leaves an existing def alone and refuses an archived ve
 | Writer | Writes | Lock | Validates | Called by |
 |---|---|---|---|---|
 | `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`, refused when the criteria audit fails), plan archive (via `ship-finalize`, refused by the SHIP gate), release defs (`release create\|archive`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums; release version format | command prose calls **only `step`** for pipeline moves (#306), `ship-finalize` for the SHIP teardown (#307) and `release` for defs (#312). Subcommands: `step`, `ship-finalize`, `release`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
-| `packages/framework/scripts/plan.mjs` | plan create, in-place fields (incl. criteria `evidence`/`redEvidence`/`verified`, `lockedFiles`, `unlocks`, `tddWarnings`), archive; runs success-criteria checks (#314) | none | plan schema (full on `write`; no new errors on updates); criteria audit on `audited`/`red-check` | command prose. Subcommands: `write`, `archive`, `phase`, `verify-criteria [--run]`, `red-check`, `verify-manual`, `unlock`, `audit-check`, `ship-check`, `audited`, `validate` |
+| `packages/framework/scripts/plan.mjs` | plan create, in-place fields (incl. criteria `evidence`/`redEvidence`/`verified`, `lockedFiles`, `unlocks`, `tddWarnings`), archive; runs success-criteria checks (#314) | none | plan schema (full on `write`; no new errors on updates); criteria audit on `audited`/`red-check` | command prose. Subcommands: `write`, `archive`, `phase`, `verify-criteria [--run]`, `red-check`, `verify-manual`, `unlock`, `abandon`, `audit-check`, `ship-check`, `audited`, `validate` |
 | `packages/framework/scripts/lock-hook.mjs` | nothing (exit 2 blocks the tool call) | — | — | **automatically**: `PreToolUse` hook on `Edit\|Write\|MultiEdit\|NotebookEdit`; blocks edits to a plan's `lockedFiles` while the issue is executing at EXECUTE (#314) |
 | `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
 | `packages/framework/scripts/reconcile-state.mjs` | `state.json`; release defs (archives a def once every child is completed and the tag exists) | lenient | transition table | **automatically**: `Stop` (with `--detect-drops`) and `SubagentStop` hooks; manually with `--print` / `--dry-run` |

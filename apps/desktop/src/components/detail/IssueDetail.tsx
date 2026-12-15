@@ -16,12 +16,14 @@ import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./DetailPanel.css";
 import { tikiPathFor } from "../../utils/tikiPath";
+import { toEditorPlan } from "../../utils/editorPlan";
 import type { PlanCriterionLike } from "../../utils/criteriaVerification";
 
 // WorkContext is the shared-derived desktop view model (#237). IssueDetail only
 // reads fields common to both union members (status / pipelineStep / phase /
 // parallelExecution / createdAt / lastActivity), so no narrowing is needed.
 interface PlanPhase {
+  [extra: string]: unknown;
   number: number;
   title: string;
   status: string;
@@ -41,6 +43,7 @@ interface PlanSuccessCriterion extends PlanCriterionLike {
 }
 
 interface TikiPlan {
+  [extra: string]: unknown;
   phases: PlanPhase[];
   schemaVersion?: number;
   issue?: { number: number; title?: string; url?: string };
@@ -178,36 +181,10 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   // Convert TikiPlan (loose IPC shape) → EditorPlan (strict shape used by
   // PhaseSummaries and PlanEditor). Memoized so PhaseSummaries doesn't
   // recompute deriveSummaryRows on every render.
-  const editorPlan = useMemo<EditorPlan | null>(() => {
-    if (!plan) return null;
-    return {
-      schemaVersion: plan.schemaVersion ?? 1,
-      issue: plan.issue ?? { number: issue.number, title: issue.title },
-      createdAt: plan.createdAt ?? new Date().toISOString(),
-      successCriteria: (plan.successCriteria ?? []).map((sc) => ({
-        // Keep #314 fields (kind, check, evidence, redEvidence, verified) so
-        // the checklist can show evidence and a PlanEditor save keeps them.
-        ...sc,
-        id: sc.id,
-        category: sc.category ?? "",
-        description: sc.description,
-      })),
-      phases: plan.phases.map((p) => ({
-        number: p.number,
-        title: p.title,
-        status: p.status,
-        content: p.content ?? p.summary ?? "",
-        verification: p.verification ?? [],
-        files: p.files ?? [],
-        addressesCriteria: p.addressesCriteria ?? [],
-        dependencies: p.dependencies ?? [],
-        startedAt: p.startedAt,
-        completedAt: p.completedAt,
-        summary: p.summary,
-      })),
-      coverageMatrix: plan.coverageMatrix ?? {},
-    };
-  }, [plan, issue.number, issue.title]);
+  const editorPlan = useMemo<EditorPlan | null>(
+    () => (plan ? (toEditorPlan(plan, issue) as EditorPlan) : null),
+    [plan, issue],
+  );
 
   // Find PRs linked to this issue
   const linkedPrs = prs.filter((pr) => {

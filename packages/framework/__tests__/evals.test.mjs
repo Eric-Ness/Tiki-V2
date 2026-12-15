@@ -97,6 +97,21 @@ const MUTATIONS = {
         c.verified = true;
       }),
   ],
+  "requirements-covered": [
+    "mid-execute",
+    (t) =>
+      edit(path.join(t, "plans", "issue-42.json"), (p) => {
+        p.requirements = [{ id: "R1", text: "Widget shows drift", criteria: [p.successCriteria[0].id] }, { id: "R2", text: "Dropped by the plan" }];
+      }),
+  ],
+  "abandoned-not-verified": [
+    "evidence-criteria",
+    (t) =>
+      edit(path.join(t, "plans", "issue-43.json"), (p) => {
+        const c = p.successCriteria.find((x) => x.verified === true);
+        c.abandoned = { reason: "cannot be met here", by: "user", at: new Date().toISOString() };
+      }),
+  ],
   "red-before-green": [
     "evidence-criteria",
     (t) =>

@@ -40,6 +40,7 @@ export function GraphNodePanel({ issueNumber, title, plan, onClose }: GraphNodeP
                 check: c.check,
                 evidence: c.evidence,
                 redEvidence: c.redEvidence,
+                abandoned: c.abandoned,
               })),
               phases: (plan.phases ?? []).map((p) => ({
                 number: p.number,

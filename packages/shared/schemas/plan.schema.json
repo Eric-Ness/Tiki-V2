@@ -111,6 +111,13 @@
         "minLength": 1
       }
     },
+    "requirements": {
+      "type": "array",
+      "description": "Inventory of every independently required outcome in the issue (REVIEW). AUDIT checks each maps to success criteria or is explicitly out of scope, so a requirement dropped between the issue and the criteria is caught.",
+      "items": {
+        "$ref": "#/$defs/requirement"
+      }
+    },
     "unlocks": {
       "type": "array",
       "description": "Audit trail of locked files the user unlocked during EXECUTE (plan.mjs unlock)",
@@ -176,7 +183,37 @@
         },
         "redEvidence": {
           "$ref": "#/$defs/criterionEvidence"
+        },
+        "abandoned": {
+          "$ref": "#/$defs/criterionAbandonment"
         }
+      }
+    },
+    "requirement": {
+      "type": "object",
+      "description": "One required outcome from the issue, and how the plan covers it.",
+      "required": ["id", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^R\\d+$", "description": "R1, R2, ..." },
+        "text": { "type": "string", "minLength": 1, "description": "The requirement, paraphrased from the issue" },
+        "criteria": {
+          "type": "array",
+          "description": "Success criteria that prove it",
+          "items": { "type": "string", "pattern": "^SC\\d+$" }
+        },
+        "outOfScope": { "type": "string", "minLength": 1, "description": "Why this issue does not cover it (becomes a follow-up)" }
+      }
+    },
+    "criterionAbandonment": {
+      "type": "object",
+      "description": "The user decided this criterion cannot be met in this issue (plan.mjs abandon). Never verified; SHIP reports it as a handoff instead of blocking on it.",
+      "required": ["reason", "by", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "reason": { "type": "string", "minLength": 1, "description": "Why it cannot be met here" },
+        "by": { "type": "string", "minLength": 1, "description": "Who decided it" },
+        "at": { "type": "string", "format": "date-time", "description": "When it was abandoned" }
       }
     },
     "criterionKind": {

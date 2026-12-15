@@ -677,6 +677,11 @@ pub struct TikiPlan {
     /// Warnings from the last `plan.mjs red-check` run (#314).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tdd_warnings: Option<Vec<String>>,
+    /// Fields this struct does not model (notes, research, unlocks,
+    /// requirements, ...). Kept so a desktop plan save (PlanEditor ->
+    /// save_plan) never strips what plan.mjs wrote.
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +718,25 @@ pub struct SuccessCriterion {
     /// The `plan.mjs red-check` run before implementation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_evidence: Option<CriterionEvidence>,
+    /// Set by `plan.mjs abandon`: a handoff, never verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<CriterionAbandonment>,
+    /// Fields this struct does not model (notes, research, unlocks,
+    /// requirements, ...). Kept so a desktop plan save (PlanEditor ->
+    /// save_plan) never strips what plan.mjs wrote.
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The user's decision that a criterion cannot be met in this issue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionAbandonment {
+    pub reason: String,
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub at: String,
 }
 
 /// Executable check of an auto success criterion (#314).
@@ -784,6 +808,11 @@ pub struct Phase {
     pub completed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Fields this struct does not model (notes, research, unlocks,
+    /// requirements, ...). Kept so a desktop plan save (PlanEditor ->
+    /// save_plan) never strips what plan.mjs wrote.
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

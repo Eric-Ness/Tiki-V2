@@ -29,6 +29,7 @@
  *   node plan.mjs red-check <issue> [--cwd <dir>] [--tiki-path <path>] [--dry-run]
  *   node plan.mjs verify-manual <issue> <SC> --by <who> [--note "..."] [--tiki-path <path>]
  *   node plan.mjs unlock <issue> --file <path> --reason "..." [--tiki-path <path>]
+ *   node plan.mjs abandon <issue> <SC> --reason "..." --by <who> [--clear] [--tiki-path <path>]
  *   node plan.mjs ship-check <issue> [--tiki-path <path>]
  *   node plan.mjs validate <issue> [--tiki-path <path>]
  *
@@ -65,6 +66,7 @@ import {
   readVerificationConfig,
   evidenceProves,
   shipGateProblems,
+  isAbandoned,
 } from "./state.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -231,6 +233,13 @@ export const PLAN_SCHEMA = {
         "minLength": 1
       }
     },
+    "requirements": {
+      "type": "array",
+      "description": "Inventory of every independently required outcome in the issue (REVIEW). AUDIT checks each maps to success criteria or is explicitly out of scope, so a requirement dropped between the issue and the criteria is caught.",
+      "items": {
+        "$ref": "#/$defs/requirement"
+      }
+    },
     "unlocks": {
       "type": "array",
       "description": "Audit trail of locked files the user unlocked during EXECUTE (plan.mjs unlock)",
@@ -312,6 +321,70 @@ export const PLAN_SCHEMA = {
         },
         "redEvidence": {
           "$ref": "#/$defs/criterionEvidence"
+        },
+        "abandoned": {
+          "$ref": "#/$defs/criterionAbandonment"
+        }
+      }
+    },
+    "requirement": {
+      "type": "object",
+      "description": "One required outcome from the issue, and how the plan covers it.",
+      "required": [
+        "id",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^R\\d+$",
+          "description": "R1, R2, ..."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The requirement, paraphrased from the issue"
+        },
+        "criteria": {
+          "type": "array",
+          "description": "Success criteria that prove it",
+          "items": {
+            "type": "string",
+            "pattern": "^SC\\d+$"
+          }
+        },
+        "outOfScope": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this issue does not cover it (becomes a follow-up)"
+        }
+      }
+    },
+    "criterionAbandonment": {
+      "type": "object",
+      "description": "The user decided this criterion cannot be met in this issue (plan.mjs abandon). Never verified; SHIP reports it as a handoff instead of blocking on it.",
+      "required": [
+        "reason",
+        "by",
+        "at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why it cannot be met here"
+        },
+        "by": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Who decided it"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When it was abandoned"
         }
       }
     },
@@ -1053,7 +1126,7 @@ function cmdRedCheck(args) {
   const problems = [];
   const warnings = [];
   const flag = (msg) => (tdd === "required" ? problems : warnings).push(msg);
-  const autos = (plan.successCriteria ?? []).filter((c) => criterionKind(c) === "auto");
+  const autos = (plan.successCriteria ?? []).filter((c) => criterionKind(c) === "auto" && !isAbandoned(c));
   if (autos.length === 0) flag("plan has no auto criteria: nothing proves the change test-first");
 
   const red = [];
@@ -1121,6 +1194,7 @@ function cmdVerifyCriteria(args) {
     for (const c of plan.successCriteria ?? []) {
       if (criterionKind(c) !== "auto" || !c.check || typeof c.check.command !== "string") continue;
       if (only && !only.has(c.id)) continue;
+      if (isAbandoned(c)) continue; // a handoff, not a failure
       c.evidence = runCheck(c.check, run);
       ran.push({ id: c.id, passed: c.evidence.passed, exitCode: c.evidence.exitCode, matched: c.evidence.matched });
     }
@@ -1136,6 +1210,7 @@ function cmdVerifyCriteria(args) {
     total: criteria.length,
     ran,
     failed,
+    abandoned: criteria.filter((c) => isAbandoned(c)).map((c) => c.id),
   });
   if (failed.length > 0) {
     for (const id of failed) {
@@ -1172,6 +1247,38 @@ function cmdVerifyManual(args) {
 }
 
 /**
+ * abandon <issue> <SC> --reason "..." --by <who> [--clear]: the honest way out
+ * of a criterion that cannot be met in this issue (from the unlazy skill's
+ * ABANDON). Only the user decides it; never use it to get past a failing
+ * check. The criterion stays unverified, SHIP no longer blocks on it, and
+ * ship-check lists it under "handoffs" for the ship report and the close
+ * comment. A criterion already proven by evidence cannot be abandoned.
+ * --clear removes the mark.
+ */
+function cmdAbandon(args) {
+  const number = requireIssueNumber(args._[1]);
+  const id = args._[2];
+  if (typeof id !== "string" || !/^SC\d+$/.test(id)) die(1, `abandon requires a criterion id like SC2 (got '${id ?? ""}')`);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { planFile, plan, original } = loadPlan(tikiPath, number);
+  const c = (plan.successCriteria ?? []).find((x) => x.id === id);
+  if (!c) die(1, `plan issue-${number} has no success criterion ${id}`);
+  if (args.clear === true) {
+    delete c.abandoned;
+  } else {
+    const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+    const by = typeof args.by === "string" ? args.by.trim() : "";
+    if (!reason) die(1, 'abandon requires --reason "why it cannot be met in this issue"');
+    if (!by) die(1, "abandon requires --by <who decided it> (the user, never the agent on its own)");
+    if (evidenceProves(c)) die(1, `${id} is already proven by evidence: there is nothing to abandon`);
+    c.abandoned = { reason, by, at: new Date().toISOString() };
+  }
+  applyEvidenceVerification(plan);
+  writeOrCheck(args, planFile, plan, original);
+  printJson({ issue: number, id, abandoned: c.abandoned ?? null, verified: c.verified === true });
+}
+
+/**
  * unlock <issue> --file <path> --reason "...": the escape hatch for a locked
  * test file that is itself wrong. Only the user should ask for it; the unlock
  * is recorded in `unlocks` on the plan.
@@ -1204,8 +1311,8 @@ function cmdShipCheck(args) {
   const plan = readPlanAnywhere(tikiPath, number);
   if (!plan) die(1, `no plan for issue ${number} in ${path.join(tikiPath, "plans")} or its archive/`);
   const { tdd } = readVerificationConfig(tikiPath);
-  const { problems, warnings } = shipGateProblems(plan, { tdd });
-  printJson({ issue: number, tdd, ok: problems.length === 0, problems, warnings });
+  const { problems, warnings, handoffs } = shipGateProblems(plan, { tdd });
+  printJson({ issue: number, tdd, ok: problems.length === 0, problems, warnings, handoffs });
   if (problems.length > 0) {
     process.stderr.write(`plan.mjs: SHIP gate refused issue ${number}:\n  ${problems.join("\n  ")}\n`);
     process.exit(1);
@@ -1338,6 +1445,8 @@ function main() {
       return cmdRedCheck(args);
     case "verify-manual":
       return cmdVerifyManual(args);
+    case "abandon":
+      return cmdAbandon(args);
     case "unlock":
       return cmdUnlock(args);
     case "ship-check":

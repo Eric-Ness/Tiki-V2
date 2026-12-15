@@ -30,6 +30,7 @@ export interface EditorSuccessCriterion {
   check?: { command: string; expect?: string; timeoutSeconds?: number } | null;
   evidence?: ChecklistEvidence | null;
   redEvidence?: ChecklistEvidence | null;
+  abandoned?: { reason: string; by?: string; at?: string } | null;
   verified?: boolean;
   verifiedAt?: string;
 }
@@ -49,6 +50,8 @@ export interface EditorPhase {
 }
 
 export interface EditorPlan {
+  /** Every other plan field (audited, lockedFiles, notes, ...): carried through so a save never strips it. */
+  [extra: string]: unknown;
   schemaVersion: number;
   issue: { number: number; title?: string; url?: string };
   createdAt: string;

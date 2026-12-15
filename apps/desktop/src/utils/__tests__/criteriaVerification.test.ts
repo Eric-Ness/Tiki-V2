@@ -191,3 +191,39 @@ describe("deriveCriteriaChecklist with evidence (#314)", () => {
     expect(evidenceProves({ id: "SC1", description: "", kind: "auto", check: CHECK, evidence: { method: "check", passed: true, ts: "2026-12-14T00:00:00Z", command: CHECK.command } })).toBe(true);
   });
 });
+
+describe("abandoned criteria (plan.mjs abandon)", () => {
+  const passing = { method: "check", passed: true, ts: "2026-12-15T10:00:00.000Z", command: "node --test x.mjs" };
+  const plan = mkPlan({
+    successCriteria: [
+      {
+        id: "SC1",
+        description: "Works on Windows",
+        kind: "auto",
+        check: { command: "node --test x.mjs", expect: "/# fail 0/" },
+        evidence: passing,
+        abandoned: { reason: "no Windows runner yet", by: "eric", at: "2026-12-15T11:00:00.000Z" },
+      },
+      { id: "SC2", description: "Docs", kind: "manual", abandoned: { reason: "   " } },
+    ],
+    phases: [{ number: 1, status: "completed" }],
+    coverageMatrix: { SC1: [1], SC2: [1] },
+  });
+
+  it("is never verified, even with passing evidence", () => {
+    const [sc1] = deriveCriteriaChecklist(plan);
+    expect(sc1.verified).toBe(false);
+    expect(sc1.abandoned?.reason).toBe("no Windows runner yet");
+    expect(criteriaChecklistProgress(plan)).toEqual({ verified: 0, total: 2 });
+  });
+
+  it("shows the reason and who decided it", () => {
+    const [sc1] = deriveCriteriaChecklist(plan);
+    expect(evidenceSummary(sc1)).toBe("abandoned by eric: no Windows runner yet");
+  });
+
+  it("ignores a blank reason (same rule as isAbandoned in state.mjs)", () => {
+    const [, sc2] = deriveCriteriaChecklist(plan);
+    expect(sc2.abandoned).toBeNull();
+  });
+});

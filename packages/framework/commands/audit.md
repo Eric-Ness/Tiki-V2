@@ -99,9 +99,9 @@ If any phase has no `dependencies` field, treat it as an empty list (no deps).
 node .claude/tiki/scripts/plan.mjs audit-check {number}
 ```
 
-**Stop rule:** if this exits non-zero, the verdict is FAIL: list its `errors` (an `auto` criterion with no `check`, an empty command or expect, an `expect` regex that does not compile, an unknown `kind`) in the report and do NOT run the AUDIT `--outcome ok` call. The step call refuses such a plan anyway.
+**Stop rule:** if this exits non-zero, the verdict is FAIL: list its `errors` (an `auto` criterion with no `check`, an empty command or expect, an `expect` regex that does not compile, an unknown `kind`, or a check that **cannot fail**: fixed output like `echo ok`, a failure masked with `|| true` or `; exit 0`, a pipe into `tail`/`head`/`tee` that replaces the real exit code, an `expect` that matches empty output; or a requirements-inventory gap: a requirement with no criterion and no `outOfScope` reason, one that maps to a missing SC, or one with both) in the report and do NOT run the AUDIT `--outcome ok` call. The step call refuses such a plan anyway.
 
-It prints JSON with `auto` and `manual` criterion ids and `warnings`. Report each warning as WARN: a criterion without `kind` is a legacy (pre-#314) criterion treated as manual. Also WARN when more than half the criteria are `manual`, unless the plan's `notes` say why.
+It prints JSON with `auto` and `manual` criterion ids and `warnings`. Report each warning as WARN: a criterion without `kind` is a legacy (pre-#314) criterion treated as manual; an `expect` that also matches failing test output, or is a generic word like `ok`, proves little, so suggest a success-only marker (`# fail 0`, `test result: ok`). Also WARN when more than half the criteria are `manual`, unless the plan's `notes` say why. A plan with no `requirements` inventory, or a criterion that proves no listed requirement, is a warning: name it, and for the first, reread the issue yourself and say whether any requirement lacks a criterion.
 </executable-criteria-check>
 
 <output>
