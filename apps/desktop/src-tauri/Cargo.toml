@@ -1,6 +1,6 @@
 [package]
 name = "tiki-desktop"
-version = "1.1.1"
+version = "1.1.2"
 description = "Tiki Desktop - GitHub issue workflow manager"
 authors = ["Eric Nichols"]
 license = "MIT"

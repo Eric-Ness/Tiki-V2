@@ -1,0 +1,11 @@
+{
+  "version": "v1.1.2",
+  "status": "active",
+  "issues": [
+    {
+      "number": 325,
+      "title": "/tiki:update: update the framework from the terminal"
+    }
+  ],
+  "createdAt": "2026-12-15T18:31:07.547Z"
+}

@@ -8,8 +8,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+---
+
+## [v1.1.2] — 2026-12-15
+
+Update the framework from the terminal. Full detail: [`.tiki/releases/v1.1.2-changelog.md`](.tiki/releases/v1.1.2-changelog.md).
+
 ### Added
-- `/tiki:update` (`update-framework.mjs`): update the framework from the terminal. It finds how Tiki is installed (the Claude Code plugin, a copy install in `.claude/commands/tiki/`, or both), compares with the latest GitHub release, updates the plugin, and refreshes the project's scripts from the new plugin at once (or re-runs its `install.js` for a copy install). `--check` only reports. A restart is still needed before the new commands load.
+- `/tiki:update` (`update-framework.mjs`, #325): update the framework from the terminal. It finds how Tiki is installed (the Claude Code plugin, a copy install in `.claude/commands/tiki/`, or both), compares with the latest GitHub release, updates the plugin, and refreshes the project's scripts from the new plugin at once (or re-runs its `install.js` for a copy install). `--check` only reports. A restart is still needed before the new commands load.
 - `/tiki:version` now points to `/tiki:update` when an update is available.
 
 ---
