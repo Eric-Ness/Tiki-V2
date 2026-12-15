@@ -13,6 +13,20 @@ Reliability work from the December 2026 review (epic #315), on branch `reliabili
 ### Upgrade note
 - `.tiki/state.json` and `.tiki/journal.ndjson` are no longer tracked (#307). Pulling or merging this change **deletes them from disk** in any clone that had them tracked. Before pulling, copy them aside, or afterwards restore with `git show <previous HEAD>:.tiki/state.json > .tiki/state.json` (and the same for the journal).
 
+### Fixed
+- **Re-worked issues no longer vanish** (#304). An issue that shipped and is worked on again outranks its old history record: the reconciler heals it forward instead of deleting it, its journal survives pruning, and the kanban keeps it in its in-flight column. New `reworked-shipped-issue` golden fixture at all three harness layers.
+- **Failure and pause can be recorded** (#305). The transition table gains `shipping → paused`, `failed → shipping|completed`, re-plan/re-review edges, `executing → pending` (desktop Reset) and an explicit `completed → pending` reopen; step and status are validated together. Every command failure branch now records fail/pause.
+- **Desktop read path recovers on its own** (#309). Watcher heartbeat and restart (including `.tiki` delete/recreate), a 15 s fingerprint poll plus focus re-read, per-entry `activeWork` parsing with error cards, store clearing on project switch, and a "Stale" banner when a reload fails.
+- **One status everywhere** (#310). Sidebar, issue list, kanban, detail and dependency graph all derive through `deriveDisplayStatus`; phase N/M comes from the plan; a "closed on GitHub while in flight" anomaly replaces vanished cards.
+- **Desktop writes are safe** (#311). Pause/Reset/Remove take the state lock, follow the transition table, keep every field (unknown ones included) and leave a tombstone the reconciler honours. Unique temp names and EPERM retry for every writer; plans are schema-checked on write.
+- **Ship tears down before it commits** (#307). `state.mjs ship-finalize` does history + remove/complete + plan archive in one call, before `git commit`, so a ship leaves a clean tree and nothing to resurrect.
+- **Plans and release defs are script-owned** (#308, #312). `plan.mjs write|archive` and `state.mjs release create|archive` resolve the main `.tiki` from release worktrees; `--parent-release` is passed through; the reconciler derives release progress from its children and archives finished releases; the desktop runs doctor checks on project load.
+- **One `.tiki` path resolver** (#313). Frontend `tikiPathFor` and Rust `resolve_tiki_path`, which errors instead of silently using the process cwd; guard tests on both sides.
+- **Tiki v1 leftovers are cleaned up** (#303). The installer removes v1 command files (the only readers of the never-written `state/current.json`), the doctor and `/tiki:version` flag leftovers, and the reconciler no longer resurrects issues GitHub reports closed.
+
+### Added
+- **`state.mjs step`**, the single per-step boundary call commands use, plus dropped-step detection (#306): a `UserPromptSubmit` hook journals every `/tiki:*` call and the `Stop` hook records a finding when a command skipped its step call. Findings show in `/tiki:version` and the desktop Diagnostics panel.
+
 ---
 
 ## [v1.0.1] — 2026-07-02
