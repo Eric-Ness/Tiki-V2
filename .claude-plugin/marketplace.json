@@ -1,0 +1,16 @@
+{
+  "name": "tiki-v2",
+  "description": "Tiki: GitHub-issue-centric workflow framework for Claude Code (get, review, plan, audit, execute, ship).",
+  "owner": {
+    "name": "Eric Ness",
+    "url": "https://github.com/Eric-Ness"
+  },
+  "plugins": [
+    {
+      "name": "tiki",
+      "source": "./packages/framework",
+      "description": "The /tiki:* commands, the state scripts they call, and the hooks that journal, reconcile and lock (no desktop app needed).",
+      "homepage": "https://github.com/Eric-Ness/Tiki-V2"
+    }
+  ]
+}

@@ -100,21 +100,26 @@ Download the installer for your platform from the [latest release](https://githu
 
 All artifacts are signed with a minisign keypair. The app auto-updates from the same release feed on launch — you don't need to download manually again after the first install.
 
-### Framework (Claude Code plugin)
+### Framework only (Claude Code plugin, no desktop app)
 
-Inside Claude Code, install the plugin from this repository:
-
-```text
-/plugin install tiki@Eric-Ness/Tiki-V2
-```
-
-Or, for a local development install pointing at your clone:
+The `/tiki:*` commands, the scripts they call and the hooks work without the desktop app. Install the plugin once per machine, from any terminal:
 
 ```text
-/plugin install tiki@./packages/framework
+claude plugin marketplace add Eric-Ness/Tiki-V2
+claude plugin install tiki@tiki-v2
 ```
 
-Once installed, the `/tiki:*` commands are available in any Claude Code session.
+(Inside a Claude Code session the same thing is `/plugin marketplace add Eric-Ness/Tiki-V2` then `/plugin install tiki@tiki-v2`.) The commands are then available in every project. Update with `claude plugin update tiki@tiki-v2`.
+
+Then, in each project you want to run Tiki in, start Claude Code and run:
+
+```text
+/tiki:init
+```
+
+(or just ask "install Tiki here"). It creates `.tiki/` (state and a default `config.json`), adds Tiki's machine-local runtime files to `.gitignore`, and checks git, the GitHub remote and `gh` auth. It is safe to re-run. In a brand-new session the plugin copies its scripts into the project on start, so if `/tiki:init` says the scripts are missing, restart Claude Code once in that folder.
+
+For a development install from your clone, add the clone as the marketplace instead: `claude plugin marketplace add C:\path\to\Tiki-V2`. Without the plugin, `node <clone>/packages/framework/install.js` run inside a project copies the commands, scripts and hooks into it.
 
 ---
 
@@ -133,6 +138,7 @@ Once installed, the `/tiki:*` commands are available in any Claude Code session.
 | `/tiki:scaffold [desc]` | Greenfield: interview a new project into a brief + draft epic/issue spine, then push to GitHub |
 | `/tiki:claudemd [slug]` | Generate a project `CLAUDE.md` from a `/tiki:scaffold` brief (no re-interviewing) |
 | `/tiki:research <topic>` | Capture domain knowledge into `.tiki/research/` for future sub-agents to consume |
+| `/tiki:init` | Set up Tiki in the current project: `.tiki/`, config, `.gitignore`, git/GitHub checks |
 | `/tiki:version` | Show installed versions, check for updates |
 
 ---

@@ -54,6 +54,7 @@ state update, so the reconciler can derive the step from disk):
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
 | `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
 | `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
+| `/tiki:init` | Sets up the current project without the desktop: `init-project.mjs` seeds `.tiki/state.json` and `config.json` if absent, appends the runtime files to `.gitignore`, reports git/remote/`gh` | none (no work item) | `.tiki/state.json`, `.tiki/config.json`, `.gitignore` (create or append only) |
 | `/tiki:version` | Shows installed framework/script versions, checks for updates, shows the findings log (`state.mjs findings`) and Tiki v1 leftovers (`legacy-files.mjs`) | none | none |
 
 Every state change a command makes goes through **one call per step boundary**,
@@ -63,7 +64,7 @@ with a STOP instruction. Every shim block in a command is followed by a stop rul
 every `<error>` branch records `--outcome fail|pause` (or is marked `state="none"` when
 there is nothing to record). Guard tests enforce all three (#305, #306).
 
-Command sources: `packages/framework/commands/*.md` (12 files, ~3,800 lines; `release.md`
+Command sources: `packages/framework/commands/*.md` (13 files, ~3,900 lines; `release.md`
 alone is about 1,000). Commands are Markdown with XML blocks (`<instructions>`,
 `<state-management>`, `<sub-agent-protocol>`, `<auto-heal>`, `<lifecycle-hooks>` …).
 
