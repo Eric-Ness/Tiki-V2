@@ -2221,10 +2221,70 @@ function parseExpect(expect) {
   return { kind: "substring", test: (out) => out.includes(expect) };
 }
 
+// Typical FAILING test-runner output. An `expect` that matches one of these
+// would also "pass" a failed run if the exit code were lost; the lint warns.
+const FAILURE_OUTPUT_SAMPLES = Object.freeze([
+  ["node:test", "# tests 4\n# suites 0\n# pass 3\n# fail 1\n# cancelled 0\n"],
+  ["vitest", " Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 9 passed (10)\n"],
+  ["cargo test", "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured\n"],
+  ["jest", "Tests:       1 failed, 3 passed, 4 total\n"],
+  ["pytest", "FAILED tests/test_x.py::test_a - AssertionError\n===== 1 failed, 3 passed in 0.12s =====\n"],
+  ["npm", "npm ERR! Test failed.  See above for more details.\nError: tests failed\n"],
+]);
+
+// Last pipeline stages that never fail on their input, so they hide the exit
+// code of everything before them (no pipefail in sh / cmd).
+const EXIT_MASKING_STAGES = /^(tail|head|cat|sort|uniq|tee|wc|sed|awk|tr|cut|less|more|column|fold|xargs\s+echo)\b/;
+
+/**
+ * Lint one auto criterion's check for oracles that cannot fail (#unlazy).
+ * Errors: a command that ignores the outcome (fixed output, `|| true`, a pipe
+ * into tail/head/... that drops the exit code) or an `expect` that matches
+ * anything. Warnings: an `expect` that also matches typical FAILING test
+ * output (the exit code still gates, but the marker proves nothing).
+ * Static only: never runs the command.
+ */
+function lintCheck(check) {
+  const errors = [];
+  const warnings = [];
+  const cmd = typeof check?.command === "string" ? check.command.trim() : "";
+  if (cmd) {
+    if (/^(echo|printf|true|:|exit\s+0)(\s|;|$)/.test(cmd) || /^node\s+-e\s+["']\s*console\.log\([^)]*\)\s*;?\s*["']\s*$/.test(cmd)) {
+      errors.push("command prints fixed output: it passes whatever the outcome is");
+    }
+    if (/\|\|\s*(true|:|exit\s+0|echo)(?=\s|;|\)|$)/.test(cmd) || /;\s*(exit\s+0|true)\s*$/.test(cmd)) {
+      errors.push("command masks its own failure (|| true, ; exit 0, ...)");
+    }
+    const stages = cmd.split(/(?<!\|)\|(?!\|)/).map((s) => s.trim()).filter(Boolean);
+    if (stages.length > 1 && !/pipefail/.test(cmd) && EXIT_MASKING_STAGES.test(stages[stages.length - 1])) {
+      errors.push(
+        `command pipes into '${stages[stages.length - 1].split(/\s+/)[0]}', whose exit code replaces the real one: drop the pipe (expect already reads the output) or use set -o pipefail`
+      );
+    }
+  }
+  const parsed = parseExpect(check?.expect);
+  if (!parsed.error) {
+    if (parsed.test("")) {
+      errors.push("expect matches empty output, so it matches anything");
+    } else {
+      const hits = FAILURE_OUTPUT_SAMPLES.filter(([, sample]) => parsed.test(sample)).map(([name]) => name);
+      if (parsed.kind === "substring" && /^\s*(ok|pass|passed|success|successful|done|true|complete|completed|0|1)\s*$/i.test(check.expect)) {
+        warnings.push(`expect "${check.expect.trim()}" is too generic to prove anything; match a success-only marker (e.g. "# fail 0", "test result: ok")`);
+      } else if (hits.length) {
+        warnings.push(
+          `expect also matches failing ${hits.join(", ")} output; anchor it on a success-only marker (e.g. "# fail 0", "test result: ok")`
+        );
+      }
+    }
+  }
+  return { errors, warnings };
+}
+
 /**
  * The audit rule for criteria. Errors block AUDIT: an auto criterion without a
- * usable check, an unknown kind, an `expect` regex that does not compile.
- * Warnings do not: a legacy criterion without `kind`.
+ * usable check, an unknown kind, an `expect` regex that does not compile, a
+ * check that cannot fail (lintCheck). Warnings do not: a legacy criterion
+ * without `kind`, an `expect` that also matches failing output.
  */
 function auditCriteriaProblems(plan) {
   const errors = [];
@@ -2251,6 +2311,59 @@ function auditCriteriaProblems(plan) {
     }
     const parsed = parseExpect(check.expect);
     if (parsed.error) errors.push(`${id}: auto criterion check ${parsed.error}`);
+    const lint = lintCheck(check);
+    for (const e of lint.errors) errors.push(`${id}: check cannot fail: ${e}`);
+    for (const w of lint.warnings) warnings.push(`${id}: ${w}`);
+  }
+  const req = requirementsProblems(plan);
+  errors.push(...req.errors);
+  warnings.push(...req.warnings);
+  return { errors, warnings };
+}
+
+/**
+ * The requirements inventory (from the unlazy skill: reread the request and
+ * give every required outcome a gate or an explicit handoff). REVIEW lists each
+ * independently required outcome of the issue in `requirements`; AUDIT checks
+ * that each one maps to existing success criteria OR says why it is out of
+ * scope. Without it, a requirement dropped between the issue text and the
+ * criteria passes every other check. A plan without an inventory only warns
+ * (legacy plans, and trivially small issues).
+ */
+function requirementsProblems(plan) {
+  const errors = [];
+  const warnings = [];
+  const reqs = plan && Array.isArray(plan.requirements) ? plan.requirements : null;
+  const criteria = plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [];
+  if (!reqs || reqs.length === 0) {
+    if (criteria.length > 0) {
+      warnings.push("no requirements inventory: AUDIT cannot check that every requirement in the issue has a criterion (REVIEW lists them in plan.requirements)");
+    }
+    return { errors, warnings };
+  }
+  const scIds = new Set(criteria.map((c) => c && c.id));
+  const covered = new Set();
+  const seen = new Set();
+  for (const r of reqs) {
+    const id = r && r.id ? r.id : "?";
+    if (seen.has(id)) errors.push(`${id}: duplicate requirement id`);
+    seen.add(id);
+    const mapped = Array.isArray(r?.criteria) ? r.criteria : [];
+    const out = typeof r?.outOfScope === "string" && r.outOfScope.trim() !== "";
+    if (mapped.length > 0 && out) {
+      errors.push(`${id}: has both criteria and outOfScope; it is either covered or not`);
+    } else if (mapped.length === 0 && !out) {
+      errors.push(`${id}: requirement "${r?.text ?? ""}" has no success criterion and no outOfScope reason`);
+    }
+    for (const sc of mapped) {
+      if (!scIds.has(sc)) errors.push(`${id}: maps to ${sc}, which is not a success criterion`);
+      covered.add(sc);
+    }
+  }
+  for (const c of criteria) {
+    if (c && c.id && !covered.has(c.id)) {
+      warnings.push(`${c.id}: proves no listed requirement (fine for a regression or docs criterion; otherwise add it to a requirement)`);
+    }
   }
   return { errors, warnings };
 }
@@ -2298,11 +2411,25 @@ function evidenceProves(c) {
  * every auto criterion also needs failing red evidence. Returns problems
  * (empty = may ship) and warnings (manual criteria nobody confirmed).
  */
+/**
+ * An abandoned criterion (plan.mjs abandon, from the unlazy skill's ABANDON):
+ * the user decided it cannot be met in this issue. It never counts as
+ * verified; it does not block SHIP, but it is reported as a handoff.
+ */
+function isAbandoned(c) {
+  return Boolean(c && c.abandoned && typeof c.abandoned.reason === "string" && c.abandoned.reason.trim() !== "");
+}
+
 function shipGateProblems(plan, { tdd = VERIFICATION_DEFAULTS.tdd } = {}) {
   const problems = [];
   const warnings = [];
+  const handoffs = [];
   for (const c of (plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [])) {
     const id = c && c.id ? c.id : "?";
+    if (isAbandoned(c)) {
+      handoffs.push(`${id}: abandoned by ${c.abandoned.by || "?"}: ${c.abandoned.reason}`);
+      continue;
+    }
     const kind = criterionKind(c);
     if (kind !== "auto") {
       if (!evidenceProves(c)) warnings.push(`${id}: ${kind} criterion not confirmed (plan.mjs verify-manual)`);
@@ -2325,7 +2452,12 @@ function shipGateProblems(plan, { tdd = VERIFICATION_DEFAULTS.tdd } = {}) {
       problems.push(`${id}: tdd is required but there is no failing red evidence (plan.mjs red-check)`);
     }
   }
-  return { problems, warnings };
+  for (const r of (plan && Array.isArray(plan.requirements) ? plan.requirements : [])) {
+    if (r && typeof r.outOfScope === "string" && r.outOfScope.trim() !== "") {
+      handoffs.push(`${r.id}: out of scope: ${r.text} (${r.outOfScope})`);
+    }
+  }
+  return { problems, warnings, handoffs };
 }
 
 /** Read the plan for an issue from plans/ or plans/archive/; undefined when absent or unreadable. */
@@ -2929,6 +3061,9 @@ export {
   criterionKind,
   parseExpect,
   auditCriteriaProblems,
+  lintCheck,
+  isAbandoned,
+  requirementsProblems,
   readVerificationConfig,
   evidenceProves,
   shipGateProblems,

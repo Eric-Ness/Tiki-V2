@@ -146,6 +146,11 @@ function isFinished(w) {
   return w.status === "completed";
 }
 
+function abandonedReason(c) {
+  const r = c?.abandoned?.reason;
+  return typeof r === "string" && r.trim() !== "" ? r : null;
+}
+
 function releaseIssueNumbers(def) {
   return (Array.isArray(def?.issues) ? def.issues : [])
     .map((i) => (typeof i === "number" ? i : i?.number))
@@ -358,8 +363,47 @@ export const INVARIANTS = [
             const proved = c.evidence?.passed === true;
             if (c.verified === true && !proved) {
               out.push({ file: p.file, message: `#${n} ${c.id} is verified without passing evidence` });
-            } else if (where === "archive" && !proved && c.abandoned == null) {
+            } else if (where === "archive" && !proved && !abandonedReason(c)) {
               out.push({ file: p.file, message: `#${n} ${c.id} shipped without passing evidence` });
+            }
+          }
+        }
+      }
+      return out;
+    },
+  },
+  {
+    id: "requirements-covered",
+    description:
+      "An audited plan's requirements inventory maps every requirement to existing success criteria or says why it is out of scope.",
+    check(snap) {
+      const out = [];
+      for (const [n, p] of snap.plans.active) {
+        if (p.plan.audited !== true || !Array.isArray(p.plan.requirements)) continue;
+        const ids = new Set((p.plan.successCriteria || []).map((c) => c?.id));
+        for (const r of p.plan.requirements) {
+          const mapped = Array.isArray(r?.criteria) ? r.criteria : [];
+          const outOfScope = typeof r?.outOfScope === "string" && r.outOfScope.trim() !== "";
+          const missing = mapped.filter((sc) => !ids.has(sc));
+          if (missing.length) out.push({ file: p.file, message: `#${n} ${r?.id}: maps to missing criteria ${missing.join(", ")}` });
+          else if (mapped.length === 0 && !outOfScope) {
+            out.push({ file: p.file, message: `#${n} ${r?.id} ("${r?.text ?? ""}") is covered by no criterion and not marked out of scope` });
+          }
+        }
+      }
+      return out;
+    },
+  },
+  {
+    id: "abandoned-not-verified",
+    description: "A criterion the user abandoned (plan.mjs abandon) is never marked verified: it is a handoff, not a pass.",
+    check(snap) {
+      const out = [];
+      for (const where of ["active", "archive"]) {
+        for (const [n, p] of snap.plans[where]) {
+          for (const c of p.plan.successCriteria || []) {
+            if (abandonedReason(c) && c.verified === true) {
+              out.push({ file: p.file, message: `#${n} ${c.id} is abandoned but marked verified` });
             }
           }
         }

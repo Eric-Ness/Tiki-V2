@@ -45,6 +45,8 @@ export type {
   CriterionKind,
   CriterionCheck,
   CriterionEvidence,
+  CriterionAbandonment,
+  PlanRequirement,
   UnlockRecord,
   PhaseError,
   Phase,

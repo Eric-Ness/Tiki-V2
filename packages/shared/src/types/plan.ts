@@ -81,6 +81,27 @@ export interface SuccessCriterion {
   evidence?: CriterionEvidence;
   /** The check run by `plan.mjs red-check` before implementation */
   redEvidence?: CriterionEvidence;
+  /** Set by `plan.mjs abandon`: cannot be met in this issue; a handoff, never verified */
+  abandoned?: CriterionAbandonment;
+}
+
+/** One required outcome from the issue and how the plan covers it */
+export interface PlanRequirement {
+  /** R1, R2, ... */
+  id: string;
+  /** The requirement, paraphrased from the issue */
+  text: string;
+  /** Success criteria that prove it */
+  criteria?: CriterionId[];
+  /** Why this issue does not cover it (becomes a follow-up) */
+  outOfScope?: string;
+}
+
+/** The user's decision that a criterion cannot be met in this issue */
+export interface CriterionAbandonment {
+  reason: string;
+  by: string;
+  at: Timestamp;
 }
 
 /** One explicit unlock of a locked test file (`plan.mjs unlock`) */
@@ -178,6 +199,8 @@ export interface TikiPlan {
   notes?: string;
   /** Test files locked against Edit/Write while the issue is at EXECUTE (#314) */
   lockedFiles?: string[];
+  /** Every required outcome in the issue, mapped to criteria or out of scope (REVIEW) */
+  requirements?: PlanRequirement[];
   /** Audit trail of unlocked test files */
   unlocks?: UnlockRecord[];
   /** Warnings from the last red-check run */

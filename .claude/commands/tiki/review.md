@@ -57,6 +57,12 @@ Rate the issue complexity as **Low**, **Medium**, or **High**:
 - May benefit from research first
 </complexity-rubric>
 
+<requirements-inventory>
+Before drafting criteria, reread the issue (body, task lists, acceptance criteria, and comments that change scope) and list every **independently required outcome**: anything the issue asks for that could be left out without the rest breaking. Also list constraints that change what counts as done ("must work offline", "without a migration"). Give each an id R1, R2, ... and a one-line paraphrase.
+
+Then map each requirement to the criteria that prove it, or mark it out of scope with the reason (it becomes a named follow-up at SHIP). Every criterion should prove at least one requirement; a regression or docs criterion may stand alone. PLAN writes this table into the plan's `requirements` field, and AUDIT refuses a requirement with no criterion and no reason, so a requirement dropped between the issue text and the criteria is caught by a script, not by memory.
+</requirements-inventory>
+
 <success-criteria-extraction>
 Frame success criteria as: **"What needs to be true for this to be done?"**
 
@@ -83,8 +89,11 @@ Checks run plan-authored shell commands from the repository root, so keep them r
 ### Summary
 {One-sentence summary of what this issue is about}
 
-### Core Requirements
-{Bulleted list of what must be built or changed}
+### Requirements Inventory
+| ID | Requirement (from the issue) | Proven by |
+|----|------------------------------|-----------|
+| R1 | {one independently required outcome or acceptance-changing constraint} | SC1, SC2 |
+| R2 | {...} | out of scope: {why; becomes a follow-up} |
 
 ### Success Criteria
 | ID | Category | Criterion | Kind | Check (auto) |

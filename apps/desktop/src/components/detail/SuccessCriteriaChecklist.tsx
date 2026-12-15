@@ -33,6 +33,7 @@ export function SuccessCriteriaChecklist({ plan }: SuccessCriteriaChecklistProps
                 check: sc.check,
                 evidence: sc.evidence,
                 redEvidence: sc.redEvidence,
+                abandoned: sc.abandoned,
               })),
               phases: plan.phases.map((p) => ({
                 number: p.number,
@@ -120,8 +121,13 @@ export function EvidenceChip({ row, now }: { row: CriterionVerification; now?: n
   const summary = evidenceSummary(row, now);
   if (summary === null) return null;
   const ev = row.evidence;
-  const state =
-    row.verified ? "passed" : ev && ev.passed === false ? "failed" : "pending";
+  const state = row.abandoned
+    ? "abandoned"
+    : row.verified
+    ? "passed"
+    : ev && ev.passed === false
+    ? "failed"
+    : "pending";
   const tail = ev?.tail ?? (row.verified ? undefined : row.redEvidence?.tail);
   const titleParts = [
     row.command ? `$ ${row.command}` : null,

@@ -38,6 +38,8 @@ A criterion the user does not confirm is not marked; name it as a follow-up in t
 node .claude/tiki/scripts/plan.mjs ship-check {number}
 ```
 
+Its JSON lists `handoffs`: criteria the user abandoned with `plan.mjs abandon` (they cannot be met in this issue), and requirements the plan marked out of scope. They do not block the gate, but they are **not done**: name each one, with its reason, in the ship report and in a "Handoffs (not done)" section of the close comment. Never describe the issue as fully complete while it has handoffs, and never abandon a criterion yourself to get past this gate: only the user decides that (`node .claude/tiki/scripts/plan.mjs abandon {number} SC3 --reason "..." --by <user>`).
+
 **Stop rule:** if this exits non-zero, the gate refused: do NOT commit and do NOT run `ship-finalize` (it applies the same gate and would refuse too). Record the pause, show the listed problems, and tell the user to run `/tiki:execute {number}` (or `node .claude/tiki/scripts/plan.mjs verify-criteria {number} --run` once the code is fixed):
 
 ```bash
@@ -245,6 +247,9 @@ This issue has been implemented and shipped.
 ### Verification
 {For each criterion: ☑/☐ id, description, and its evidence: "check passed {time}" with the command for auto, "confirmed by {who}" for manual}
 {Unconfirmed manual criteria, if any, as follow-ups}
+
+### Handoffs (not done)
+{Only if ship-check listed handoffs: each abandoned criterion (its reason and who decided it) and each out-of-scope requirement (its reason). Omit the section when there are none.}
 
 ---
 *Shipped via Tiki*

@@ -41,6 +41,14 @@ export interface ChecklistCriterion {
   check?: { command: string; expect?: string } | null;
   evidence?: ChecklistEvidence | null;
   redEvidence?: ChecklistEvidence | null;
+  /** Set by `plan.mjs abandon`: a handoff, never verified. */
+  abandoned?: ChecklistAbandonment | null;
+}
+
+export interface ChecklistAbandonment {
+  reason: string;
+  by?: string;
+  at?: string;
 }
 
 export interface ChecklistPlanLike {
@@ -68,6 +76,8 @@ export interface CriterionVerification {
   redEvidence: ChecklistEvidence | null;
   /** The auto criterion's check command, if any. */
   command: string | null;
+  /** The user's decision that this criterion cannot be met in this issue. */
+  abandoned: ChecklistAbandonment | null;
 }
 
 export function criterionKindLabel(kind: string | null | undefined): CriterionKindLabel {
@@ -109,7 +119,13 @@ export function deriveCriteriaChecklist(
     const kind = criterionKindLabel(criterion.kind);
     const evidence = criterion.evidence ?? null;
     const useEvidence = kind !== "legacy" || evidence !== null;
-    const verified = useEvidence
+    const abandoned =
+      criterion.abandoned && typeof criterion.abandoned.reason === "string" && criterion.abandoned.reason.trim() !== ""
+        ? criterion.abandoned
+        : null;
+    const verified = abandoned
+      ? false
+      : useEvidence
       ? evidenceProves(criterion)
       : coveringPhases.length > 0 &&
         coveringPhases.every((phaseNumber) => statusByNumber.get(phaseNumber) === "completed");
@@ -124,6 +140,7 @@ export function deriveCriteriaChecklist(
       evidence,
       redEvidence: criterion.redEvidence ?? null,
       command: criterion.check?.command ?? null,
+      abandoned,
     };
   });
 }
@@ -160,6 +177,9 @@ export function formatEvidenceAge(ts: string, now: number = Date.now()): string 
  * nothing to show beyond the old checklist (a legacy criterion with no mark).
  */
 export function evidenceSummary(row: CriterionVerification, now: number = Date.now()): string | null {
+  if (row.abandoned) {
+    return `abandoned${row.abandoned.by ? ` by ${row.abandoned.by}` : ""}: ${row.abandoned.reason}`;
+  }
   const ev = row.evidence;
   if (row.kind === "auto") {
     if (!ev) return row.redEvidence ? "failing (red), not re-run" : "check not run";
