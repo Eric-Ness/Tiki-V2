@@ -497,19 +497,24 @@ const CANONICAL_FRESH_STATE: &str = "{\n  \"schemaVersion\": 1,\n  \"activeWork\
 
 /// Starter `.gitignore` content for a freshly-initialized Tiki project.
 ///
-/// Policy: ignore the volatile / machine-local files under `.tiki/` (the
-/// intent journal, backups, broken-state snapshots) plus the usual build
-/// artifacts. Everything else under `.tiki/` — `state.json`, `plans/`,
-/// `releases/`, `research/` — is DELIBERATELY committed (it is the durable,
-/// reviewable record of the work), so it is intentionally NOT ignored here.
-const STARTER_GITIGNORE: &str = "# Tiki — volatile / machine-local files (not committed)\n\
+/// Policy: ignore the machine-local runtime files under `.tiki/` (state.json
+/// and its lock, the intent journal, insights, backups, broken-state
+/// snapshots; #307: a tracked state.json is rolled back by checkouts) plus the
+/// usual build artifacts. `plans/`, `releases/` and `research/` are
+/// committed: they are the durable, reviewable record of the work. Mirrors
+/// TIKI_GITIGNORE_LINES in packages/framework/scripts/init-project.mjs
+/// (parity test: init-project.test.mjs).
+const STARTER_GITIGNORE: &str = "# Tiki: machine-local runtime state (never committed, #307)\n\
+.tiki/state.json\n\
+.tiki/state.json.lock\n\
 .tiki/journal.ndjson\n\
+.tiki/insights/\n\
 .tiki/backups/\n\
 .tiki/*.broken.json\n\
 *.backup\n\
 \n\
-# Note: .tiki/state.json, .tiki/plans/, .tiki/releases/, and .tiki/research/\n\
-# are deliberately COMMITTED (the durable record of the work) — do not ignore.\n\
+# Note: .tiki/plans/, .tiki/releases/ and .tiki/research/ are committed\n\
+# (the durable record of the work): do not ignore them.\n\
 \n\
 # Build artifacts\n\
 node_modules/\n\
@@ -972,16 +977,20 @@ mod tests {
             content.contains("journal.ndjson"),
             "starter .gitignore should ignore the intent journal"
         );
-        // state.json is deliberately committed — there must be no line that
-        // ignores it.
-        let ignores_state = content
+        // #307: state.json is machine-local runtime state and must be
+        // ignored; plans/ (the committed record) must not be.
+        let rules: Vec<&str> = content
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .any(|l| l.contains("state.json"));
+            .collect();
         assert!(
-            !ignores_state,
-            "starter .gitignore must NOT ignore state.json (it is committed)"
+            rules.contains(&".tiki/state.json"),
+            "starter .gitignore must ignore .tiki/state.json (#307)"
+        );
+        assert!(
+            !rules.iter().any(|l| l.contains("plans")),
+            "starter .gitignore must not ignore .tiki/plans/ (committed)"
         );
     }
 }

@@ -3521,9 +3521,12 @@ mod tests {
             "reconciler Stop hook must be present in settings.json"
         );
 
-        // .gitignore ignores the volatile journal but NOT state.json.
+        // .gitignore ignores the runtime files, state.json included (#307),
+        // but not the committed record (plans/).
         let gitignore = std::fs::read_to_string(project.join(".gitignore")).unwrap();
         assert!(gitignore.contains("journal.ndjson"));
+        assert!(gitignore.lines().any(|l| l.trim() == ".tiki/state.json"));
+        assert!(!gitignore.lines().any(|l| l.trim() == ".tiki/plans/"));
 
         std::fs::remove_dir_all(&project).ok();
     }

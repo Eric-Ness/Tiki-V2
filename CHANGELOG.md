@@ -8,6 +8,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+- Framework-only install without the desktop app: a `.claude-plugin/marketplace.json` at the repo root makes `claude plugin marketplace add Eric-Ness/Tiki-V2` + `claude plugin install tiki@tiki-v2` work (the old README line `/plugin install tiki@Eric-Ness/Tiki-V2` never could: the part after `@` must be a marketplace name).
+- `/tiki:init` (`init-project.mjs`): set up Tiki in the current project from the terminal. Seeds `.tiki/state.json` and `config.json` if absent, appends Tiki's runtime files to `.gitignore`, checks git, the remote and `gh`. Idempotent.
+
+### Fixed
+- `state.mjs release archive` now records the release in `history.recentReleases` (#317).
+- The desktop's "Initialize Tiki here" wrote a starter `.gitignore` that told users to commit `.tiki/state.json`, contradicting #307; it now ignores the same runtime files as `/tiki:init` (parity test).
+
 ---
 
 ## [v1.1.0] — 2026-12-15
