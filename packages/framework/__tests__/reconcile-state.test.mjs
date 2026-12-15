@@ -15,7 +15,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { reconcile, buildReport, findBootstrapCandidates } from "../scripts/reconcile-state.mjs";
+import { reconcile as reconcileWithGh, buildReport, findBootstrapCandidates } from "../scripts/reconcile-state.mjs";
+
+// Tests never ask the real GitHub: the default fetcher (gh) would look up
+// these fixture issue numbers in whatever repo the test runs in (#303 guard 7).
+// A test that needs a GitHub answer passes its own fetchIssueState.
+const reconcile = (tikiPath, options = {}) =>
+  reconcileWithGh(tikiPath, { fetchIssueState: () => null, ...options });
 
 function makeTiki(state, plans = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tiki-reconcile-"));
@@ -371,7 +377,9 @@ test("BOOTSTRAP TRAP: an issue in history.recentIssues is never created", () => 
       activeWork: {},
       history: { recentIssues: [{ number: 74, title: "Issue 74", completedAt: isoAgo(1) }] },
     },
-    { 74: makePlan(74, ["completed"], { audited: true }) }
+    // Plan written BEFORE the ship (real ship order) — a plan newer than the
+    // ship is a re-worked issue instead (#304, tested below).
+    { 74: makePlan(74, ["completed"], { audited: true, createdAt: isoAgo(2), updatedAt: isoAgo(2) }) }
   );
   const r = reconcile(tikiPath);
   assert.equal("issue:74" in readBack(tikiPath).activeWork, false);
@@ -519,7 +527,7 @@ test("--print report: excluded orphan plans (stale / archived / in-history) yiel
     {
       82: makePlan(82, ["pending"], { createdAt: isoAgo(30), updatedAt: isoAgo(30) }),
       83: makePlan(83, ["completed"], { audited: true }),
-      84: makePlan(84, ["completed"], { audited: true }),
+      84: makePlan(84, ["completed"], { audited: true, createdAt: isoAgo(2), updatedAt: isoAgo(2) }),
     }
   );
   const archiveDir = path.join(tikiPath, "plans", "archive");
@@ -1116,7 +1124,7 @@ test("JOURNAL TRAP: history wins over the journal — entry removed via the hist
     activeWork: { "issue:125": issueEntry(125, { status: "executing", pipelineStep: "EXECUTE" }) },
     history: { recentIssues: [{ number: 125, title: "Issue 125", completedAt: "2026-01-02T00:00:00.000Z" }] },
   });
-  writeJournal(tikiPath, [jline("issue:125", "SHIP")]);
+  writeJournal(tikiPath, [jline("issue:125", "SHIP", { ts: "2026-01-01T12:00:00.000Z" })]);
   const r = reconcile(tikiPath);
   assert.equal("issue:125" in readBack(tikiPath).activeWork, false);
   assert.deepEqual(r.changes, [{ workId: "issue:125", action: "removed" }]); // history path, not journal
@@ -1197,7 +1205,7 @@ test("JOURNAL BOOTSTRAP TRAPs: history membership and an archived plan still blo
     history: { recentIssues: [{ number: 133, title: "Issue 133", completedAt: isoAgo(1) }] },
   });
   writeArchivedPlan(tikiPath, 134);
-  writeJournal(tikiPath, [jline("issue:133", "GET"), jline("issue:134", "GET")]);
+  writeJournal(tikiPath, [jline("issue:133", "GET", { ts: isoAgo(2) }), jline("issue:134", "GET", { ts: isoAgo(2) })]);
   const r = reconcile(tikiPath);
   const aw = readBack(tikiPath).activeWork;
   assert.equal("issue:133" in aw, false); // guard 2: in history
@@ -1241,7 +1249,7 @@ test("JOURNAL PRUNE: shipped-work lines are pruned in the real pass once thresho
     history: { recentIssues: [{ number: 140, title: "Issue 140", completedAt: isoAgo(1) }] },
   });
   const lines = [];
-  for (let i = 0; i < 12; i++) lines.push(jline("issue:140", "EXECUTE"));
+  for (let i = 0; i < 12; i++) lines.push(jline("issue:140", "EXECUTE", { ts: isoAgo(2) }));
   lines.push(jline("issue:141", "GET", { title: "Issue 141" }));
   lines.push(jline("issue:141", "REVIEW"));
   writeJournal(tikiPath, lines);
@@ -1328,7 +1336,7 @@ test("--print report: journal-only bootstrap candidate shows 'would create (jour
   // Above the prune threshold (12 prunable lines) to prove --print never prunes,
   // plus one fresh journal-only bootstrap candidate.
   const lines = [];
-  for (let i = 0; i < 12; i++) lines.push(jline("issue:152", "EXECUTE"));
+  for (let i = 0; i < 12; i++) lines.push(jline("issue:152", "EXECUTE", { ts: isoAgo(2) }));
   lines.push(jline("issue:153", "GET", { title: "Journal-born issue" }));
   writeJournal(tikiPath, lines);
 
@@ -1442,4 +1450,89 @@ test("SHIP-DERIVED: --dry-run computes the heal without writing state or history
   const state = readBack(tikiPath);
   assert.ok("issue:100" in state.activeWork);
   assert.equal(state.history.recentIssues === undefined || state.history.recentIssues.length === 0, true);
+});
+
+// ---------------------------------------------------------------------------
+// #304: re-worked issues. An issue number shipped once and worked on again must
+// not be treated as done because its OLD ship record is still in history.
+// ---------------------------------------------------------------------------
+
+test("#304 REWORK: an entry created AFTER its history record is healed forward, not removed", () => {
+  const tikiPath = makeTiki(
+    {
+      schemaVersion: 1,
+      activeWork: {
+        "issue:304": issueEntry(304, { status: "reviewing", pipelineStep: "REVIEW", createdAt: isoAgo(1) }),
+      },
+      history: { recentIssues: [{ number: 304, title: "Issue 304", completedAt: isoAgo(10) }] },
+    },
+    { 304: makePlan(304, ["executing", "pending"], { audited: true }) }
+  );
+  const r = reconcile(tikiPath);
+  const e = readBack(tikiPath).activeWork["issue:304"];
+  assert.ok(e, "re-worked entry must survive");
+  assert.equal(e.status, "executing");
+  assert.equal(e.pipelineStep, "EXECUTE");
+  assert.deepEqual(r.changes, [{ workId: "issue:304", action: "advanced to EXECUTE" }]);
+});
+
+test("#304 REWORK: an archived plan OLDER than the entry is a previous round, not a ship signal", () => {
+  const tikiPath = makeTiki(
+    {
+      schemaVersion: 1,
+      activeWork: {
+        "issue:305": issueEntry(305, { status: "executing", pipelineStep: "EXECUTE", createdAt: isoAgo(1) }),
+      },
+      history: {},
+    },
+    { 305: makePlan(305, ["executing", "pending"], { audited: true }) }
+  );
+  writeArchivedPlan(tikiPath, 305, makePlan(305, ["completed"], { createdAt: isoAgo(10), updatedAt: isoAgo(10) }));
+  const fetcher = fakeFetcher("OPEN");
+  reconcile(tikiPath, { fetchIssueState: fetcher });
+  assert.ok(readBack(tikiPath).activeWork["issue:305"], "entry must not be ship-derived away");
+});
+
+test("#304 REWORK: a fresh plan for a shipped issue is bootstrapped (plan newer than the ship)", () => {
+  const tikiPath = makeTiki(
+    {
+      schemaVersion: 1,
+      activeWork: {},
+      history: { recentIssues: [{ number: 306, title: "Issue 306", completedAt: isoAgo(10) }] },
+    },
+    { 306: makePlan(306, ["pending"], { audited: true }) }
+  );
+  writeArchivedPlan(tikiPath, 306, makePlan(306, ["completed"], { createdAt: isoAgo(11), updatedAt: isoAgo(11) }));
+  reconcile(tikiPath);
+  const e = readBack(tikiPath).activeWork["issue:306"];
+  assert.ok(e, "round-2 plan must bootstrap an entry");
+  assert.equal(e.pipelineStep, "AUDIT");
+});
+
+test("#304 REWORK: legacy history records without completedAt keep the old rule (removed)", () => {
+  const tikiPath = makeTiki({
+    schemaVersion: 1,
+    activeWork: { "issue:307": issueEntry(307, { status: "executing", pipelineStep: "EXECUTE", createdAt: isoAgo(1) }) },
+    history: { recentIssues: [{ number: 307, title: "Issue 307" }] },
+  });
+  reconcile(tikiPath);
+  assert.equal("issue:307" in readBack(tikiPath).activeWork, false);
+});
+
+test("#304 REWORK: journal lines newer than the ship survive pruning and still bootstrap", () => {
+  const tikiPath = makeTiki({
+    schemaVersion: 1,
+    activeWork: {},
+    history: { recentIssues: [{ number: 308, title: "Issue 308", completedAt: isoAgo(5) }] },
+  });
+  const lines = [];
+  for (let i = 0; i < 12; i++) lines.push(jline("issue:308", "EXECUTE", { ts: isoAgo(6) }));
+  lines.push(jline("issue:308", "GET", { title: "Issue 308 again" })); // round 2, after the ship
+  writeJournal(tikiPath, lines);
+  const r = reconcile(tikiPath);
+  assert.equal(r.journalPruned, 12, "only the round-1 lines are pruned");
+  const kept = readJournalRaw(tikiPath).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].step, "GET");
+  assert.ok(readBack(tikiPath).activeWork["issue:308"], "round-2 journal line bootstraps the entry");
 });

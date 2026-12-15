@@ -35,6 +35,13 @@
  * `archivedButActive` residue), and the mirrored `staleActivePlans` field —
  * active-location plan files whose issue already finished per history (computed
  * in Rust with the activeWork exclusions; the frontend only renders them).
+ *
+ * #303 added `legacyArtifacts`: Tiki v1 command files left in
+ * `.claude/commands/tiki/` (a `warn`: they read state nothing in v2 writes;
+ * reinstalling removes them) and an orphaned `.tiki/state/current.json` (an
+ * `info`). #306 added `workflowFindings`, the summary of
+ * `.tiki/insights/findings.ndjson` (dropped-step / step-rejected). It is an
+ * append-only history, so it is an `info` and the panel lists the newest rows.
  */
 
 /** One release file's consistency check — mirrors Rust `ReleaseCheck`. */
@@ -85,6 +92,55 @@ export interface DiagnosticsReport {
    * by issue. Empty = healthy.
    */
   staleActivePlans: { issue: number; planPath: string; newestTimestamp: string | null }[];
+  /** Tiki v1 leftovers (#303), as computed by Rust `tiki_doctor`. */
+  legacyArtifacts: LegacyArtifacts;
+  /** Summary of `.tiki/insights/findings.ndjson` (#306). */
+  workflowFindings: WorkflowFindings;
+  /**
+   * Runtime state files git still tracks (#307), e.g. `.tiki/state.json`.
+   * Optional on the mirror so older reports (and test fixtures) still type;
+   * the Rust side always sends it (`[]` when healthy).
+   */
+  trackedRuntimeState?: string[];
+}
+
+/** Mirrors Rust `LegacyArtifacts` (and `legacy-files.mjs --json`). */
+export interface LegacyArtifacts {
+  /** Project-relative paths, e.g. `.claude/commands/tiki/whats-next.md`. */
+  legacyCommandFiles: string[];
+  /** Whether `.tiki/state/current.json` exists. */
+  orphanedStateView: boolean;
+}
+
+/** One line of the findings log — mirrors Rust `WorkflowFinding`. */
+export interface WorkflowFinding {
+  ts: string | null;
+  kind: string;
+  command: string | null;
+  workId: string | null;
+  step: string | null;
+  detail: string | null;
+}
+
+/** Mirrors Rust `WorkflowFindings`: totals plus the newest entries, newest first. */
+export interface WorkflowFindings {
+  total: number;
+  byKind: Record<string, number>;
+  recent: WorkflowFinding[];
+}
+
+/**
+ * One display line per recent workflow finding, newest first:
+ * `2026-12-02 step-rejected issue:8 SHIP — illegal`.
+ */
+export function workflowFindingRows(findings: WorkflowFindings): string[] {
+  return findings.recent.map((f) => {
+    const date = f.ts ? f.ts.slice(0, 10) : "—";
+    const where = [f.workId, f.command ? `/tiki:${f.command}` : null, f.step]
+      .filter((x): x is string => !!x)
+      .join(" ");
+    return `${date} ${f.kind}${where ? ` ${where}` : ""}${f.detail ? ` — ${f.detail}` : ""}`;
+  });
 }
 
 /** Severity of a single finding row in the panel. */
@@ -172,6 +228,16 @@ export function diagnosticsSummary(report: DiagnosticsReport): DiagnosticsSummar
     });
   }
 
+  // #307: tracked runtime state is genuine drift — every checkout/merge/pull
+  // overwrites live state with a commit snapshot.
+  const trackedRuntime = report.trackedRuntimeState ?? [];
+  if (trackedRuntime.length > 0) {
+    warnings.push({
+      level: "warn",
+      message: `Runtime state is tracked in git: ${trackedRuntime.join(", ")} — add it to .gitignore and run git rm --cached`,
+    });
+  }
+
   const unresolved = report.unresolvedScriptPaths;
   if (unresolved.length > 0) {
     warnings.push({
@@ -197,6 +263,38 @@ export function diagnosticsSummary(report: DiagnosticsReport): DiagnosticsSummar
     }
   } else {
     passes.push({ level: "pass", message: "Reconciler hook installed" });
+  }
+
+  // #303: v1 command files read .tiki/state/current.json, which nothing in v2
+  // writes, so they show frozen state. Reinstalling removes them.
+  const legacyFiles = report.legacyArtifacts.legacyCommandFiles;
+  if (legacyFiles.length > 0) {
+    warnings.push({
+      level: "warn",
+      message: `${legacyFiles.length} legacy Tiki v1 command file(s) in .claude/commands/tiki/: ${legacyFiles
+        .map((p) => p.split("/").pop())
+        .join(", ")} — update the framework from the project card to remove them`,
+    });
+  }
+  if (report.legacyArtifacts.orphanedStateView) {
+    infos.push({
+      level: "info",
+      message:
+        "Orphaned Tiki v1 file .tiki/state/current.json: nothing in v2 reads or writes it; delete it once no v1 commands remain",
+    });
+  }
+
+  // #306: the findings log is history, not current drift — info only.
+  const wf = report.workflowFindings;
+  if (wf.total > 0) {
+    const kinds = Object.entries(wf.byKind)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => `${k} ${n}`)
+      .join(", ");
+    infos.push({
+      level: "info",
+      message: `${wf.total} workflow finding(s) logged (${kinds}); newest listed below`,
+    });
   }
 
   // --- Actionable residue (never flips status) ---

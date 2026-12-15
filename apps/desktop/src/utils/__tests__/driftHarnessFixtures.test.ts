@@ -16,6 +16,11 @@ import {
   type KanbanMove,
 } from '../../components/kanban/kanbanMoves';
 import { derivePhaseProgressFromPlan } from '../../components/dependencies/phaseProgress';
+import {
+  collectCompletedIssueNumbers,
+  collectHistoryOnlyIssueNumbers,
+  collectInFlightIssueNumbers,
+} from '../../components/kanban/completedColumn';
 import { isReleaseCompleted } from '../releaseDisplayStatus';
 import { deriveCriteriaChecklist, type ChecklistPlanLike } from '../criteriaVerification';
 import {
@@ -24,6 +29,7 @@ import {
   type ReleaseCheck,
 } from '../diagnosticsSummary';
 import type { TikiReleaseStatus } from '../../stores/tikiReleasesStore';
+import type { CompletedIssue, CompletedRelease } from '../../stores';
 
 /**
  * Drift harness — frontend derivation layer (#302).
@@ -66,6 +72,7 @@ interface ExpectedDisplay {
   pipelineState: DisplayStatus['pipelineState'];
   badge: DisplayStatus['badge'];
   anomaly?: string;
+  anomalyKind?: DisplayStatus['anomalyKind'];
 }
 
 interface ExpectedIssue {
@@ -111,8 +118,8 @@ interface FixtureWork {
 interface FixtureState {
   activeWork?: Record<string, FixtureWork>;
   history?: {
-    recentIssues?: { number: number }[];
-    recentReleases?: { issues?: number[] }[];
+    recentIssues?: CompletedIssue[];
+    recentReleases?: CompletedRelease[];
   };
 }
 
@@ -145,16 +152,19 @@ function loadPlan(tiki: string, issue: number, location: 'active' | 'archive'): 
 
 const FIXTURE_NAMES = readdirSync(FIXTURES).sort();
 
-it('fixture set is complete (all nine canonical workspaces present)', () => {
+it('fixture set is complete (all canonical workspaces present)', () => {
   expect(FIXTURE_NAMES).toEqual(
     [
       'archived-release',
+      'closed-in-flight',
       'drift-dropped-transition',
       'drift-ghost-release',
       'drift-stale-active-def',
       'drift-stale-active-plan',
+      'evidence-criteria',
       'fresh-get',
       'mid-execute',
+      'reworked-shipped-issue',
       'shipped-release-child',
       'shipped-standalone',
     ],
@@ -183,6 +193,16 @@ describe.each(FIXTURE_NAMES)('drift harness fixture: %s', (name: string) => {
         // The column the display derivation picked must actually host the
         // work's status per the board's column<->status map (#280 parity).
         expect(COLUMN_STATUSES[exp.display.column]).toContain(work.status);
+      }
+      // Board-level history exclusion must agree with the derivation (#304):
+      // an issue the derivation puts in an in-flight column is never hidden
+      // because its number is also in history.
+      const hidden = collectHistoryOnlyIssueNumbers(
+        collectCompletedIssueNumbers(state.history?.recentIssues ?? [], state.history?.recentReleases ?? []),
+        collectInFlightIssueNumbers(state.activeWork),
+      );
+      if (exp.display.column !== 'completed') {
+        expect(hidden.has(issueNumber)).toBe(false);
       }
       const from = exp.display.column as ColumnId;
       expect(classifyKanbanMove(from, 'execute')).toBe(exp.kanban.toExecute);
@@ -242,6 +262,8 @@ describe.each(FIXTURE_NAMES)('drift harness fixture: %s', (name: string) => {
       copyInstallDetected: false,
       unverifiedShippedCriteria: d.unverifiedShippedCriteria,
       staleActivePlans: d.staleActivePlans.map((p) => ({ ...p, newestTimestamp: null })),
+      legacyArtifacts: { legacyCommandFiles: [], orphanedStateView: false },
+      workflowFindings: { total: 0, byKind: {}, recent: [] },
     };
     const summary = diagnosticsSummary(report);
     expect(summary.status).toBe(d.summary.status);

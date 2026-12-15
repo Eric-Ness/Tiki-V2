@@ -5,6 +5,7 @@ import { useTerminalStore, useProjectsStore, useReleaseDialogStore, useTikiRelea
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { isReleaseCompleted } from "../../utils/releaseDisplayStatus";
 import "./DetailPanel.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 interface TikiReleaseDetailProps {
   release: TikiRelease;
@@ -81,7 +82,7 @@ export function TikiReleaseDetail({ release }: TikiReleaseDetailProps) {
       return;
     }
     let cancelled = false;
-    const tikiPath = projectPath ? `${projectPath}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(projectPath);
 
     invoke<string | null>("read_release_changelog", { version: release.version, tikiPath })
       .then((body) => { if (!cancelled) setChangelog(body ?? null); })
@@ -129,7 +130,7 @@ export function TikiReleaseDetail({ release }: TikiReleaseDetailProps) {
     if (!confirmed) return;
 
     try {
-      const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+      const tikiPath = tikiPathFor(activeProject);
       await invoke("delete_tiki_release", { version: release.version, tikiPath });
       deleteRelease(release.version);
       clearSelection();

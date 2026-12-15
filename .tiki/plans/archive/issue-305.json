@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 305,
+    "title": "Failure/pause paths and transition table gaps",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/305"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "The new edges hold in all three transition implementations",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C packages/shared exec vitest run src/__tests__/transitions-parity.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:52:32.166Z",
+        "command": "pnpm -C packages/shared exec vitest run src/__tests__/transitions-parity.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 10085,
+        "outputHash": "sha256:dc58e0314223be7edb3c68ba28b216257e3fef17da6b2a9faa23f0922e481539",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/packages/shared\n\n\n Test Files  1 passed (1)\n      Tests  35 passed (35)\n   Start at  09:52:29\n   Duration  1.86s (transform 382ms, setup 0ms, import 517ms, tests 42ms, environment 0ms)",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:52:32.166Z"
+    },
+    {
+      "id": "SC2",
+      "description": "Every command failure branch records fail/pause and every shim block has a stop rule",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test packages/framework/__tests__/command-transition-coverage.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:52:36.855Z",
+        "command": "node --test packages/framework/__tests__/command-transition-coverage.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 4685,
+        "outputHash": "sha256:d9e2ed18d733813e00041f11f2049839b7d82240e38cb4aada35c00f7f3b3dfe",
+        "tail": "ok 9 - release.md teardown appends child issues to history (append-history issue)\n  ---\n  duration_ms: 4.6561\n  type: 'test'\n  ...\n# Subtest: no command file keeps an acknowledged direct-JSON-write escape hatch (issue \\#275)\nok 10 - no command file keeps an acknowledged direct-JSON-write escape hatch (issue \\#275)\n  ---\n  duration_ms: 11.3767\n  type: 'test'\n  ...\n1..10\n# tests 10\n# suites 0\n# pass 10\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1324.5222",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:52:36.855Z"
+    },
+    {
+      "id": "SC3",
+      "description": "A SHIP test failure ends at paused+SHIP and a later ship completes",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test --test-name-pattern=\"#305\" packages/framework/__tests__/step-boundary.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:52:55.946Z",
+        "command": "node --test --test-name-pattern=\"#305\" packages/framework/__tests__/step-boundary.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 19084,
+        "outputHash": "sha256:0edae6747959531f461787c395105a711a46b3e0668974b9b316e3fe780afa67",
+        "tail": "ok 4 - \\#305: completed reopens only with --reopen\n  ---\n  duration_ms: 2289.7907\n  type: 'test'\n  ...\n# Subtest: \\#305: applyTransition validates step against status\nok 5 - \\#305: applyTransition validates step against status\n  ---\n  duration_ms: 508.2844\n  type: 'test'\n  ...\n1..5\n# tests 5\n# suites 0\n# pass 5\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 17511.4289",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:52:55.946Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits e315779, 6a24237.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ],
+    "SC2": [
+      1,
+      2
+    ],
+    "SC3": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:10.488Z"
+}

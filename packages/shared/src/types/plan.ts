@@ -17,6 +17,50 @@ export type CriteriaCategory =
 /** Success criterion ID pattern: SC1, SC2, etc. */
 export type CriterionId = `SC${number}`;
 
+/**
+ * How a criterion is proven (#314). auto: by running its check. manual: by a
+ * human mark (`plan.mjs verify-manual`). A criterion without `kind` predates
+ * #314 and is treated as manual.
+ */
+export type CriterionKind =
+  | 'auto'
+  | 'manual';
+
+/** Executable check for an auto criterion */
+export interface CriterionCheck {
+  /** Shell command, run from the repository root (plan-authored) */
+  command: string;
+  /** A /regex/flags literal, or else a plain substring, matched against stdout+stderr */
+  expect: string;
+  /** Per-check timeout (default workflow.verification.checkTimeoutSeconds, 120) */
+  timeoutSeconds?: number;
+}
+
+/** Stored proof for a criterion: a check run or a manual mark */
+export interface CriterionEvidence {
+  method: 'check' | 'manual';
+  /** check: exit 0 and expect matched; manual: confirmed */
+  passed: boolean;
+  /** When the evidence was recorded */
+  ts: Timestamp;
+  /** The command that ran */
+  command?: string;
+  exitCode?: number;
+  matched?: boolean;
+  timedOut?: boolean;
+  durationMs?: number;
+  /** `sha256:<hex>` of the combined output */
+  outputHash?: string;
+  /** Last lines of the combined output */
+  tail?: string;
+  /** git HEAD when the check ran */
+  commit?: string;
+  /** manual: who confirmed it */
+  by?: string;
+  /** manual: what was checked */
+  note?: string;
+}
+
 /** A single success criterion that must be met */
 export interface SuccessCriterion {
   /** Unique identifier (e.g., 'SC1', 'SC2') */
@@ -25,10 +69,25 @@ export interface SuccessCriterion {
   category?: CriteriaCategory;
   /** What needs to be true */
   description: string;
-  /** Whether this criterion has been verified as met */
+  /** Whether this criterion has been verified as met (set only from evidence, #314) */
   verified?: boolean;
   /** When this criterion was verified */
   verifiedAt?: Timestamp;
+  /** auto | manual; absent = legacy (treated as manual) */
+  kind?: CriterionKind;
+  /** Executable check (required for auto criteria) */
+  check?: CriterionCheck;
+  /** Latest proof: a `verify-criteria --run` result or a manual mark */
+  evidence?: CriterionEvidence;
+  /** The check run by `plan.mjs red-check` before implementation */
+  redEvidence?: CriterionEvidence;
+}
+
+/** One explicit unlock of a locked test file (`plan.mjs unlock`) */
+export interface UnlockRecord {
+  file: string;
+  reason: string;
+  at: Timestamp;
 }
 
 /** Error details for a failed phase */
@@ -63,6 +122,8 @@ export interface Phase {
   summary?: string;
   /** Error details if phase failed */
   error?: PhaseError;
+  /** The "phase 0" convention: this phase only writes failing checks; its files get locked */
+  testFirst?: boolean;
 }
 
 /** GitHub issue metadata for a plan */
@@ -115,6 +176,12 @@ export interface TikiPlan {
   research?: string[];
   /** Additional planning notes or context */
   notes?: string;
+  /** Test files locked against Edit/Write while the issue is at EXECUTE (#314) */
+  lockedFiles?: string[];
+  /** Audit trail of unlocked test files */
+  unlocks?: UnlockRecord[];
+  /** Warnings from the last red-check run */
+  tddWarnings?: string[];
 }
 
 // =============================================================================
@@ -210,52 +277,54 @@ export function getPlanPath(issueNumber: number): string {
   return `.tiki/plans/issue-${issueNumber}.json`;
 }
 
+/** 'auto' | 'manual' | 'legacy' (no kind: a pre-#314 criterion, treated as manual). */
+export function criterionKind(criterion: SuccessCriterion): CriterionKind | 'legacy' {
+  if (criterion.kind === 'auto' || criterion.kind === 'manual') return criterion.kind;
+  return 'legacy';
+}
+
 /**
- * Derive the verification state of each success criterion from phase completion.
+ * Does this criterion's stored evidence prove it? (#314) Auto: a passing
+ * `check` run of the current command that is newer than any red evidence.
+ * Manual and legacy: an explicit manual mark. Mirrors `evidenceProves` in
+ * packages/framework/scripts/state.mjs.
+ */
+export function evidenceProves(criterion: SuccessCriterion): boolean {
+  const ev = criterion.evidence;
+  if (!ev || ev.passed !== true) return false;
+  if (criterionKind(criterion) === 'auto') {
+    if (ev.method !== 'check') return false;
+    if (criterion.check && typeof ev.command === 'string' && ev.command !== criterion.check.command) {
+      return false;
+    }
+    const red = criterion.redEvidence;
+    if (red && !(Date.parse(ev.ts) > Date.parse(red.ts))) return false;
+    return true;
+  }
+  return ev.method === 'manual';
+}
+
+/**
+ * Derive the verification state of each success criterion from STORED
+ * EVIDENCE (#314). This is the rule `plan.mjs verify-criteria` applies.
  *
- * Pure: does not mutate the input plan. Returns a fresh array of success
- * criteria, each marked `verified: true` (with an ISO `verifiedAt` timestamp)
- * iff EVERY phase listed for that criterion in `plan.coverageMatrix` has
- * `status === 'completed'`. A criterion with no coverageMatrix entry (or an
- * empty one) stays unverified.
- *
- * Phase status lives on `plan.phases[].status`, keyed by `phase.number`.
+ * Pure: does not mutate the input plan. A criterion is `verified: true` (with
+ * `verifiedAt` = the evidence timestamp) iff `evidenceProves` holds; phase
+ * completion no longer verifies anything. Every other criterion gets
+ * `verified: false` and no `verifiedAt`.
  */
 export function deriveCriteriaVerification(plan: TikiPlan): SuccessCriterion[] {
   const criteria = plan.successCriteria ?? [];
-  const coverage = plan.coverageMatrix ?? {};
-  const now = new Date().toISOString();
-
-  // Map phase number -> status for O(1) lookups.
-  const statusByNumber = new Map<number, PhaseStatus>();
-  for (const phase of plan.phases) {
-    statusByNumber.set(phase.number, phase.status);
-  }
-
   return criteria.map((criterion) => {
-    const coveringPhases = coverage[criterion.id] ?? [];
-    const verified =
-      coveringPhases.length > 0 &&
-      coveringPhases.every(
-        (phaseNumber) => statusByNumber.get(phaseNumber) === 'completed'
-      );
-
-    if (verified) {
-      return {
-        ...criterion,
-        verified: true,
-        // Preserve an existing timestamp if the criterion was already verified.
-        verifiedAt: criterion.verifiedAt ?? now,
-      };
+    if (evidenceProves(criterion) && criterion.evidence) {
+      return { ...criterion, verified: true, verifiedAt: criterion.evidence.ts };
     }
-
-    // Not verified: strip any stale verified/verifiedAt fields.
     const { verified: _verified, verifiedAt: _verifiedAt, ...rest } = criterion;
     return { ...rest, verified: false };
   });
 }
 
-/** Count how many success criteria are verified (by phase completion). */
+/** Count how many success criteria are verified (by stored evidence). */
 export function criteriaProgress(plan: TikiPlan): {
   verified: number;
   total: number;

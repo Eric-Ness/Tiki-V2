@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "issue": { "number": 42, "title": "Add drift harness widget" },
+  "createdAt": "2026-03-02T10:00:00.000Z",
+  "updatedAt": "2026-03-02T11:00:00.000Z",
+  "phases": [
+    {
+      "number": 1,
+      "title": "Fix the widget refresh regression",
+      "status": "executing",
+      "content": "Re-fetch widget data when the sidebar remounts.",
+      "startedAt": "2026-03-02T10:30:00.000Z"
+    },
+    {
+      "number": 2,
+      "title": "Add a regression test",
+      "status": "pending",
+      "content": "Cover the remount path."
+    }
+  ],
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Widget data refreshes after the sidebar remounts",
+      "category": "functional",
+      "verified": false
+    }
+  ],
+  "coverageMatrix": { "SC1": [1, 2] }
+}

@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 311,
+    "title": "Desktop writes and field drift",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/311"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Desktop writes are locked, table-checked and keep every field",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml work_action",
+        "expect": "/test result: ok\\. [1-9]\\d* passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:55:36.139Z",
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml work_action",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 8187,
+        "outputHash": "sha256:011d94a5ee1a2e8e250093c607cb5583793a4c817d281b895f5baf5bfb23ebb3",
+        "tail": "test commands::work_action_tests::releases_cannot_be_paused_or_reset ... ok\ntest commands::work_action_tests::all_fields_fixture_round_trips_through_the_structs ... ok\ntest commands::work_action_tests::remove_writes_a_tombstone ... ok\ntest commands::work_action_tests::tombstones_dedupe_by_work_id_and_expire ... ok\ntest commands::work_action_tests::pause_from_completed_is_refused ... ok\ntest commands::work_action_tests::every_field_survives_a_desktop_pause ... ok\n\ntest result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 0.05s\n\n     Running unittests src\\main.rs (apps\\desktop\\src-tauri\\target\\debug\\deps\\tiki_desktop-2d000e60f71423ce.exe)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n     Running tests\\state_format_compat.rs (apps\\desktop\\src-tauri\\target\\debug\\deps\\state_format_compat-92867cf931940120.exe)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:55:36.139Z"
+    },
+    {
+      "id": "SC2",
+      "description": "Struct fields match the schema",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C packages/shared exec vitest run src/__tests__/schema-rust-struct-parity.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:55:49.272Z",
+        "command": "pnpm -C packages/shared exec vitest run src/__tests__/schema-rust-struct-parity.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 13127,
+        "outputHash": "sha256:134d5f40496f0fa5d1fc8e770ca9dc439dd7f766aa99e4028a63d17a1a52c91f",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/packages/shared\n\n\n Test Files  1 passed (1)\n      Tests  19 passed (19)\n   Start at  09:55:47\n   Duration  1.32s (transform 246ms, setup 0ms, import 332ms, tests 43ms, environment 0ms)",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:55:49.272Z"
+    },
+    {
+      "id": "SC3",
+      "description": "Tombstones, unique temp names and EPERM retry",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test packages/framework/__tests__/write-safety.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:55:51.478Z",
+        "command": "node --test packages/framework/__tests__/write-safety.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 2206,
+        "outputHash": "sha256:b309cc2a48dab7bc0bdf9c7a01ce8402438c21ce345bc27f1075a3718ea10eaf",
+        "tail": "ok 12 - newer evidence (re-work after the removal) still bootstraps\n  ---\n  duration_ms: 23.658\n  type: 'test'\n  ...\n# Subtest: end to end: state.mjs remove, then a reconcile pass, keeps the entry gone\nok 13 - end to end: state.mjs remove, then a reconcile pass, keeps the entry gone\n  ---\n  duration_ms: 259.4789\n  type: 'test'\n  ...\n1..13\n# tests 13\n# suites 0\n# pass 13\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1473.0558",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:55:51.478Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits 1fb1eef, 9aa61b9.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ],
+    "SC2": [
+      1,
+      2
+    ],
+    "SC3": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:28.900Z"
+}

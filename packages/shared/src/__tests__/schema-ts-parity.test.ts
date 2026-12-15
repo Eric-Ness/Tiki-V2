@@ -20,6 +20,8 @@
  *   PipelineStep     state.schema.json  $defs.pipelineStep.enum
  *   (plan)PhaseStatus plan.schema.json  $defs.phaseStatus.enum  (must equal state's)
  *   CriteriaCategory plan.schema.json   $defs.criteriaCategory.enum
+ *   CriterionKind    plan.schema.json   $defs.criterionKind.enum  (#314)
+ *   TddMode          config.schema.json $defs.verificationConfig.properties.tdd.enum  (#314)
  *   AutoHealCategory config.schema.json $defs.autoHealConfig.properties.categories.items.enum  (INLINE)
  */
 
@@ -42,6 +44,8 @@ const SCHEMA_ENUMS = {
   PhaseStatus: schemaEnumAt(stateSchema, '$defs.phaseStatus.enum'),
   PipelineStep: schemaEnumAt(stateSchema, '$defs.pipelineStep.enum'),
   CriteriaCategory: schemaEnumAt(planSchema, '$defs.criteriaCategory.enum'),
+  CriterionKind: schemaEnumAt(planSchema, '$defs.criterionKind.enum'),
+  TddMode: schemaEnumAt(configSchema, '$defs.verificationConfig.properties.tdd.enum'),
   AutoHealCategory: schemaEnumAt(
     configSchema,
     '$defs.autoHealConfig.properties.categories.items.enum'
@@ -92,6 +96,8 @@ const TS_UNIONS = {
   PhaseStatus: parseTsUnion('packages/shared/src/types/state.ts', 'PhaseStatus'),
   PipelineStep: parseTsUnion('packages/shared/src/types/state.ts', 'PipelineStep'),
   CriteriaCategory: parseTsUnion('packages/shared/src/types/plan.ts', 'CriteriaCategory'),
+  CriterionKind: parseTsUnion('packages/shared/src/types/plan.ts', 'CriterionKind'),
+  TddMode: parseTsUnion('packages/shared/src/types/config.ts', 'TddMode'),
   AutoHealCategory: parseTsUnion('packages/shared/src/types/config.ts', 'AutoHealCategory'),
 } as const;
 
@@ -116,6 +122,8 @@ const SCHEMA_SOURCE: Record<EnumName, string> = {
   PhaseStatus: 'state.schema.json $defs.phaseStatus.enum',
   PipelineStep: 'state.schema.json $defs.pipelineStep.enum',
   CriteriaCategory: 'plan.schema.json $defs.criteriaCategory.enum',
+  CriterionKind: 'plan.schema.json $defs.criterionKind.enum',
+  TddMode: 'config.schema.json $defs.verificationConfig.properties.tdd.enum',
   AutoHealCategory:
     'config.schema.json $defs.autoHealConfig.properties.categories.items.enum',
 };

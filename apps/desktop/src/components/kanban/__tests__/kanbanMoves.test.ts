@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { VALID_TRANSITIONS } from '@tiki/shared';
+import { VALID_TRANSITIONS, canTransition } from '@tiki/shared';
 import type { WorkStatus } from '@tiki/shared';
 import {
   COLUMN_STATUSES,
@@ -12,19 +12,18 @@ const COLUMNS: ColumnId[] = ['open', 'review', 'plan', 'execute', 'shipping', 'c
 
 /**
  * True iff SOME status in column `a` can canonically transition to SOME status
- * in column `b`, per the canonical VALID_TRANSITIONS table (whose values are
- * ReadonlySet<WorkStatus>). Returns false ("exempt") when either column has no
- * statuses — `open` is a UI-only untracked column with no work status.
+ * in column `b`, per the canonical table via `canTransition` (no reopen flag:
+ * the board never reopens finished work, so `completed` stays terminal here).
+ * Returns false ("exempt") when either column has no statuses — `open` is a
+ * UI-only untracked column with no work status.
  */
 function columnMoveIsCanonical(a: ColumnId, b: ColumnId): boolean {
   const fromStatuses = COLUMN_STATUSES[a];
   const toStatuses = COLUMN_STATUSES[b];
   if (fromStatuses.length === 0 || toStatuses.length === 0) return false;
   for (const sA of fromStatuses) {
-    const allowed = VALID_TRANSITIONS[sA];
-    if (!allowed) continue;
     for (const sB of toStatuses) {
-      if (allowed.has(sB)) return true;
+      if (sA !== sB && canTransition(sA, sB)) return true;
     }
   }
   return false;
@@ -137,17 +136,18 @@ describe('parity: board dispatches are canonically legal (or the open start-work
 });
 
 describe('drift-proof: parity check catches a canonically-forbidden dispatch', () => {
-  it('executing cannot canonically go to planning (raw transition table)', () => {
-    // `executing`'s legal targets are shipping/paused/failed/completed — never
-    // planning. So a board that tried to dispatch an executing->planning status
-    // move would be caught at the raw-transition level.
-    const executingTargets = VALID_TRANSITIONS['executing' as WorkStatus];
-    expect(executingTargets.has('planning')).toBe(false);
+  it('shipping cannot canonically go to planning (raw transition table)', () => {
+    // `shipping`'s legal targets are completed/paused/failed — never planning
+    // (#305 added re-plan back-edges from executing/planning only). So a board
+    // that tried to dispatch a shipping->planning status move would be caught
+    // at the raw-transition level.
+    const shippingTargets = VALID_TRANSITIONS['shipping' as WorkStatus];
+    expect(shippingTargets.has('planning')).toBe(false);
   });
 
   it('shipping -> plan is NOT column-canonical (backward move the parity check rejects)', () => {
     // Proves columnMoveIsCanonical would reject a board that tried to dispatch a
-    // backward status move. `shipping`'s only legal targets are completed/failed
+    // backward status move. `shipping`'s only legal targets are completed/paused/failed
     // — never planning — and the shipping column holds only the `shipping`
     // status, so there is no member-status escape hatch.
     expect(columnMoveIsCanonical('shipping', 'plan')).toBe(false);
@@ -166,7 +166,7 @@ describe('drift-proof: parity check catches a canonically-forbidden dispatch', (
     expect(columnMoveIsCanonical('execute', 'plan')).toBe(true);
   });
 
-  it('completed -> anything is never canonical (terminal status)', () => {
+  it('completed -> anything is never canonical without an explicit reopen (#305)', () => {
     for (const target of COLUMNS) {
       if (target === 'completed') continue;
       expect(columnMoveIsCanonical('completed', target)).toBe(false);

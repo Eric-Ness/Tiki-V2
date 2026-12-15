@@ -1,12 +1,12 @@
 import { useMemo } from 'react';
-import { deriveCriteriaChecklist } from '../../utils/criteriaVerification';
+import { deriveCriteriaChecklist, type PlanCriterionLike } from '../../utils/criteriaVerification';
 import { CriteriaChecklistView } from '../detail/SuccessCriteriaChecklist';
 import './GraphNodePanel.css';
 
 /** Plan subset the panel needs — matches the `planByIssue` entries returned by
  *  useDependencyGraph (#257 Phase 1). Any field may be absent. */
 interface GraphNodePanelPlan {
-  successCriteria?: { id: string; description: string; category?: string }[];
+  successCriteria?: PlanCriterionLike[];
   coverageMatrix?: Record<string, number[]>;
   phases?: { number: number; status: string }[];
 }
@@ -36,6 +36,10 @@ export function GraphNodePanel({ issueNumber, title, plan, onClose }: GraphNodeP
               successCriteria: (plan.successCriteria ?? []).map((c) => ({
                 id: c.id,
                 description: c.description,
+                kind: c.kind,
+                check: c.check,
+                evidence: c.evidence,
+                redEvidence: c.redEvidence,
               })),
               phases: (plan.phases ?? []).map((p) => ({
                 number: p.number,

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "activeWork": {
+    "issue:43": {
+      "type": "issue",
+      "issue": { "number": 43, "title": "Prove the widget with executable checks" },
+      "status": "executing",
+      "pipelineStep": "EXECUTE",
+      "phase": { "current": 4, "total": 4, "status": "executing" },
+      "createdAt": "2026-01-11T10:00:00.000Z",
+      "lastActivity": "2026-01-11T12:45:00.000Z"
+    }
+  },
+  "history": {}
+}

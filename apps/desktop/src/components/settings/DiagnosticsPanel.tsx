@@ -3,10 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { useProjectsStore } from "../../stores";
 import {
   diagnosticsSummary,
+  workflowFindingRows,
   type DiagnosticsReport,
   type DiagnosticsSummary,
 } from "../../utils/diagnosticsSummary";
 import "./DiagnosticsPanel.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 /**
  * Settings → Diagnostics panel. Calls the read-only `tiki_doctor` command and
@@ -22,6 +24,9 @@ import "./DiagnosticsPanel.css";
  *   active `releases/` location.
  * - #301 `archive_stale_plans` — archive active plans of finished issues (the
  *   doctor's `staleActivePlans` list, also rendered below the findings).
+ *
+ * #306: the newest entries of `.tiki/insights/findings.ndjson` (dropped-step /
+ * step-rejected) are listed under "Workflow findings".
  */
 
 /** Fix actions the panel can run, keyed by the finding's `action` value. */
@@ -50,7 +55,7 @@ type FixAction = keyof typeof FIX_COMMANDS;
 
 export function DiagnosticsPanel() {
   const activeProject = useProjectsStore((s) => s.getActiveProject());
-  const tikiPath = activeProject ? `${activeProject.path}/.tiki` : undefined;
+  const tikiPath = tikiPathFor(activeProject);
 
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -143,7 +148,8 @@ export function DiagnosticsPanel() {
 
       <p className="settings-hint">
         Read-only health check of <code>.tiki/</code> — release drift, state
-        validity, and reconciler-hook presence.
+        validity, reconciler-hook presence, Tiki v1 leftovers and the workflow
+        findings log.
       </p>
 
       {!activeProject ? (
@@ -196,6 +202,24 @@ export function DiagnosticsPanel() {
                       #{p.issue} — {p.planPath}
                       {p.newestTimestamp ? ` (last touched ${p.newestTimestamp})` : ""}
                     </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {report.workflowFindings.recent.length > 0 && (
+            <div className="diagnostics-workflow-findings">
+              <h4 className="settings-hint">
+                Workflow findings (newest {report.workflowFindings.recent.length} of{" "}
+                {report.workflowFindings.total})
+              </h4>
+              <ul className="diagnostics-findings">
+                {workflowFindingRows(report.workflowFindings).map((row, i) => (
+                  <li key={`${i}:${row}`} className="diagnostics-finding diagnostics-info">
+                    <span className="diagnostics-icon" aria-hidden="true">
+                      ℹ️
+                    </span>
+                    <span>{row}</span>
                   </li>
                 ))}
               </ul>

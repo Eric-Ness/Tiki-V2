@@ -13,6 +13,7 @@ Validate a plan before execution to catch issues early. This step checks for com
   <step>Load the plan from `.tiki/plans/issue-{number}.json`</step>
   <step>Run all audit checks from the checklist below</step>
   <step>Run the algorithmic checks in `<algorithmic-checks>` (coverage matrix + dependency cycle detection). These are deterministic checks that produce specific FAIL diagnostics, not subjective judgments.</step>
+  <step>Run the executable-criteria check script (`<executable-criteria-check>`). Its errors are FAILs.</step>
   <step>Report any warnings or failures</step>
   <step>If all checks pass, mark the plan as ready for execution</step>
   <step>If checks fail, offer options to fix or proceed anyway</step>
@@ -34,6 +35,9 @@ Validate a plan before execution to catch issues early. This step checks for com
 - [ ] Phase count is reasonable for complexity (not too many, not too few)
 - [ ] Phase titles are descriptive and distinct
 - [ ] Verification criteria are specific and testable
+- [ ] Every `auto` success criterion has an executable `check` *(enforced by `<executable-criteria-check>`, a script)*
+- [ ] Checks are narrow and would FAIL on today's code (not `true`, not a whole suite that already passes)
+- [ ] When any criterion is `auto`, phase 1 is the test-first phase (`testFirst: true`) and lists only test files
 - [ ] Early phases don't depend on later phases
 
 **Risk Checks:**
@@ -88,6 +92,18 @@ Additional dependency sanity checks performed during the same pass:
 If any phase has no `dependencies` field, treat it as an empty list (no deps).
 </algorithmic-checks>
 
+<executable-criteria-check>
+### Executable criteria (#314) — a script, not a judgment
+
+```bash
+node .claude/tiki/scripts/plan.mjs audit-check {number}
+```
+
+**Stop rule:** if this exits non-zero, the verdict is FAIL: list its `errors` (an `auto` criterion with no `check`, an empty command or expect, an `expect` regex that does not compile, an unknown `kind`) in the report and do NOT run the AUDIT `--outcome ok` call. The step call refuses such a plan anyway.
+
+It prints JSON with `auto` and `manual` criterion ids and `warnings`. Report each warning as WARN: a criterion without `kind` is a legacy (pre-#314) criterion treated as manual. Also WARN when more than half the criteria are `manual`, unless the plan's `notes` say why.
+</executable-criteria-check>
+
 <output>
 ## Audit: Issue #{number}
 
@@ -119,6 +135,8 @@ If any phase has no `dependencies` field, treat it as an empty list (no deps).
 | Phase count | {PASS/WARN} | {details} |
 | Titles clear | {PASS/WARN} | {details} |
 | Verification testable | {PASS/WARN} | {details} |
+| Executable criteria | {PASS/WARN/FAIL} | {audit-check errors and warnings} |
+| Test-first phase | {PASS/WARN/N/A} | {phase 1 testFirst + its files} |
 
 #### Risks
 | Check | Status | Notes |
@@ -137,33 +155,39 @@ If any phase has no `dependencies` field, treat it as an empty list (no deps).
 </output>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before auditing and before any transition below.** The journal is the drop-proof record: even if the verdict transition is dropped, the reconciler advances the entry to AUDIT from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before auditing.** `state.mjs step` is the single state boundary for AUDIT: it appends the intent journal line and moves the `issue:{number}` entry to `planning` / `AUDIT` in one locked write, then prints a `TIKI-STATE:` line. Emit it unconditionally regardless of how this command was invoked.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step AUDIT
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT
 ```
 
-**REQUIRED — run the matching transition as the first thing after you reach a verdict, unconditionally** (regardless of how this command was invoked). Set `pipelineStep: "AUDIT"`. PASS → `status: "executing"`; WARN/FAIL → keep `planning`. Re-running is a safe no-op.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
-**On PASS, ALSO write the AUDIT artifact to the plan file** (before or after the transition). AUDIT produces no other durable on-disk signal — `coverageMatrix` is written by PLAN — so without this, the state reconciler cannot tell AUDIT from PLAN when the transition above is dropped:
+**REQUIRED — record the verdict as soon as you reach it.** Status stays `planning` for every verdict (the step/status table forbids `executing` + `AUDIT`; EXECUTE moves it on).
+
+- **PASS:** `--outcome ok` also writes the durable AUDIT artifact (`audited: true` + `auditedAt`) to `.tiki/plans/issue-{number}.json` in the same call, so the reconciler can tell AUDIT from PLAN even if later steps are dropped. It is rejected if the plan file is missing, and also when an `auto` success criterion has no usable check (the same rule as `plan.mjs audit-check`, #314).
+- **WARN or FAIL:** do NOT mark audited. The start call above already recorded `planning` / `AUDIT`; nothing more to write.
 
 ```bash
-# PASS — record the verdict AND the durable artifact:
-node .claude/tiki/scripts/plan.mjs audited {number}
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status executing --to-step AUDIT
-# WARN or FAIL — do NOT mark audited; keep planning:
-node .claude/tiki/scripts/state.mjs transition issue:{number} --to-status planning --to-step AUDIT
+# PASS only:
+node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT --outcome ok
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:audit 42
     ```
   </error>
   <error type="no-plan">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} AUDIT --outcome pause --reason "no plan file"
+    ```
+
     No plan found for issue #{number}. Please create a plan first:
     ```
     /tiki:plan {number}

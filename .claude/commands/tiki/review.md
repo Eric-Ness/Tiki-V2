@@ -68,6 +68,13 @@ For each requirement, derive a testable criterion:
 - Documentation: "{Feature} is documented in {location}"
 
 Prefix each with an ID: SC1, SC2, SC3, etc.
+
+**Make criteria executable (#314).** A criterion is graded by a check, not by the agent that did the work. For each one decide its `kind`:
+
+- `auto` (the default; prefer it): a shell command whose output proves the criterion. Propose `check: { command, expect }`. The check passes when `command` exits 0 AND its combined stdout+stderr contains `expect` (a plain substring, or a `/regex/flags` literal). Name the test that WILL prove it, even if it does not exist yet: it must FAIL on today's code (the red check runs before implementation) and pass once the issue is done. Good checks are narrow: `pnpm -C apps/desktop vitest run releaseBadge` expecting `/1 passed/`, a `node --test` file expecting `# fail 0`, or a `grep -c` that must print `0` for a bug class. Avoid checks that pass on any tree (`true`, a whole suite that already passes, a bare build).
+- `manual`: only when no script can decide it (visual layout, wording, a judgment call). Say what a person must look at. SHIP asks the user to confirm it.
+
+Checks run plan-authored shell commands from the repository root, so keep them read-only (tests, greps, builds): never a command that writes, deploys or pushes.
 </success-criteria-extraction>
 
 <output>
@@ -80,11 +87,11 @@ Prefix each with an ID: SC1, SC2, SC3, etc.
 {Bulleted list of what must be built or changed}
 
 ### Success Criteria
-| ID | Category | Criterion |
-|----|----------|-----------|
-| SC1 | {category} | {What needs to be true} |
-| SC2 | {category} | {What needs to be true} |
-| ... | ... | ... |
+| ID | Category | Criterion | Kind | Check (auto) |
+|----|----------|-----------|------|--------------|
+| SC1 | {category} | {What needs to be true} | auto | `{command}` expects `{expect}` |
+| SC2 | {category} | {What needs to be true} | manual | {what a person checks} |
+| ... | ... | ... | ... | ... |
 
 ### Technical Scope
 **Files likely affected:**
@@ -137,28 +144,31 @@ Rules:
 </research-capture>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before the transition below and before analyzing anything.** This is the drop-proof record: even if the transition below is dropped, the reconciler advances the entry to REVIEW from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before analyzing anything.** `state.mjs step` is the single state boundary for REVIEW: it appends the intent journal line and moves the `issue:{number}` entry to `reviewing` / `REVIEW` (creating it if missing, preserving `parentRelease`) in one locked write, then prints a `TIKI-STATE:` line. Do NOT defer it to the end of the step or make it conditional on how this command was invoked. Re-reviewing work that is already planning or executing is legal (rework back-edge, #305); re-running is a safe no-op.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step REVIEW
+node .claude/tiki/scripts/state.mjs step issue:{number} REVIEW --title "{title}"
 ```
 
-**REQUIRED — run this next, before analyzing the issue.** Record the `pending → reviewing` transition through the validated shim so the desktop pipeline advances to REVIEW immediately. Do NOT defer it to the end of the step or make it conditional on how this command was invoked — emit it unconditionally as the first action. The shim creates the `issue:{number}` entry if missing, updates status/`pipelineStep`/`lastActivity`, preserves `parentRelease`, and is a safe no-op if the step was already recorded.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+If the review cannot be finished (the issue is too unclear to analyze, or the user stops it), record where it stopped instead of leaving `reviewing` behind:
 
 ```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status reviewing --to-step REVIEW --issue-number {number} --issue-title "{title}"
+node .claude/tiki/scripts/state.mjs step issue:{number} REVIEW --outcome pause --reason "{why}"
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:review 42
     ```
   </error>
-  <error type="not-loaded">
+  <error type="not-loaded" state="none">
     Issue #{number} not found in Tiki state. Fetching it first...
     (Then proceed to fetch and review)
   </error>

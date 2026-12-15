@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 312,
+    "title": "Release lifecycle",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/312"
+  },
+  "createdAt": "2026-12-15T14:51:18.192Z",
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Release defs are script-owned and release progress is derived from children",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "node --test packages/framework/__tests__/release-lifecycle.test.mjs",
+        "expect": "/# pass [1-9]\\d*[\\s\\S]*# fail 0/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:56:08.735Z",
+        "command": "node --test packages/framework/__tests__/release-lifecycle.test.mjs",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 15888,
+        "outputHash": "sha256:e3de33bfd34f8e268d639d1fbbfebc74fc2c1785fe7a0b0f29aa33a99243e163",
+        "tail": "ok 7 - release progress: a pending release with one child started derives EXECUTE; no child started derives nothing (\\#312)\n  ---\n  duration_ms: 32.9345\n  type: 'test'\n  ...\n# Subtest: --print report mirrors the derived release progress read-only (\\#312)\nok 8 - --print report mirrors the derived release progress read-only (\\#312)\n  ---\n  duration_ms: 24.9597\n  type: 'test'\n  ...\n1..8\n# tests 8\n# suites 0\n# pass 8\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 14667.117",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:56:08.735Z"
+    },
+    {
+      "id": "SC2",
+      "description": "The desktop runs doctor checks on project load",
+      "category": "testing",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/loadTimeDoctor.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      },
+      "verified": true,
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-15T14:56:26.044Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/loadTimeDoctor.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 17303,
+        "outputHash": "sha256:b9edc23f98ba2eba494fcdc1f75cad57ecd219c9b4ab9d9a62c271b40f558be2",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  1 passed (1)\n      Tests  8 passed (8)\n   Start at  09:56:23\n   Duration  2.00s (transform 468ms, setup 0ms, import 559ms, tests 39ms, environment 0ms)",
+        "commit": "cfef7546721e5d5f12f444f03d207f0717f7af84"
+      },
+      "verifiedAt": "2026-12-15T14:56:26.044Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Implement in a worktree (parallel agent)",
+      "status": "completed",
+      "content": "Implemented on its own branch by a worktree agent; commits 31e9015.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2"
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Integrate on reliability-v1.1 and re-verify",
+      "status": "completed",
+      "content": "Merged into reliability-v1.1; integrator re-ran every suite in a clean install and fixed cross-branch conflicts.",
+      "addressesCriteria": [
+        "SC1",
+        "SC2"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1,
+      2
+    ],
+    "SC2": [
+      1,
+      2
+    ]
+  },
+  "notes": "Retrospective plan, written after implementation. This issue was built outside /tiki:execute (parallel worktree agents during the Dec 2026 reliability work, epic #315). There was no pre-execution AUDIT; 'audited' here means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run executing the issue's regression tests.",
+  "audited": true,
+  "auditedAt": "2026-12-15T14:59:31.387Z"
+}

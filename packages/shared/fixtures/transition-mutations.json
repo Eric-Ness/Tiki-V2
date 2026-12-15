@@ -108,6 +108,60 @@
         "phase": { "current": 3, "total": 5, "status": "executing" },
         "createdAt": "2026-01-01T00:00:00.000Z"
       }
+    },
+    {
+      "name": "completed->pending with explicit reopen preserves parentRelease (#305)",
+      "workId": "issue:46",
+      "before": {
+        "schemaVersion": 1,
+        "activeWork": {
+          "issue:46": {
+            "type": "issue",
+            "issue": { "number": 46, "title": "Reopened" },
+            "status": "completed",
+            "pipelineStep": "SHIP",
+            "parentRelease": "v1.1.0",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "lastActivity": "2026-01-01T00:00:00.000Z"
+          }
+        }
+      },
+      "transition": { "workId": "issue:46", "toStatus": "pending", "toStep": "GET", "reopen": true },
+      "expectedEntry": {
+        "type": "issue",
+        "issue": { "number": 46, "title": "Reopened" },
+        "status": "pending",
+        "pipelineStep": "GET",
+        "parentRelease": "v1.1.0",
+        "createdAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "shipping->paused keeps SHIP step and phase (#305)",
+      "workId": "issue:47",
+      "before": {
+        "schemaVersion": 1,
+        "activeWork": {
+          "issue:47": {
+            "type": "issue",
+            "issue": { "number": 47, "title": "Paused at ship" },
+            "status": "shipping",
+            "pipelineStep": "SHIP",
+            "phase": { "current": 3, "total": 3, "status": "completed" },
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "lastActivity": "2026-01-01T00:00:00.000Z"
+          }
+        }
+      },
+      "transition": { "workId": "issue:47", "toStatus": "paused", "toStep": "SHIP" },
+      "expectedEntry": {
+        "type": "issue",
+        "issue": { "number": 47, "title": "Paused at ship" },
+        "status": "paused",
+        "pipelineStep": "SHIP",
+        "phase": { "current": 3, "total": 3, "status": "completed" },
+        "createdAt": "2026-01-01T00:00:00.000Z"
+      }
     }
   ]
 }

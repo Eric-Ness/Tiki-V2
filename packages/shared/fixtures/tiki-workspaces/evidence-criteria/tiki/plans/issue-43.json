@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "issue": { "number": 43, "title": "Prove the widget with executable checks" },
+  "createdAt": "2026-01-11T10:30:00.000Z",
+  "phases": [
+    {
+      "number": 1,
+      "title": "Write failing checks",
+      "status": "completed",
+      "testFirst": true,
+      "content": "Write the widget tests that SC1 and SC2 run. No implementation.",
+      "files": ["src/widget/widget.test.ts"],
+      "startedAt": "2026-01-11T11:00:00.000Z",
+      "completedAt": "2026-01-11T11:20:00.000Z",
+      "summary": "Wrote the widget tests; both fail on the base commit."
+    },
+    {
+      "number": 2,
+      "title": "Implement the widget",
+      "status": "completed",
+      "content": "Implement the widget module.",
+      "startedAt": "2026-01-11T11:30:00.000Z",
+      "completedAt": "2026-01-11T12:00:00.000Z",
+      "summary": "Implemented the widget."
+    },
+    {
+      "number": 3,
+      "title": "Wire the widget into the sidebar",
+      "status": "completed",
+      "content": "Connect the widget to the sidebar store.",
+      "startedAt": "2026-01-11T12:05:00.000Z",
+      "completedAt": "2026-01-11T12:25:00.000Z",
+      "summary": "Wired into the sidebar."
+    },
+    {
+      "number": 4,
+      "title": "Document the widget",
+      "status": "executing",
+      "content": "Write the widget docs.",
+      "startedAt": "2026-01-11T12:40:00.000Z"
+    }
+  ],
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "description": "Widget unit tests pass",
+      "category": "testing",
+      "kind": "auto",
+      "check": { "command": "pnpm vitest run src/widget/widget.test.ts", "expect": "/Tests\\s+4 passed/" },
+      "redEvidence": {
+        "method": "check", "passed": false, "ts": "2026-01-11T11:25:00.000Z",
+        "command": "pnpm vitest run src/widget/widget.test.ts", "exitCode": 1, "matched": false, "timedOut": false,
+        "durationMs": 2100, "outputHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "tail": "Tests  4 failed (4)", "commit": "1111111111111111111111111111111111111111"
+      },
+      "evidence": {
+        "method": "check", "passed": true, "ts": "2026-01-11T12:30:00.000Z",
+        "command": "pnpm vitest run src/widget/widget.test.ts", "exitCode": 0, "matched": true, "timedOut": false,
+        "durationMs": 1900, "outputHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "tail": "Tests  4 passed (4)", "commit": "2222222222222222222222222222222222222222"
+      },
+      "verified": true,
+      "verifiedAt": "2026-01-11T12:30:00.000Z"
+    },
+    {
+      "id": "SC2",
+      "description": "Widget renders in the sidebar (component test)",
+      "category": "functional",
+      "kind": "auto",
+      "check": { "command": "pnpm vitest run src/widget/sidebar.test.tsx", "expect": "/Tests\\s+2 passed/" },
+      "redEvidence": {
+        "method": "check", "passed": false, "ts": "2026-01-11T11:25:00.000Z",
+        "command": "pnpm vitest run src/widget/sidebar.test.tsx", "exitCode": 1, "matched": false, "timedOut": false,
+        "durationMs": 1800, "outputHash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "tail": "Tests  2 failed (2)", "commit": "1111111111111111111111111111111111111111"
+      },
+      "evidence": {
+        "method": "check", "passed": false, "ts": "2026-01-11T12:30:00.000Z",
+        "command": "pnpm vitest run src/widget/sidebar.test.tsx", "exitCode": 1, "matched": false, "timedOut": false,
+        "durationMs": 1700, "outputHash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "tail": "Tests  1 failed | 1 passed (2)", "commit": "2222222222222222222222222222222222222222"
+      },
+      "verified": false
+    },
+    {
+      "id": "SC3",
+      "description": "Widget looks right next to the other sidebar items",
+      "category": "other",
+      "kind": "manual",
+      "evidence": { "method": "manual", "passed": true, "ts": "2026-01-11T12:35:00.000Z", "by": "user", "note": "checked in tauri:dev" },
+      "verified": true,
+      "verifiedAt": "2026-01-11T12:35:00.000Z"
+    },
+    {
+      "id": "SC4",
+      "description": "Widget settings persist across restarts",
+      "category": "functional"
+    },
+    {
+      "id": "SC5",
+      "description": "Widget docs read clearly",
+      "category": "documentation",
+      "kind": "manual",
+      "verified": false
+    }
+  ],
+  "coverageMatrix": { "SC1": [2], "SC2": [3], "SC3": [4], "SC4": [3], "SC5": [2] },
+  "lockedFiles": ["src/widget/widget.test.ts"],
+  "audited": true,
+  "auditedAt": "2026-01-11T10:45:00.000Z"
+}

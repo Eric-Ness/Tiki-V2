@@ -53,6 +53,22 @@ pub struct ParallelConfig {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+/// Executable success criteria and test-first evidence (#314).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationConfig {
+    /// `required` | `preferred` (default) | `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdd: Option<String>,
+    #[serde(default, rename = "checkTimeoutSeconds", skip_serializing_if = "Option::is_none")]
+    pub check_timeout_seconds: Option<u64>,
+    #[serde(default, rename = "maxOutputBytes", skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
 /// Workflow behavior for the GET -> SHIP pipeline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowConfig {
@@ -62,6 +78,8 @@ pub struct WorkflowConfig {
     pub auto_heal: Option<AutoHealConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel: Option<ParallelConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationConfig>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -129,6 +147,16 @@ fn collect_config_warnings(config: &TikiConfig) -> Vec<String> {
                 warnings.push(format!("workflow.parallel.{}", k));
             }
         }
+        if let Some(v) = &wf.verification {
+            for k in v.extra.keys() {
+                warnings.push(format!("workflow.verification.{}", k));
+            }
+            if let Some(tdd) = &v.tdd {
+                if !["required", "preferred", "off"].contains(&tdd.as_str()) {
+                    warnings.push(format!("workflow.verification.tdd (unknown value {:?}; treated as preferred)", tdd));
+                }
+            }
+        }
     }
 
     if let Some(cl) = &config.changelog {
@@ -146,7 +174,7 @@ fn collect_config_warnings(config: &TikiConfig) -> Vec<String> {
 /// dot-paths (e.g. `workflow.tests.typo`).
 #[tauri::command]
 pub fn read_tiki_config(tiki_path: Option<String>) -> Result<ConfigReadResult, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let config_file = path.join("config.json");
 
     let config = fs_utils::read_json_resilient::<TikiConfig>(&config_file)?
@@ -174,7 +202,7 @@ pub fn save_tiki_config(
 
     let warnings = collect_config_warnings(&parsed);
 
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     std::fs::create_dir_all(&path)
         .map_err(|e| format!("Failed to create .tiki directory: {}", e))?;
     let config_file = path.join("config.json");
@@ -228,6 +256,28 @@ mod config_tests {
         assert!(collect_config_warnings(&serde_json::from_value::<TikiConfig>(
             serde_json::json!({"workflow":{"tests":{"enabled":true}}})
         ).unwrap()).is_empty());
+    }
+
+    /// #314: workflow.verification parses without unknown-key warnings, and a
+    /// bad tdd value is reported (the framework treats it as preferred).
+    #[test]
+    fn parses_verification_config() {
+        let cfg: TikiConfig = serde_json::from_value(serde_json::json!({
+            "workflow": { "verification": { "tdd": "required", "checkTimeoutSeconds": 60 } }
+        }))
+        .expect("parse");
+        assert!(collect_config_warnings(&cfg).is_empty());
+        let v = cfg.workflow.unwrap().verification.unwrap();
+        assert_eq!(v.tdd.as_deref(), Some("required"));
+        assert_eq!(v.check_timeout_seconds, Some(60));
+
+        let bad: TikiConfig = serde_json::from_value(serde_json::json!({
+            "workflow": { "verification": { "tdd": "sometimes" } }
+        }))
+        .unwrap();
+        let warnings = collect_config_warnings(&bad);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("workflow.verification.tdd"));
     }
 
     #[test]

@@ -1,8 +1,11 @@
 use crate::fs_utils::{self, BackupInfo};
 use crate::state::{
-    DiagnosticsReport, ReleaseCheck, StaleActivePlan, TikiPlan, TikiRelease, TikiReleaseStatus,
-    TikiState, UnverifiedCriterion, WorkContext, WorkStatus,
+    DiagnosticsReport, History, LegacyArtifacts, ReleaseCheck, RemovedRecord, StaleActivePlan,
+    TikiPlan, TikiRelease, TikiReleaseStatus, TikiState, UnverifiedCriterion, WorkContext,
+    WorkStatus, WorkflowFinding, WorkflowFindings,
 };
+use crate::state_transition::is_legal_transition_with;
+use crate::state_load::{parse_state_value, LoadedState};
 use crate::watcher;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
@@ -42,53 +45,134 @@ pub struct ResearchDocMeta {
     pub created: String,
 }
 
-/// Mutate state.json for a single work entry: pause it, reset it to pending,
-/// or remove it from `activeWork`. Used by sidebar quick actions on stale items.
+/// How long a Remove tombstone is kept. Evidence older than 14 days never
+/// bootstraps anyway (reconcile-state.mjs BOOTSTRAP_RECENCY_MS), so 30 days is
+/// a safe margin. Mirrors TOMBSTONE_TTL_MS in state.mjs.
+const TOMBSTONE_TTL_DAYS: i64 = 30;
+
+/// Record that `work_id` was removed by hand at `now` (#311). The reconciler
+/// will not bootstrap the entry back from a plan or journal line older than
+/// this. One tombstone per work id (newest wins); expired ones are pruned.
+/// Mirrors `addRemovalTombstone` in state.mjs.
+pub(crate) fn add_removal_tombstone(state: &mut TikiState, work_id: &str, now: &str) {
+    let history = state.history.get_or_insert_with(|| History {
+        last_completed_issue: None,
+        last_completed_release: None,
+        recent_issues: None,
+        recent_releases: None,
+        removed: None,
+        extra: Default::default(),
+    });
+    let now_ts = chrono::DateTime::parse_from_rfc3339(now).ok();
+    let mut list = history.removed.take().unwrap_or_default();
+    list.retain(|r| {
+        if r.work_id == work_id {
+            return false;
+        }
+        match (now_ts, chrono::DateTime::parse_from_rfc3339(&r.removed_at).ok()) {
+            (Some(n), Some(t)) => (n - t).num_days() <= TOMBSTONE_TTL_DAYS,
+            _ => true,
+        }
+    });
+    list.push(RemovedRecord {
+        work_id: work_id.to_string(),
+        removed_at: now.to_string(),
+        extra: Default::default(),
+    });
+    history.removed = Some(list);
+}
+
+/// Apply a sidebar quick action to an in-memory state (#311).
+///
+/// Pause and Reset go through the canonical transition table
+/// (`state_transition::is_legal_transition`): Pause moves to `paused`, Reset to
+/// `pending` (and the step back to GET, the only step `pending` is legal at),
+/// and a move the table forbids (Pause from `completed`, Reset from
+/// `shipping`, ...) is refused with an error instead of written. Release
+/// entries can only be removed. Remove drops the entry and leaves a tombstone.
+/// Every field this code does not touch is carried through unchanged, known
+/// or not (see the `extra` maps in state.rs).
+pub(crate) fn apply_work_action(
+    state: &mut TikiState,
+    work_id: &str,
+    action: &WorkAction,
+    now: &str,
+) -> Result<(), String> {
+    match action {
+        WorkAction::Remove => {
+            if state.active_work.remove(work_id).is_none() {
+                return Err(format!("work item {} not found", work_id));
+            }
+            add_removal_tombstone(state, work_id, now);
+            Ok(())
+        }
+        WorkAction::Pause | WorkAction::Reset => {
+            let entry = state
+                .active_work
+                .get_mut(work_id)
+                .ok_or_else(|| format!("work item {} not found", work_id))?;
+            let ctx = match entry {
+                WorkContext::Issue(ctx) => ctx,
+                WorkContext::Release(_) => {
+                    return Err("cannot pause or reset a release entry".to_string());
+                }
+            };
+            let target = match action {
+                WorkAction::Pause => WorkStatus::Paused,
+                _ => WorkStatus::Pending,
+            };
+            // Never reopen: a completed entry stays completed from the sidebar
+            // (reopen is an explicit framework action, #305).
+            if !is_legal_transition_with(&ctx.status, &target, false) {
+                return Err(format!(
+                    "illegal transition for {}: {:?} -> {:?}",
+                    work_id, ctx.status, target
+                ));
+            }
+            ctx.status = target;
+            if matches!(action, WorkAction::Reset) {
+                // Back to the start: step GET (step/status table, #305), no phase
+                // in flight, no parallel group, no failure.
+                ctx.pipeline_step = Some(crate::state::PipelineStep::Get);
+                ctx.phase = None;
+                ctx.parallel_execution = None;
+                ctx.error = None;
+            }
+            ctx.last_activity = Some(now.to_string());
+            Ok(())
+        }
+    }
+}
+
+/// Locked read-modify-write of one work entry under `<tiki_path>/state.json.lock`.
+pub(crate) fn update_work_status_at(
+    tiki_path: &Path,
+    work_id: &str,
+    action: WorkAction,
+) -> Result<(), String> {
+    let state_file = tiki_path.join("state.json");
+    fs_utils::with_state_lock(tiki_path, || {
+        let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
+            .ok_or_else(|| "state.json not found".to_string())?;
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        apply_work_action(&mut state, work_id, &action, &now)?;
+        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        fs_utils::atomic_write(&state_file, &content)
+    })
+}
+
+/// Sidebar quick actions on a work entry: pause it, reset it to pending, or
+/// remove it from `activeWork`. This is the desktop's only state.json writer
+/// for work entries: it holds the same lock as state.mjs, checks the transition
+/// table, keeps fields it does not know, and tombstones removals (#311).
 #[tauri::command]
 pub fn update_work_status(
     work_id: String,
     action: WorkAction,
     tiki_path: Option<String>,
 ) -> Result<(), String> {
-    let path = resolve_tiki_path(tiki_path)?;
-    let state_file = path.join("state.json");
-
-    let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
-        .ok_or_else(|| "state.json not found".to_string())?;
-
-    match action {
-        WorkAction::Remove => {
-            state.active_work.remove(&work_id);
-        }
-        WorkAction::Pause | WorkAction::Reset => {
-            let entry = state
-                .active_work
-                .get_mut(&work_id)
-                .ok_or_else(|| "work item not found".to_string())?;
-            match entry {
-                WorkContext::Issue(ctx) => {
-                    match action {
-                        WorkAction::Pause => {
-                            ctx.status = WorkStatus::Paused;
-                        }
-                        WorkAction::Reset => {
-                            ctx.status = WorkStatus::Pending;
-                            ctx.phase = None;
-                        }
-                        WorkAction::Remove => unreachable!(),
-                    }
-                    ctx.last_activity = Some(chrono::Utc::now().to_rfc3339());
-                }
-                WorkContext::Release(_) => {
-                    return Err("cannot pause or reset a release entry".to_string());
-                }
-            }
-        }
-    }
-
-    let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs_utils::atomic_write(&state_file, &content)?;
-    Ok(())
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
+    update_work_status_at(&path, &work_id, action)
 }
 
 /// Compare two version strings by semver segments numerically.
@@ -112,31 +196,24 @@ fn cmp_semver(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
-/// Get the path to the .tiki directory in the current working directory
-#[tauri::command]
-pub fn get_tiki_path() -> Result<String, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let tiki_path = cwd.join(".tiki");
-    Ok(tiki_path.to_string_lossy().to_string())
-}
-
 /// Read and return the current Tiki state.
 ///
 /// Uses `fs_utils::read_json_resilient` to absorb transient races against
 /// atomic writes by the framework (state.json is rewritten on every pipeline
 /// transition, and the watcher fires reads during the rename window).
+///
+/// `activeWork` is parsed one entry at a time (`state_load`, #309): an entry
+/// that doesn't parse is returned in `invalidWork` for an error card instead
+/// of failing the whole file and hiding every other entry.
 #[tauri::command]
-pub fn get_state(tiki_path: Option<String>) -> Result<Option<TikiState>, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+pub fn get_state(tiki_path: Option<String>) -> Result<Option<LoadedState>, String> {
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let state_file = path.join("state.json");
-    fs_utils::read_json_resilient::<TikiState>(&state_file)
+    match fs_utils::read_json_resilient::<serde_json::Value>(&state_file)? {
+        Some(value) => parse_state_value(value).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Read and return a plan for a specific issue.
@@ -155,13 +232,7 @@ pub fn get_state(tiki_path: Option<String>) -> Result<Option<TikiState>, String>
 /// (#255/#258) and `read_release_changelog`.
 #[tauri::command]
 pub fn get_plan(issue_number: u32, tiki_path: Option<String>) -> Result<Option<TikiPlan>, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let plans_dir = path.join("plans");
     let plan_file = plans_dir.join(format!("issue-{}.json", issue_number));
@@ -187,7 +258,7 @@ pub fn save_plan(
     plan: serde_json::Value,
     tiki_path: Option<String>,
 ) -> Result<(), String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let plans_dir = path.join("plans");
     std::fs::create_dir_all(&plans_dir)
         .map_err(|e| format!("Failed to create plans directory: {}", e))?;
@@ -220,20 +291,24 @@ pub fn validate_tiki_directory(path: String) -> Result<bool, String> {
     Ok(tiki_path.exists() && tiki_path.is_dir())
 }
 
-/// Switch the file watcher to a new project directory
+/// Switch the file watcher to a new project directory.
+///
+/// The old project's watcher is ALWAYS stopped first, even when the new folder
+/// has no `.tiki` yet (#309): previously that case returned an error before
+/// switching, the frontend swallowed it, and the old project's watcher kept
+/// feeding events for the wrong project. A folder without `.tiki` is fine; the
+/// watcher waits for it to appear. Only a path that isn't a directory at all is
+/// an error, and even then the old watcher has been stopped.
 #[tauri::command]
 pub fn switch_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let project_path = PathBuf::from(&path);
+    let is_dir = project_path.is_dir();
 
-    // Validate the path has a .tiki directory
-    let tiki_path = project_path.join(".tiki");
-    if !tiki_path.exists() || !tiki_path.is_dir() {
-        return Err("Invalid project path: no .tiki directory found".to_string());
-    }
-
-    // Switch the watcher to the new path
     watcher::switch_watch_path(app, project_path)?;
 
+    if !is_dir {
+        return Err(format!("Project folder not found: {}", path));
+    }
     log::info!("Switched to project: {}", path);
     Ok(())
 }
@@ -250,13 +325,7 @@ pub fn load_tiki_releases(
     tiki_path: Option<String>,
     include_archived: Option<bool>,
 ) -> Result<Vec<TikiRelease>, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
 
@@ -383,13 +452,7 @@ fn read_release_dir(dir: &Path, out: &mut Vec<TikiRelease>, archived: bool) {
 /// Save a Tiki release to .tiki/releases/{version}.json
 #[tauri::command]
 pub fn save_tiki_release(release: TikiRelease, tiki_path: Option<String>) -> Result<(), String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
 
@@ -422,13 +485,7 @@ pub fn read_release_changelog(
     version: String,
     tiki_path: Option<String>,
 ) -> Result<Option<String>, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
     // Sanitize identically to save_tiki_release so the filename matches on disk.
@@ -452,13 +509,7 @@ pub fn read_release_changelog(
 /// Delete a Tiki release file
 #[tauri::command]
 pub fn delete_tiki_release(version: String, tiki_path: Option<String>) -> Result<(), String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
     let safe_version = version.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
@@ -480,7 +531,7 @@ pub fn delete_tiki_release(version: String, tiki_path: Option<String>) -> Result
 /// because the front-matter shape is fixed and tiny.
 #[tauri::command]
 pub fn list_research_docs(tiki_path: Option<String>) -> Result<Vec<ResearchDocMeta>, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let research_dir = path.join("research");
 
     if !research_dir.exists() {
@@ -542,7 +593,7 @@ pub fn read_research_doc(
         return Err("invalid filename".to_string());
     }
 
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let file_path = path.join("research").join(&filename);
 
     if !file_path.exists() {
@@ -643,7 +694,7 @@ fn parse_yaml_list(value: &str) -> Vec<String> {
 /// Back up state.json before a destructive operation
 #[tauri::command]
 pub fn backup_state(tiki_path: Option<String>) -> Result<String, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     let backup_path = fs_utils::backup_state(&path)?;
     Ok(backup_path.to_string_lossy().to_string())
 }
@@ -651,14 +702,14 @@ pub fn backup_state(tiki_path: Option<String>) -> Result<String, String> {
 /// List available state backups, newest first
 #[tauri::command]
 pub fn list_backups(tiki_path: Option<String>) -> Result<Vec<BackupInfo>, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     fs_utils::list_backup_files(&path)
 }
 
 /// Restore state.json from a backup file
 #[tauri::command]
 pub fn restore_backup(backup_filename: String, tiki_path: Option<String>) -> Result<(), String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     fs_utils::restore_from_backup(&path, &backup_filename)
 }
 
@@ -670,7 +721,7 @@ pub fn restore_backup_safe(
     backup_filename: String,
     tiki_path: Option<String>,
 ) -> Result<(), String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     fs_utils::restore_from_backup_safe(&path, &backup_filename)
 }
 
@@ -682,7 +733,7 @@ pub fn read_backup_content(
     backup_filename: String,
     tiki_path: Option<String>,
 ) -> Result<String, String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     fs_utils::read_backup_content(&path, &backup_filename)
 }
 
@@ -692,20 +743,25 @@ pub fn read_backup_content(
 /// otherwise. Used by the Start Fresh action in the recovery dialog.
 #[tauri::command]
 pub fn write_fresh_state(tiki_path: Option<String>) -> Result<(), String> {
-    let path = resolve_tiki_path(tiki_path)?;
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
     fs_utils::write_fresh_state(&path)
 }
 
-/// Helper to resolve the .tiki path from an optional parameter.
-/// `pub(crate)` so the extracted `config` module can reuse it (#235).
-pub(crate) fn resolve_tiki_path(tiki_path: Option<String>) -> Result<PathBuf, String> {
-    match tiki_path {
-        Some(p) => Ok(PathBuf::from(p)),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            Ok(cwd.join(".tiki"))
-        }
-    }
+/// Error returned when an IPC call arrives without a `.tiki` path (#313).
+pub(crate) const NO_TIKI_PATH_ERR: &str =
+    "No project selected: this call needs the project's .tiki path";
+
+/// The ONE place an IPC command turns its optional `tiki_path` argument into a
+/// path (#313). A missing or blank path is an error. It used to fall back to
+/// the process cwd, which is how the wrong-project class (#25, #71, #126,
+/// #133) kept coming back: the desktop's cwd is wherever it was launched from,
+/// not the active project. `pub(crate)` so `config`, `state_transition` and
+/// `watcher` route through it too. Guarded by `ipc_path_guard` below.
+pub(crate) fn resolve_tiki_path(tiki_path: Option<&str>) -> Result<PathBuf, String> {
+    tiki_path
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| NO_TIKI_PATH_ERR.to_string())
 }
 
 /// Install or refresh the embedded Tiki framework commands into a project's
@@ -741,6 +797,13 @@ fn install_framework_inner(project: &Path, version: &str) -> Result<(), String> 
         let target = commands_dir.join(name);
         std::fs::write(&target, file.contents()).map_err(|e| e.to_string())?;
         installed += 1;
+    }
+
+    // Remove command files Tiki shipped before but no longer ships (#303).
+    // Only names on the legacy list; a user's own files are never touched.
+    let removed = prune_legacy_commands(&commands_dir);
+    if !removed.is_empty() {
+        log::info!("Removed legacy Tiki v1 commands: {}", removed.join(", "));
     }
 
     // Install the scripts the commands + reconciler hook depend on (#251).
@@ -815,13 +878,48 @@ pub fn init_tiki_project(
     Ok(warnings)
 }
 
-/// Ensure the reconciler Stop/SubagentStop hooks exist in the project's
+/// The Tiki hooks every copy install registers in `.claude/settings.json`:
+/// (event, command, marker, matcher). An existing hook group whose command
+/// contains the marker is replaced, so older paths and flag sets migrate. MUST
+/// match `HOOK_COMMANDS` in packages/framework/install.js and the repo's own
+/// `.claude/settings.json` (#306): UserPromptSubmit journals `/tiki:*`
+/// invocations, PreToolUse blocks edits to an executing issue's locked
+/// test-first files (#314, matcher = the file-editing tools), Stop reconciles
+/// and detects dropped steps, SubagentStop only reconciles (it ends mid-turn,
+/// so drop detection there would misfire).
+pub(crate) const TIKI_HOOKS: [(&str, &str, &str, Option<&str>); 4] = [
+    (
+        "UserPromptSubmit",
+        "node .claude/tiki/scripts/prompt-hook.mjs",
+        "prompt-hook.mjs",
+        None,
+    ),
+    (
+        "PreToolUse",
+        "node .claude/tiki/scripts/lock-hook.mjs",
+        "lock-hook.mjs",
+        Some("Edit|Write|MultiEdit|NotebookEdit"),
+    ),
+    (
+        "Stop",
+        "node .claude/tiki/scripts/reconcile-state.mjs --quiet --detect-drops",
+        "reconcile-state.mjs",
+        None,
+    ),
+    (
+        "SubagentStop",
+        "node .claude/tiki/scripts/reconcile-state.mjs --quiet",
+        "reconcile-state.mjs",
+        None,
+    ),
+];
+
+/// Ensure the Tiki hooks (`TIKI_HOOKS`) exist in the project's
 /// `.claude/settings.json` without clobbering other settings or other hooks.
-/// Idempotent AND migration-aware: any prior hook entry whose command mentions
-/// `reconcile-state.mjs` is removed before the canonical entry is re-added.
+/// Idempotent AND migration-aware: any prior hook group whose command mentions
+/// the same script is removed before the canonical entry is re-added.
 /// Mirrors `ensureReconcilerHook` in packages/framework/install.js.
 fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
-    const CMD: &str = "node .claude/tiki/scripts/reconcile-state.mjs --quiet";
     let settings_path = project.join(".claude").join("settings.json");
 
     let mut settings: serde_json::Value = if settings_path.exists() {
@@ -845,13 +943,13 @@ fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
     }
     let hooks_obj = hooks.as_object_mut().unwrap();
 
-    for event in ["Stop", "SubagentStop"] {
+    for (event, cmd, marker, matcher) in TIKI_HOOKS {
         let existing = hooks_obj
             .get(event)
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        // Drop any prior reconcile-state hook group (idempotent + path migration).
+        // Drop any prior group for this script (idempotent + path migration).
         let mut cleaned: Vec<serde_json::Value> = existing
             .into_iter()
             .filter(|group| {
@@ -862,7 +960,7 @@ fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
                         inner.iter().any(|h| {
                             h.get("command")
                                 .and_then(|c| c.as_str())
-                                .map(|c| c.contains("reconcile-state.mjs"))
+                                .map(|c| c.contains(marker))
                                 .unwrap_or(false)
                         })
                     })
@@ -870,9 +968,16 @@ fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
                 !mentions
             })
             .collect();
-        cleaned.push(serde_json::json!({
-            "hooks": [ { "type": "command", "command": CMD } ]
-        }));
+        let group = match matcher {
+            Some(m) => serde_json::json!({
+                "matcher": m,
+                "hooks": [ { "type": "command", "command": cmd } ]
+            }),
+            None => serde_json::json!({
+                "hooks": [ { "type": "command", "command": cmd } ]
+            }),
+        };
+        cleaned.push(group);
         hooks_obj.insert(event.to_string(), serde_json::Value::Array(cleaned));
     }
 
@@ -965,13 +1070,7 @@ pub fn check_greenfield_readiness(project_path: String) -> Result<GreenfieldRepo
 /// `tiki_path` defaults to `<cwd>/.tiki` like `load_tiki_releases`.
 #[tauri::command]
 pub fn tiki_doctor(tiki_path: Option<String>) -> Result<DiagnosticsReport, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     // framework_version: <tiki>/.framework-version, trimmed; None if absent.
     let framework_version = {
@@ -1047,7 +1146,45 @@ pub fn tiki_doctor(tiki_path: Option<String>) -> Result<DiagnosticsReport, Strin
             .unwrap_or(false),
         unverified_shipped_criteria: compute_unverified_shipped_criteria(&path),
         stale_active_plans: compute_stale_active_plans(&path),
+        legacy_artifacts: project_root
+            .map(compute_legacy_artifacts)
+            .unwrap_or_default(),
+        workflow_findings: read_workflow_findings(&path),
+        tracked_runtime_state: compute_tracked_runtime_state(&path),
     })
+}
+
+/// Runtime files under `.tiki/` that must never be tracked in git (#307).
+const RUNTIME_STATE_FILES: [&str; 2] = ["state.json", "journal.ndjson"];
+
+/// Which of `RUNTIME_STATE_FILES` git tracks in the repo that holds
+/// `tiki_path` (#307). Runs `git ls-files` from inside `.tiki/`; returns
+/// `.tiki/<name>` for each tracked file. Any failure (no git, not a repo)
+/// yields an empty list: the check is advisory and never blocks diagnostics.
+fn compute_tracked_runtime_state(tiki_path: &Path) -> Vec<String> {
+    if !tiki_path.is_dir() {
+        return Vec::new();
+    }
+    let output = crate::github::hidden_command("git")
+        .arg("ls-files")
+        .arg("--")
+        .args(RUNTIME_STATE_FILES)
+        .current_dir(tiki_path)
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let mut tracked: Vec<String> = RUNTIME_STATE_FILES
+        .iter()
+        .filter(|name| listed.lines().any(|l| l.trim() == **name))
+        .map(|name| format!(".tiki/{name}"))
+        .collect();
+    tracked.sort();
+    tracked
 }
 
 /// Stems that mark a success-criterion description as plausibly visual/manual.
@@ -1348,13 +1485,7 @@ fn compute_stale_active_plans(tiki_path: &Path) -> Vec<StaleActivePlan> {
 /// never failing the whole operation. `tiki_path` defaults to `<cwd>/.tiki`.
 #[tauri::command]
 pub fn normalize_archived_releases(tiki_path: Option<String>) -> Result<usize, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let archive_dir = path.join("releases").join("archive");
     if !archive_dir.exists() {
@@ -1449,13 +1580,7 @@ pub fn normalize_archived_releases(tiki_path: Option<String>) -> Result<usize, S
 /// `tiki_path` defaults to `<cwd>/.tiki`.
 #[tauri::command]
 pub fn archive_stale_release_defs(tiki_path: Option<String>) -> Result<usize, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
     let entries = match std::fs::read_dir(&releases_dir) {
@@ -1558,13 +1683,7 @@ pub fn archive_stale_release_defs(tiki_path: Option<String>) -> Result<usize, St
 /// failure skips that plan only. `tiki_path` defaults to `<cwd>/.tiki`.
 #[tauri::command]
 pub fn archive_stale_plans(tiki_path: Option<String>) -> Result<usize, String> {
-    let path = match tiki_path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.join(".tiki")
-        }
-    };
+    let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let plans_dir = path.join("plans");
     let archive_dir = plans_dir.join("archive");
@@ -1808,22 +1927,163 @@ fn extract_script_invocations(content: &str) -> Vec<String> {
     out
 }
 
+// ── Tiki v1 leftovers (#303) ────────────────────────────────────────────────
+
+/// Command names Tiki shipped before and no longer ships, parsed from the
+/// marker block in the embedded `legacy-files.mjs` (the single source of truth,
+/// shared with install.js and `/tiki:version`). One quoted name per line.
+fn legacy_command_names() -> Vec<String> {
+    let src = FRAMEWORK_SCRIPTS
+        .get_file("legacy-files.mjs")
+        .and_then(|f| f.contents_utf8())
+        .unwrap_or("");
+    let mut inside = false;
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if t.contains("LEGACY-COMMANDS-BEGIN") {
+            inside = true;
+        } else if t.contains("LEGACY-COMMANDS-END") {
+            break;
+        } else if inside {
+            let name = t.trim_end_matches(',').trim_matches(|c| c == '\'' || c == '"');
+            if !name.is_empty() && !name.starts_with("//") {
+                out.push(name.to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Stems of the command files this binary installs.
+fn current_command_names() -> Vec<String> {
+    FRAMEWORK_COMMANDS
+        .files()
+        .filter_map(|f| f.path().file_stem().and_then(|s| s.to_str()))
+        .map(|s| s.to_lowercase())
+        .collect()
+}
+
+/// File names in `commands_dir` that are legacy Tiki commands (case-insensitive,
+/// regular files only) and not current ones. Sorted.
+fn legacy_command_files(commands_dir: &Path) -> Vec<String> {
+    let legacy = legacy_command_names();
+    let current = current_command_names();
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(commands_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        let Some(stem) = lower.strip_suffix(".md") else {
+            continue;
+        };
+        if !legacy.iter().any(|n| n == stem) || current.iter().any(|n| n == stem) {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Delete legacy command files from `commands_dir`; returns what it removed.
+/// Mirrors `pruneLegacyCommands` in legacy-files.mjs.
+fn prune_legacy_commands(commands_dir: &Path) -> Vec<String> {
+    legacy_command_files(commands_dir)
+        .into_iter()
+        .filter(|name| std::fs::remove_file(commands_dir.join(name)).is_ok())
+        .collect()
+}
+
+/// Doctor check (#303): v1 command files and an orphaned
+/// `.tiki/state/current.json` under `project_root`. Read-only.
+fn compute_legacy_artifacts(project_root: &Path) -> LegacyArtifacts {
+    let commands_dir = project_root.join(".claude").join("commands").join("tiki");
+    LegacyArtifacts {
+        legacy_command_files: legacy_command_files(&commands_dir)
+            .into_iter()
+            .map(|f| format!(".claude/commands/tiki/{}", f))
+            .collect(),
+        orphaned_state_view: project_root
+            .join(".tiki")
+            .join("state")
+            .join("current.json")
+            .is_file(),
+    }
+}
+
+// ── Workflow findings (#306) ────────────────────────────────────────────────
+
+/// How many of the newest findings the doctor returns.
+const WORKFLOW_FINDINGS_RECENT: usize = 10;
+
+/// Doctor read of `<tiki>/insights/findings.ndjson`: totals by kind and the
+/// newest entries. A missing file or torn line is skipped, never an error.
+fn read_workflow_findings(tiki_path: &Path) -> WorkflowFindings {
+    let raw = match std::fs::read_to_string(tiki_path.join("insights").join("findings.ndjson")) {
+        Ok(s) => s,
+        Err(_) => return WorkflowFindings::default(),
+    };
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let mut all: Vec<WorkflowFinding> = Vec::new();
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if !v.is_object() {
+            continue;
+        }
+        // dropped-step records the expected step(s) as an array.
+        let step = text(&v, "step").or_else(|| {
+            v.get("expected").and_then(|e| e.as_array()).map(|a| {
+                a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join("|")
+            })
+        });
+        all.push(WorkflowFinding {
+            ts: text(&v, "ts"),
+            kind: text(&v, "kind").unwrap_or_else(|| "unknown".to_string()),
+            command: text(&v, "command"),
+            work_id: text(&v, "workId"),
+            step,
+            detail: text(&v, "detail"),
+        });
+    }
+    let mut by_kind = std::collections::BTreeMap::new();
+    for f in &all {
+        *by_kind.entry(f.kind.clone()).or_insert(0) += 1;
+    }
+    let total = all.len();
+    let recent = all.into_iter().rev().take(WORKFLOW_FINDINGS_RECENT).collect();
+    WorkflowFindings {
+        total,
+        by_kind,
+        recent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn resolve_tiki_path_returns_explicit_override() {
-        let explicit = "/some/explicit/.tiki".to_string();
-        let resolved = resolve_tiki_path(Some(explicit.clone())).unwrap();
+        let explicit = "/some/explicit/.tiki";
+        let resolved = resolve_tiki_path(Some(explicit)).unwrap();
         assert_eq!(resolved, PathBuf::from(explicit));
     }
 
+    /// #313: no path is an error, never the process cwd.
     #[test]
-    fn resolve_tiki_path_falls_back_to_cwd_dot_tiki() {
-        let resolved = resolve_tiki_path(None).unwrap();
-        let expected = std::env::current_dir().unwrap().join(".tiki");
-        assert_eq!(resolved, expected);
+    fn resolve_tiki_path_errors_without_a_path() {
+        assert_eq!(resolve_tiki_path(None).unwrap_err(), NO_TIKI_PATH_ERR);
+        assert_eq!(resolve_tiki_path(Some("")).unwrap_err(), NO_TIKI_PATH_ERR);
+        assert_eq!(resolve_tiki_path(Some("   ")).unwrap_err(), NO_TIKI_PATH_ERR);
     }
 
     fn temp_project(tag: &str) -> PathBuf {
@@ -1834,6 +2094,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tiki-hook-{}-{}", tag, nanos));
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         dir
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = crate::github::hidden_command("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(status.status.success(), "git {:?} failed: {:?}", args, status);
+    }
+
+    /// #307: the doctor flags runtime state that git still tracks, and only it.
+    #[test]
+    fn tiki_doctor_flags_tracked_runtime_state() {
+        let project = temp_project("tracked-runtime");
+        let tiki = project.join(".tiki");
+        std::fs::create_dir_all(tiki.join("plans")).unwrap();
+        std::fs::write(tiki.join("state.json"), r#"{"schemaVersion":1,"activeWork":{}}"#).unwrap();
+        std::fs::write(tiki.join("journal.ndjson"), "").unwrap();
+        std::fs::write(tiki.join("plans").join("issue-1.json"), "{}").unwrap();
+
+        // Not a git repo yet: nothing to flag, no error.
+        assert!(compute_tracked_runtime_state(&tiki).is_empty());
+
+        git_in(&project, &["init", "-q"]);
+        git_in(&project, &["add", ".tiki/state.json", ".tiki/journal.ndjson", ".tiki/plans/issue-1.json"]);
+        let report = tiki_doctor(Some(tiki.to_string_lossy().to_string())).unwrap();
+        assert_eq!(
+            report.tracked_runtime_state,
+            vec![".tiki/journal.ndjson".to_string(), ".tiki/state.json".to_string()]
+        );
+
+        // Untracking them (the #307 fix) clears the finding; tracked plans are fine.
+        git_in(&project, &["rm", "-q", "--cached", ".tiki/state.json", ".tiki/journal.ndjson"]);
+        assert!(compute_tracked_runtime_state(&tiki).is_empty());
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     fn read_settings(project: &Path) -> serde_json::Value {
@@ -1894,13 +2190,18 @@ mod tests {
         let s = read_settings(&project);
         // Unrelated settings preserved.
         assert_eq!(s["enabledPlugins"]["understand-anything@understand-anything"], serde_json::json!(true));
-        assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        // The unrelated PreToolUse hook is kept; the Tiki lock hook (#314) is
+        // added beside it once.
+        let pre = s["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "echo unrelated");
+        assert_eq!(pre[1]["hooks"][0]["command"], "node .claude/tiki/scripts/lock-hook.mjs");
         // Exactly one reconcile group per event (old path removed, no duplicate).
         assert_eq!(reconcile_groups(&s, "Stop"), 1);
         assert_eq!(reconcile_groups(&s, "SubagentStop"), 1);
         // New canonical path is what's present.
         let cmd = s["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(cmd, "node .claude/tiki/scripts/reconcile-state.mjs --quiet");
+        assert_eq!(cmd, "node .claude/tiki/scripts/reconcile-state.mjs --quiet --detect-drops");
 
         std::fs::remove_dir_all(&project).ok();
     }
@@ -1913,6 +2214,186 @@ mod tests {
         assert_eq!(reconcile_groups(&s, "Stop"), 1);
         assert_eq!(reconcile_groups(&s, "SubagentStop"), 1);
         std::fs::remove_dir_all(&project).ok();
+    }
+
+    /// #303: the legacy list parses out of the embedded legacy-files.mjs, names
+    /// the v1 readers of state/current.json, and never names a current command.
+    #[test]
+    fn legacy_command_names_parse_from_the_embedded_script() {
+        let names = legacy_command_names();
+        for n in ["state", "whats-next", "resume", "pause", "heal", "release-yolo"] {
+            assert!(names.iter().any(|x| x == n), "{n} must be on the legacy list");
+        }
+        let current = current_command_names();
+        assert!(current.iter().any(|c| c == "get"), "current set must be embedded");
+        for n in &names {
+            assert!(!current.contains(n), "{n} is current and must not be on the legacy list");
+            assert!(!n.contains('\'') && !n.contains(','), "unparsed name: {n}");
+        }
+    }
+
+    /// #303: the desktop installer removes v1 command files and keeps the
+    /// user's own files.
+    #[test]
+    fn install_framework_removes_legacy_commands_and_keeps_user_files() {
+        let project = temp_project("legacy-install");
+        let cmds = project.join(".claude").join("commands").join("tiki");
+        std::fs::create_dir_all(&cmds).unwrap();
+        for f in ["state.md", "Whats-Next.md", "my-own.md", "notes.txt"] {
+            std::fs::write(cmds.join(f), "x").unwrap();
+        }
+        install_framework_inner(&project, "9.9.9").unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&cmds)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert!(!left.contains(&"state.md".to_string()));
+        assert!(!left.contains(&"Whats-Next.md".to_string()));
+        assert!(left.contains(&"my-own.md".to_string()), "user file must survive");
+        assert!(left.contains(&"notes.txt".to_string()));
+        assert!(left.contains(&"get.md".to_string()), "current commands installed");
+        std::fs::remove_dir_all(&project).ok();
+    }
+
+    /// #303 doctor check + #306 findings read, through `tiki_doctor`.
+    #[test]
+    fn tiki_doctor_reports_legacy_artifacts_and_workflow_findings() {
+        let project = temp_project("doctor-legacy");
+        let cmds = project.join(".claude").join("commands").join("tiki");
+        std::fs::create_dir_all(&cmds).unwrap();
+        for f in ["resume.md", "get.md", "mine.md"] {
+            std::fs::write(cmds.join(f), "x").unwrap();
+        }
+        let tiki = project.join(".tiki");
+        std::fs::create_dir_all(tiki.join("state")).unwrap();
+        std::fs::write(tiki.join("state").join("current.json"), "{}").unwrap();
+        std::fs::create_dir_all(tiki.join("insights")).unwrap();
+        let lines = [
+            r#"{"ts":"2026-12-01T00:00:00Z","kind":"dropped-step","command":"execute","workId":"issue:7","expected":["EXECUTE"],"detail":"no step call"}"#,
+            "{torn",
+            r#"{"ts":"2026-12-02T00:00:00Z","kind":"step-rejected","workId":"issue:8","step":"SHIP","detail":"illegal"}"#,
+        ];
+        std::fs::write(tiki.join("insights").join("findings.ndjson"), lines.join("\n")).unwrap();
+
+        let report = tiki_doctor(Some(tiki.to_string_lossy().to_string())).unwrap();
+        assert_eq!(
+            report.legacy_artifacts,
+            LegacyArtifacts {
+                legacy_command_files: vec![".claude/commands/tiki/resume.md".to_string()],
+                orphaned_state_view: true,
+            }
+        );
+        let wf = &report.workflow_findings;
+        assert_eq!(wf.total, 2, "the torn line is skipped");
+        assert_eq!(wf.by_kind.get("dropped-step"), Some(&1));
+        assert_eq!(wf.by_kind.get("step-rejected"), Some(&1));
+        assert_eq!(wf.recent[0].kind, "step-rejected", "newest first");
+        assert_eq!(wf.recent[0].step.as_deref(), Some("SHIP"));
+        assert_eq!(wf.recent[1].command.as_deref(), Some("execute"));
+        assert_eq!(wf.recent[1].work_id.as_deref(), Some("issue:7"));
+        assert_eq!(wf.recent[1].step.as_deref(), Some("EXECUTE"));
+
+        // A clean project reports nothing.
+        let clean = temp_project("doctor-legacy-clean");
+        let clean_tiki = clean.join(".tiki");
+        std::fs::create_dir_all(&clean_tiki).unwrap();
+        let r = tiki_doctor(Some(clean_tiki.to_string_lossy().to_string())).unwrap();
+        assert_eq!(r.legacy_artifacts, LegacyArtifacts::default());
+        assert_eq!(r.workflow_findings, WorkflowFindings::default());
+        std::fs::remove_dir_all(&project).ok();
+        std::fs::remove_dir_all(&clean).ok();
+    }
+
+    /// #306 loose end: the desktop installer registers the same three hooks as
+    /// install.js, with the same commands as this repo's own settings.json.
+    #[test]
+    fn ensure_reconciler_hook_registers_prompt_hook_and_drop_detection() {
+        let project = temp_project("hooks306");
+        let initial = serde_json::json!({
+            "hooks": {
+                "UserPromptSubmit": [
+                    { "hooks": [ { "type": "command", "command": "node old/prompt-hook.mjs" } ] },
+                    { "hooks": [ { "type": "command", "command": "echo mine" } ] }
+                ]
+            }
+        });
+        std::fs::write(
+            project.join(".claude").join("settings.json"),
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        ensure_reconciler_hook(&project).unwrap();
+        ensure_reconciler_hook(&project).unwrap();
+        let s = read_settings(&project);
+
+        let commands = |event: &str| -> Vec<String> {
+            s["hooks"][event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+                .filter_map(|h| h["command"].as_str().map(String::from))
+                .collect()
+        };
+        assert_eq!(
+            commands("UserPromptSubmit"),
+            vec!["echo mine", "node .claude/tiki/scripts/prompt-hook.mjs"],
+            "old prompt-hook path replaced, the user's own hook kept"
+        );
+        assert_eq!(
+            commands("Stop"),
+            vec!["node .claude/tiki/scripts/reconcile-state.mjs --quiet --detect-drops"]
+        );
+        assert_eq!(
+            commands("SubagentStop"),
+            vec!["node .claude/tiki/scripts/reconcile-state.mjs --quiet"]
+        );
+        // #314: the test-lock hook is registered once, scoped to the
+        // file-editing tools.
+        assert_eq!(
+            commands("PreToolUse"),
+            vec!["node .claude/tiki/scripts/lock-hook.mjs"]
+        );
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["matcher"].as_str(),
+            Some("Edit|Write|MultiEdit|NotebookEdit")
+        );
+        std::fs::remove_dir_all(&project).ok();
+    }
+
+    /// The installer's hook table matches the repo's own `.claude/settings.json`,
+    /// which install.js writes (and its test pins to HOOK_COMMANDS).
+    #[test]
+    fn tiki_hooks_match_the_repo_settings_json() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join(".claude")
+            .join("settings.json");
+        let s: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (event, cmd, _, matcher) in TIKI_HOOKS {
+            let groups = s["hooks"][event]
+                .as_array()
+                .unwrap_or_else(|| panic!("settings.json lacks {event}"));
+            let group = groups
+                .iter()
+                .find(|g| {
+                    g["hooks"]
+                        .as_array()
+                        .map(|inner| inner.iter().any(|h| h["command"].as_str() == Some(cmd)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or_else(|| panic!("{event}: settings.json must run `{cmd}`"));
+            assert_eq!(
+                group["matcher"].as_str(),
+                matcher,
+                "{event}: settings.json matcher must match TIKI_HOOKS"
+            );
+        }
     }
 
     /// Build a temp `.tiki` dir with one active release under `releases/` and one
@@ -3258,6 +3739,7 @@ mod ipc_serialization {
             schema_version: 2,
             active_work: active,
             history: None,
+            extra: Default::default(),
         };
         let v = serde_json::to_value(&state).unwrap();
         // schemaVersion + activeWork always present; history absent when None.
@@ -3280,6 +3762,7 @@ mod ipc_serialization {
                 url: None,
                 created_at: None,
                 updated_at: None,
+                extra: Default::default(),
             },
             status: WorkStatus::Executing,
             pipeline_step: if with_optionals {
@@ -3293,6 +3776,8 @@ mod ipc_serialization {
                     total: 3,
                     current: 2,
                     status: PhaseProgressStatus::Executing,
+                    heal_attempts: None,
+                    extra: Default::default(),
                 })
             } else {
                 None
@@ -3304,6 +3789,8 @@ mod ipc_serialization {
             yolo: None,
             commit: None,
             parent_release: None,
+            error: None,
+            extra: Default::default(),
         }
     }
 
@@ -3355,11 +3842,18 @@ mod ipc_serialization {
                 current_issue: Some(1),
                 completed_issues: vec![],
                 milestone: None,
+                current_issues: None,
+                completed_branches: None,
+                extra: Default::default(),
             },
             status: WorkStatus::Shipping,
             pipeline_step: Some(PipelineStep::Ship),
+            phase: None,
+            parallel_execution: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: None,
+            error: None,
+            extra: Default::default(),
         });
         let v = serde_json::to_value(&ctx).unwrap();
         assert_eq!(v["type"], "release");
@@ -3399,6 +3893,8 @@ mod ipc_serialization {
             coverage_matrix: None,
             audited: Some(true),
             audited_at: None,
+            locked_files: None,
+            tdd_warnings: None,
         };
         let v = serde_json::to_value(&plan).unwrap();
         // createdAt always present; phases array present; optional-None keys absent.
@@ -3427,6 +3923,53 @@ mod ipc_serialization {
         assert_key_absent(phase, "tasks");
         assert_key_absent(phase, "startedAt");
         assert_key_absent(phase, "summary");
+    }
+
+    /// #314: executable-criteria fields (kind, check, evidence, redEvidence,
+    /// verified) and the plan's lockedFiles survive the get_plan IPC round
+    /// trip. Before #314 the struct dropped them, so the checklist could not
+    /// show evidence.
+    #[test]
+    fn success_criterion_evidence_round_trips_over_ipc() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "issue": { "number": 9, "title": "t" },
+            "createdAt": "2026-01-01T00:00:00Z",
+            "phases": [{ "number": 1, "title": "p", "status": "completed", "content": "c" }],
+            "lockedFiles": ["tests/a.test.ts"],
+            "tddWarnings": ["SC2: check already passes"],
+            "successCriteria": [
+                {
+                    "id": "SC1", "description": "auto", "kind": "auto",
+                    "check": { "command": "pnpm test", "expect": "/1 passed/" },
+                    "verified": true, "verifiedAt": "2026-01-02T00:00:00Z",
+                    "redEvidence": { "method": "check", "passed": false, "ts": "2026-01-01T00:00:00Z", "exitCode": 1 },
+                    "evidence": {
+                        "method": "check", "passed": true, "ts": "2026-01-02T00:00:00Z",
+                        "command": "pnpm test", "exitCode": 0, "matched": true, "tail": "1 passed",
+                        "outputHash": "sha256:00", "commit": "abc", "durationMs": 12
+                    }
+                },
+                { "id": "SC2", "description": "legacy" }
+            ]
+        });
+        let plan: TikiPlan = serde_json::from_value(raw).unwrap();
+        let v = serde_json::to_value(&plan).unwrap();
+        let sc1 = &v["successCriteria"][0];
+        assert_eq!(sc1["kind"], "auto");
+        assert_eq!(sc1["check"]["expect"], "/1 passed/");
+        assert_eq!(sc1["verified"], true);
+        assert_eq!(sc1["evidence"]["passed"], true);
+        assert_eq!(sc1["evidence"]["tail"], "1 passed");
+        assert_eq!(sc1["evidence"]["exitCode"], 0);
+        assert_eq!(sc1["redEvidence"]["passed"], false);
+        assert_eq!(v["lockedFiles"][0], "tests/a.test.ts");
+        assert_eq!(v["tddWarnings"][0], "SC2: check already passes");
+        // A legacy criterion keeps its old wire shape: no new keys appear.
+        let sc2 = &v["successCriteria"][1];
+        assert_key_absent(sc2, "kind");
+        assert_key_absent(sc2, "evidence");
+        assert_key_absent(sc2, "verified");
     }
 
     // ── DiagnosticsReport + ReleaseCheck ───────────────────────────────────────
@@ -3458,6 +4001,9 @@ mod ipc_serialization {
                 plan_path: "plans/issue-50.json".to_string(),
                 newest_timestamp: Some("2026-05-03T00:00:00.000Z".to_string()),
             }],
+            legacy_artifacts: Default::default(),
+            workflow_findings: Default::default(),
+            tracked_runtime_state: vec![],
         };
         let v = serde_json::to_value(&report).unwrap();
         assert_keys_present(
@@ -3474,8 +4020,20 @@ mod ipc_serialization {
                 "copyInstallDetected",
                 "unverifiedShippedCriteria",
                 "staleActivePlans",
+                "legacyArtifacts",
+                "workflowFindings",
+                "trackedRuntimeState",
             ],
         );
+        assert_eq!(
+            v["legacyArtifacts"],
+            serde_json::json!({ "legacyCommandFiles": [], "orphanedStateView": false })
+        );
+        assert_eq!(
+            v["workflowFindings"],
+            serde_json::json!({ "total": 0, "byKind": {}, "recent": [] })
+        );
+        assert_eq!(v["trackedRuntimeState"], serde_json::json!([]), "#307: [] even when empty");
         // #[serde(default)] / non-optional: present even at default value.
         assert_eq!(
             v["unresolvedScriptPaths"],
@@ -3700,5 +4258,229 @@ mod ipc_serialization {
         let v = serde_json::to_value(&comment).unwrap();
         assert_keys_present(&v, &["id", "author", "body", "createdAt", "url"]);
         assert_keys_present(&v["author"], &["login"]);
+    }
+}
+
+/// #311: the desktop write path (Pause / Reset / Remove) is locked, checks the
+/// transition table, keeps every field, and tombstones removals.
+#[cfg(test)]
+mod work_action_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const ALL_FIELDS: &str = include_str!("../../../../packages/shared/fixtures/state-all-fields.json");
+    const NOW: &str = "2026-12-15T12:00:00.000Z";
+
+    fn temp_tiki(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tiki-work-action-{}-{}", tag, nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_state(tiki: &Path, v: &Value) {
+        std::fs::write(tiki.join("state.json"), serde_json::to_string_pretty(v).unwrap()).unwrap();
+    }
+
+    fn read_state(tiki: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(tiki.join("state.json")).unwrap()).unwrap()
+    }
+
+    /// The all-fields fixture plus a field nobody models at every level.
+    fn fixture_with_unknown_fields() -> Value {
+        let mut v: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        v["futureRootField"] = json!({ "kept": true });
+        let issue = &mut v["activeWork"]["issue:42"];
+        issue["futureEntryField"] = json!("kept");
+        issue["issue"]["futureIssueField"] = json!(1);
+        issue["phase"]["futurePhaseField"] = json!([1, 2]);
+        issue["phase"]["healAttempts"][0]["futureHealField"] = json!(null);
+        issue["parallelExecution"]["futureParallelField"] = json!("x");
+        issue["error"]["futureErrorField"] = json!("x");
+        let rel = &mut v["activeWork"]["release:v1.2.0"];
+        rel["futureReleaseEntryField"] = json!("kept");
+        rel["release"]["futureReleaseField"] = json!({ "a": 1 });
+        rel["error"]["futureErrorField"] = json!(2);
+        let h = &mut v["history"];
+        h["futureHistoryField"] = json!("kept");
+        h["recentIssues"][0]["futureRecordField"] = json!("kept");
+        h["recentReleases"][0]["futureRecordField"] = json!("kept");
+        h["lastCompletedRelease"]["futureRecordField"] = json!("kept");
+        h["removed"][0]["futureTombstoneField"] = json!("kept");
+        v
+    }
+
+    /// SC1: every schema field (and every unknown field) survives a desktop write.
+    #[test]
+    fn every_field_survives_a_desktop_pause() {
+        let tiki = temp_tiki("roundtrip");
+        let before = fixture_with_unknown_fields();
+        write_state(&tiki, &before);
+
+        update_work_status_at(&tiki, "issue:42", WorkAction::Pause).expect("pause executing");
+
+        let after = read_state(&tiki);
+        let mut expected = before.clone();
+        expected["activeWork"]["issue:42"]["status"] = json!("paused");
+        expected["activeWork"]["issue:42"]["lastActivity"] =
+            after["activeWork"]["issue:42"]["lastActivity"].clone();
+        assert_ne!(
+            after["activeWork"]["issue:42"]["lastActivity"],
+            before["activeWork"]["issue:42"]["lastActivity"],
+            "lastActivity is bumped"
+        );
+        assert_eq!(after, expected, "a desktop write must change only status + lastActivity");
+        assert!(!tiki.join("state.json.lock").exists(), "lock released");
+    }
+
+    /// The plain fixture survives deserialize → serialize unchanged.
+    #[test]
+    fn all_fields_fixture_round_trips_through_the_structs() {
+        let v: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        let state: TikiState = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), v);
+    }
+
+    fn state_with_issue(status: &str) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "activeWork": {
+                "issue:7": {
+                    "type": "issue",
+                    "issue": { "number": 7, "title": "seven" },
+                    "status": status,
+                    "phase": { "current": 1, "total": 2, "status": "executing" },
+                    "createdAt": "2026-12-01T00:00:00.000Z",
+                    "lastActivity": "2026-12-01T00:00:00.000Z"
+                }
+            }
+        })
+    }
+
+    /// SC3 (Rust side): Pause from completed is refused and nothing is written.
+    #[test]
+    fn pause_from_completed_is_refused() {
+        let tiki = temp_tiki("pause-completed");
+        let before = state_with_issue("completed");
+        write_state(&tiki, &before);
+        let raw_before = std::fs::read_to_string(tiki.join("state.json")).unwrap();
+
+        let err = update_work_status_at(&tiki, "issue:7", WorkAction::Pause).unwrap_err();
+        assert!(err.contains("illegal transition"), "{}", err);
+        assert_eq!(
+            std::fs::read_to_string(tiki.join("state.json")).unwrap(),
+            raw_before,
+            "a refused action must not touch the file"
+        );
+        assert!(!tiki.join("state.json.lock").exists(), "lock released on error");
+    }
+
+    #[test]
+    fn pause_and_reset_follow_the_transition_table() {
+        let cases = [
+            ("pending", WorkAction::Pause, true),
+            ("reviewing", WorkAction::Pause, true),
+            ("planning", WorkAction::Pause, true),
+            ("executing", WorkAction::Pause, true),
+            ("shipping", WorkAction::Pause, true), // #305: ship can pause
+            ("completed", WorkAction::Pause, false),
+            ("failed", WorkAction::Pause, false),
+            ("paused", WorkAction::Reset, true),
+            ("failed", WorkAction::Reset, true),
+            ("executing", WorkAction::Reset, true),
+            ("shipping", WorkAction::Reset, false),
+            ("completed", WorkAction::Reset, false),
+        ];
+        for (status, action, legal) in cases {
+            let mut state: TikiState = serde_json::from_value(state_with_issue(status)).unwrap();
+            let label = format!("{:?} from {}", action, status);
+            let res = apply_work_action(&mut state, "issue:7", &action, NOW);
+            assert_eq!(res.is_ok(), legal, "{}: {:?}", label, res);
+        }
+    }
+
+    /// User decision (#305): a stale executing item resets directly, and the
+    /// result is a valid step/status pair the shim will accept afterwards.
+    #[test]
+    fn reset_from_executing_lands_on_get_pending() {
+        let mut v = state_with_issue("executing");
+        v["activeWork"]["issue:7"]["pipelineStep"] = json!("EXECUTE");
+        let mut state: TikiState = serde_json::from_value(v).unwrap();
+        apply_work_action(&mut state, "issue:7", &WorkAction::Reset, NOW).unwrap();
+        let WorkContext::Issue(ctx) = &state.active_work["issue:7"] else { panic!("issue") };
+        assert_eq!(ctx.status, WorkStatus::Pending);
+        let step = ctx.pipeline_step.clone().expect("step set");
+        assert!(crate::state_transition::step_allows_status(&step, &ctx.status));
+    }
+
+    #[test]
+    fn reset_clears_phase_parallel_group_and_error() {
+        let mut v = state_with_issue("failed");
+        v["activeWork"]["issue:7"]["error"] = json!({ "message": "boom" });
+        v["activeWork"]["issue:7"]["parallelExecution"] =
+            json!({ "phases": [1, 2], "totalInGroup": 2, "startedAt": NOW });
+        let mut state: TikiState = serde_json::from_value(v).unwrap();
+        apply_work_action(&mut state, "issue:7", &WorkAction::Reset, NOW).unwrap();
+        let out = serde_json::to_value(&state).unwrap();
+        let e = &out["activeWork"]["issue:7"];
+        assert_eq!(e["status"], "pending");
+        assert_eq!(e["pipelineStep"], "GET");
+        assert_eq!(e["lastActivity"], NOW);
+        assert!(e.get("phase").is_none());
+        assert!(e.get("parallelExecution").is_none());
+        assert!(e.get("error").is_none());
+    }
+
+    #[test]
+    fn releases_cannot_be_paused_or_reset() {
+        let mut state: TikiState = serde_json::from_str(ALL_FIELDS).unwrap();
+        for action in [WorkAction::Pause, WorkAction::Reset] {
+            let err = apply_work_action(&mut state, "release:v1.2.0", &action, NOW).unwrap_err();
+            assert!(err.contains("release"), "{}", err);
+        }
+    }
+
+    /// SC4 (writer side): Remove leaves a tombstone the reconciler reads.
+    #[test]
+    fn remove_writes_a_tombstone() {
+        let mut state: TikiState = serde_json::from_str(ALL_FIELDS).unwrap();
+        apply_work_action(&mut state, "issue:43", &WorkAction::Remove, NOW).unwrap();
+        assert!(!state.active_work.contains_key("issue:43"));
+        let out = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            out["history"]["removed"],
+            json!([
+                { "workId": "issue:12", "removedAt": "2026-12-08T12:00:00.000Z" },
+                { "workId": "issue:43", "removedAt": NOW }
+            ])
+        );
+        // The rest of history is untouched.
+        let fixture: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        assert_eq!(out["history"]["recentIssues"], fixture["history"]["recentIssues"]);
+        // Removing a missing entry is an error, not a silent no-op.
+        assert!(apply_work_action(&mut state, "issue:43", &WorkAction::Remove, NOW).is_err());
+    }
+
+    #[test]
+    fn tombstones_dedupe_by_work_id_and_expire() {
+        let mut state: TikiState = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "activeWork": {},
+            "history": { "removed": [
+                { "workId": "issue:1", "removedAt": "2026-10-01T00:00:00.000Z" },
+                { "workId": "issue:2", "removedAt": "2026-12-10T00:00:00.000Z" }
+            ] }
+        }))
+        .unwrap();
+        add_removal_tombstone(&mut state, "issue:2", NOW);
+        let out = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            out["history"]["removed"],
+            json!([{ "workId": "issue:2", "removedAt": NOW }]),
+            "issue:1 expired (older than 30 days), issue:2 replaced by the newer tombstone"
+        );
     }
 }

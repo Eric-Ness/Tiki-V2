@@ -6,6 +6,9 @@ import { useProjectsStore, useTikiStateStore, type TikiRelease } from '../../sto
 import { parseDependencies } from './parseDependencies';
 import { derivePhaseProgressFromPlan } from './phaseProgress';
 import type { IssueNodeData } from './IssueNode';
+import { deriveIssueDisplay } from '../../utils/workDisplay';
+import { tikiPathFor } from '../../utils/tikiPath';
+import type { PlanCriterionLike } from '../../utils/criteriaVerification';
 
 type IssueNodeType = Node<IssueNodeData, 'issue'>;
 
@@ -24,7 +27,7 @@ interface FetchedIssue {
   /** Retained from the plan for #257's success-criteria panel. #256 keeps these
    *  in hand (the get_plan call already returns them) so #257 is pure UI; phase
    *  progress itself does not consume them. */
-  successCriteria?: { id: string; description: string; category?: string }[];
+  successCriteria?: PlanCriterionLike[];
   coverageMatrix?: Record<string, number[]>;
 }
 
@@ -33,7 +36,7 @@ interface FetchedIssue {
  *  /IssueDetail.tsx's TikiPlan interface — desktop keeps local type mirrors). */
 interface PlanShape {
   phases?: { number: number; status: string }[];
-  successCriteria?: { id: string; description: string; category?: string }[];
+  successCriteria?: PlanCriterionLike[];
   coverageMatrix?: Record<string, number[]>;
 }
 
@@ -107,9 +110,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     setIsLoading(true);
     setError(null);
 
-    const tikiPath = activeProject?.path
-      ? `${activeProject.path}/.tiki`
-      : undefined;
+    const tikiPath = tikiPathFor(activeProject);
 
     Promise.all(
       release.issues.map(async (issue) => {
@@ -188,7 +189,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     if (relevant.length === 0) return;
 
     const path = projectPathRef.current;
-    const tikiPath = path ? `${path}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(path);
     let cancelled = false;
     Promise.all(
       relevant.map((n) =>
@@ -220,25 +221,24 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     };
   }, [planNonces]);
 
-  // Resolve issue status from Tiki state, falling back to GitHub state
+  // Node status through the single display selector (#222, #310), so the graph
+  // agrees with the board, the sidebar and the detail panel. Maps the derived
+  // display onto the node's smaller status vocabulary.
   const resolveStatus = (issue: FetchedIssue): IssueNodeData['status'] => {
-    // Check active work first
-    const workKey = `issue:${issue.number}`;
-    const work = activeWork[workKey];
-    if (work) {
-      const s = work.status;
-      if (s === 'executing') return 'executing';
-      if (s === 'failed') return 'failed';
-      if (s === 'completed') return 'completed';
-      return 'pending';
+    const display = deriveIssueDisplay({
+      number: issue.number,
+      work: activeWork[`issue:${issue.number}`] ?? null,
+      githubIssueState: issue.state,
+      history: { recentIssues },
+    });
+    if (display.label === 'Failed') return 'failed';
+    if (display.label === 'Executing') return 'executing';
+    if (display.column === 'completed') {
+      // pipelineState 'none' = not tracked by Tiki, just closed on GitHub.
+      return display.pipelineState === 'none' ? 'closed' : 'completed';
     }
-
-    // Check recent completed issues
-    const recent = recentIssues.find((i) => i.number === issue.number);
-    if (recent) return 'completed';
-
-    // Fall back to GitHub state
-    return issue.state === 'closed' ? 'closed' : 'open';
+    if (display.column === 'open') return 'open';
+    return 'pending';
   };
 
   // Live phase progress for the issue that is ACTIVELY executing right now.
@@ -274,7 +274,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
         planByIssue: {} as Record<
           number,
           {
-            successCriteria?: { id: string; description: string; category?: string }[];
+            successCriteria?: PlanCriterionLike[];
             coverageMatrix?: Record<string, number[]>;
             phases?: { number: number; status: string }[];
           }
@@ -290,7 +290,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     const planByIssue: Record<
       number,
       {
-        successCriteria?: { id: string; description: string; category?: string }[];
+        successCriteria?: PlanCriterionLike[];
         coverageMatrix?: Record<string, number[]>;
         phases?: { number: number; status: string }[];
       }

@@ -19,10 +19,17 @@ import { KanbanColumn } from './KanbanColumn';
 import { KanbanCard, type WorkItem } from './KanbanCard';
 import { KanbanFilters } from './KanbanFilters';
 import { getExecuteCommand } from './executeCommand';
-import { collectCompletedIssueNumbers, buildCompletedCards } from './completedColumn';
 import { classifyKanbanMove, type ColumnId } from './kanbanMoves';
 import { useToastStore } from '../../stores/toastStore';
-import { deriveDisplayStatus, type DisplayColumn } from '../../utils/deriveDisplayStatus';
+import { type DisplayColumn } from '../../utils/deriveDisplayStatus';
+import {
+  boardColumnOf,
+  buildBoardColumns,
+  deriveExecuteProgress,
+  unionActiveWorkIssues,
+  workStatusForRouting,
+} from '../../utils/workDisplay';
+import { useActiveWorkSources, useActiveWorkSourcesStore } from '../../hooks/useActiveWorkSources';
 import './kanban.css';
 
 /**
@@ -106,6 +113,11 @@ export function KanbanBoard() {
   const activeWork = useTikiStateStore((s) => s.activeWork);
   const recentIssues = useTikiStateStore((s) => s.recentIssues);
   const recentReleases = useTikiStateStore((s) => s.recentReleases);
+  // activeWork issues the fetched (open-only, capped) list lacks are fetched by
+  // number and unioned into the board (#310), plus plan phases for N/M (#246).
+  useActiveWorkSources();
+  const backfill = useActiveWorkSourcesStore((s) => s.issues);
+  const plans = useActiveWorkSourcesStore((s) => s.plans);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [shipConfirmation, setShipConfirmation] = useState<{ issueNumber: number; title: string } | null>(null);
 
@@ -141,9 +153,11 @@ export function KanbanBoard() {
 
   // Trigger execution for an issue
   const triggerExecution = useCallback(async (issueNumber: number, fromColumn: string) => {
-    const work = activeWork[`issue:${issueNumber}`];
-    const status = work && work.type === 'issue' ? work.status : undefined;
-    const command = getExecuteCommand(issueNumber, fromColumn, status);
+    const command = getExecuteCommand(
+      issueNumber,
+      fromColumn,
+      workStatusForRouting(activeWork[`issue:${issueNumber}`]),
+    );
 
     // Record which terminal this issue's work is running in, so the detail
     // panel can offer a "Jump to terminal" action (#175).
@@ -162,13 +176,19 @@ export function KanbanBoard() {
     }
   }, [activeWork, setActiveView, executeInTerminal, getActiveTerminalId]);
 
+  // The fetched list plus unfetched activeWork issues (#310).
+  const boardIssues = useMemo(
+    () => unionActiveWorkIssues(issues, activeWork, backfill),
+    [issues, activeWork, backfill],
+  );
+
   // Show ship confirmation dialog
   const requestShipConfirmation = useCallback((issueNumber: number) => {
-    const issue = issues.find((i) => i.number === issueNumber);
+    const issue = boardIssues.find((i) => i.number === issueNumber);
     if (issue) {
       setShipConfirmation({ issueNumber, title: issue.title });
     }
-  }, [issues]);
+  }, [boardIssues]);
 
   // Actually trigger the ship command
   const confirmShip = useCallback(async () => {
@@ -204,32 +224,6 @@ export function KanbanBoard() {
   const handleOpenInGitHub = useCallback((issue: GitHubIssue) => {
     window.open(issue.url, '_blank');
   }, []);
-
-  // Resolve the canonical display column for an issue via the single-source-of-
-  // truth selector (issue #222). Replaces the old per-surface statusToColumn
-  // switch + GitHub-state fallback so the board agrees with the detail panel by
-  // construction. Returns null when the issue isn't loaded.
-  const displayColumnFor = useCallback((issueNumber: number): DisplayColumn | null => {
-    const issue = issues.find((i) => i.number === issueNumber);
-    if (!issue) return null;
-    const work = activeWork[`issue:${issueNumber}`];
-    const workLike =
-      work && work.type === 'issue'
-        ? { status: work.status, pipelineStep: work.pipelineStep, parentRelease: work.parentRelease }
-        : null;
-    return deriveDisplayStatus({
-      number: issueNumber,
-      work: workLike,
-      githubState: { state: issue.state.toLowerCase() === 'closed' ? 'closed' : 'open' },
-      history: { recentIssues, recentReleases },
-    }).column;
-  }, [issues, activeWork, recentIssues, recentReleases]);
-
-  // Find which column an issue belongs to (drag handlers consume this). Keeps
-  // the `string | null` contract by routing through the selector.
-  const getIssueColumn = useCallback((issueNumber: number): string | null => {
-    return displayColumnFor(issueNumber);
-  }, [displayColumnFor]);
 
   const handleDragStart = (event: DragStartEvent) => {
     const id = event.active.id as number;
@@ -283,7 +277,7 @@ export function KanbanBoard() {
   };
 
   // Get the issue being dragged for the overlay
-  const activeIssue = activeId ? issues.find((i) => i.number === activeId) : null;
+  const activeIssue = activeId ? boardIssues.find((i) => i.number === activeId) : null;
 
   // Get all issue numbers that are assigned to any release
   const assignedIssueNumbers = useMemo(() => {
@@ -294,86 +288,70 @@ export function KanbanBoard() {
     return assigned;
   }, [tikiReleases]);
 
-  // Filter issues by release and search query
-  const filteredIssues = useMemo(() => {
-    let result: GitHubIssue[];
-
-    if (!releaseFilter) {
-      result = issues;
-    } else if (releaseFilter === 'unassigned') {
-      result = issues.filter((issue) => !assignedIssueNumbers.has(issue.number));
-    } else {
+  // Release filter + search for in-flight cards; Completed cards are
+  // search-filtered only (as before).
+  const matchesSearch = useCallback(
+    (issue: GitHubIssue) => filterIssuesBySearch([issue], searchQuery).length === 1,
+    [searchQuery],
+  );
+  const includeInFlight = useCallback((issue: GitHubIssue) => {
+    if (releaseFilter === 'unassigned') {
+      if (assignedIssueNumbers.has(issue.number)) return false;
+    } else if (releaseFilter) {
       const release = tikiReleases.find((r) => r.version === releaseFilter);
-      if (!release) {
-        result = issues;
-      } else {
-        const releaseIssueNumbers = new Set(release.issues.map((i) => i.number));
-        result = issues.filter((issue) => releaseIssueNumbers.has(issue.number));
-      }
+      if (release && !release.issues.some((i) => i.number === issue.number)) return false;
     }
+    return matchesSearch(issue);
+  }, [releaseFilter, tikiReleases, assignedIssueNumbers, matchesSearch]);
 
-    return filterIssuesBySearch(result, searchQuery);
-  }, [issues, releaseFilter, searchQuery, tikiReleases, assignedIssueNumbers]);
+  // Every card, placed through deriveDisplayStatus (#222). Unions unfetched
+  // activeWork issues (closed on GitHub while in flight keeps its card, with an
+  // anomaly badge) and renders completed-status entries missing from history
+  // (#310). History-only numbers stay out of in-flight columns (#219) unless
+  // an in-flight entry outranks history (#304).
+  const board = useMemo(() => buildBoardColumns({
+    issues,
+    activeWork,
+    history: { recentIssues, recentReleases },
+    backfill,
+    completedCap: 50,
+    include: includeInFlight,
+    includeCompleted: matchesSearch,
+  }), [issues, activeWork, recentIssues, recentReleases, backfill, includeInFlight, matchesSearch]);
 
-  // Create workItems map from activeWork for phase progress display
+  // Column of a card on the board. Placement is computed once, through the
+  // single selector (#222, #310), in buildBoardColumns above. The drag
+  // handlers read it only when called, after render.
+  const getIssueColumn = useCallback((issueNumber: number): string | null => {
+    return boardColumnOf(board, issueNumber);
+  }, [board]);
+
+  // Per-card view data: the derived display plus plan-derived N/M (#246).
   const workItemsMap: Map<number, WorkItem> = useMemo(() => {
     const map = new Map<number, WorkItem>();
-    Object.entries(activeWork).forEach(([key, work]) => {
-      if (key.startsWith('issue:') && work.type === 'issue') {
-        const issueNumber = parseInt(key.replace('issue:', ''), 10);
-        const phase = (work as { phase?: { current?: number; total?: number } }).phase;
-        map.set(issueNumber, {
-          status: work.status as WorkItem['status'],
-          currentPhase: phase?.current,
-          totalPhases: phase?.total,
+    for (const cards of Object.values(board)) {
+      for (const { issue, display } of cards) {
+        const work = activeWork[`issue:${issue.number}`];
+        const progress = work && work.type === 'issue'
+          ? deriveExecuteProgress(plans[issue.number] ?? null, work.phase ?? null)
+          : null;
+        map.set(issue.number, {
+          display,
+          currentPhase: progress?.done,
+          totalPhases: progress?.total,
         });
       }
-    });
+    }
     return map;
-  }, [activeWork]);
+  }, [board, activeWork, plans]);
 
-  // Get set of completed issue numbers from history (for exclusion from other
-  // columns). Uncapped union of recentIssues + every recentReleases[].issues[]
-  // so release-shipped children are excluded from non-completed columns too
-  // (issue #219).
-  const completedIssueNumbers = useMemo(() => {
-    return collectCompletedIssueNumbers(recentIssues, recentReleases);
-  }, [recentIssues, recentReleases]);
-
-  // Synthesized cards for the Completed column: union of recentIssues +
-  // release children, deduped (recentIssues win), sorted desc, capped at 50.
-  const completedCards = useMemo(() => {
-    return buildCompletedCards(recentIssues, recentReleases, 50);
-  }, [recentIssues, recentReleases]);
-
-  // Organize issues into columns based on Tiki work status
+  // Organize cards into the configured columns.
   const columns: ColumnData[] = useMemo(() => {
-    const result = COLUMN_CONFIG.map((col) => {
-      // For the completed column, use the union of recentIssues + release
-      // children from history (capped at 50, deduped — issue #219).
-      if (col.id === 'completed') {
-        return {
-          ...col,
-          issues: applyColumnOrder(filterIssuesBySearch(completedCards, searchQuery), orderByColumn[col.id]),
-        };
-      }
-
-      const colIssues = filteredIssues.filter((issue) => {
-        // Belt-and-suspenders exclusion: anything in the release-children union
-        // stays out of non-completed columns even if it's somehow absent from
-        // the selector's history input (issue #219). Agrees with the selector,
-        // which already returns 'completed' for history/closed items.
-        if (completedIssueNumbers.has(issue.number)) {
-          return false;
-        }
-
-        // Single source of truth for column placement (issue #222).
-        return displayColumnFor(issue.number) === col.id;
-      });
-      return { ...col, issues: applyColumnOrder(colIssues, orderByColumn[col.id]) };
-    });
-    return result;
-  }, [filteredIssues, displayColumnFor, completedCards, completedIssueNumbers, searchQuery, orderByColumn]);
+    return COLUMN_CONFIG.map((col) => ({
+      ...col,
+      issues: applyColumnOrder(board[col.id as DisplayColumn].map((c) => c.issue), orderByColumn[col.id]),
+    }));
+  }, [board, orderByColumn]);
 
   return (
     <DndContext
@@ -392,7 +370,7 @@ export function KanbanBoard() {
         <div className="kanban-columns">
           {columns.map((column) => {
             const hasFailed = column.issues.some(
-              (issue) => workItemsMap.get(issue.number)?.status === 'failed'
+              (issue) => workItemsMap.get(issue.number)?.display.label === 'Failed'
             );
             return (
               <KanbanColumn
@@ -416,6 +394,7 @@ export function KanbanBoard() {
         {activeIssue ? (
           <KanbanCard
             issue={activeIssue}
+            workItem={workItemsMap.get(activeIssue.number)}
             isDragging
             columnId="drag-overlay"
             surfaceIssueNumbers={[]}

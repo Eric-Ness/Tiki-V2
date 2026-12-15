@@ -2,6 +2,9 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Unknown JSON fields carried through a read-modify-write untouched (#311).
+pub type Extra = serde_json::Map<String, serde_json::Value>;
+
 /// Main Tiki state structure matching state.schema.json
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +15,10 @@ pub struct TikiState {
     pub active_work: HashMap<String, WorkContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history: Option<History>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 fn default_schema_version() -> u32 {
@@ -55,6 +62,12 @@ pub struct IssueContext {
     pub commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IssueError>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 // --- Raw helper structs for deserializing both old and new formats ---
@@ -112,6 +125,12 @@ struct RawIssueContext {
     parent_release: Option<String>,
     #[serde(default)]
     pipeline_history: Option<Vec<PipelineStepRecord>>,
+    #[serde(default)]
+    error: Option<IssueError>,
+    // Everything not named above (#311). Legacy keys consumed above
+    // (issueNumber, title, phases, currentPhase, ...) are normalized away.
+    #[serde(flatten)]
+    extra: Extra,
 }
 
 /// Leniently deserialize phase progress — returns None if unparseable instead of erroring
@@ -216,6 +235,7 @@ impl<'de> Deserialize<'de> for IssueContext {
             url: None,
             created_at: None,
             updated_at: None,
+            extra: Extra::new(),
         });
 
         // Normalize phase: prefer new flat format, then old/array phases, then flat currentPhase/totalPhases
@@ -230,6 +250,8 @@ impl<'de> Deserialize<'de> for IssueContext {
                         total: p.total,
                         current,
                         status,
+                        heal_attempts: None,
+                        extra: Extra::new(),
                     })
                 }
                 Some(RawPhasesVariant::Array(arr)) => {
@@ -259,7 +281,13 @@ impl<'de> Deserialize<'de> for IssueContext {
                             PhaseStatus::Skipped => PhaseProgressStatus::Skipped,
                         })
                         .unwrap_or(PhaseProgressStatus::Pending);
-                    Some(PhaseProgress { total, current, status })
+                    Some(PhaseProgress {
+                        total,
+                        current,
+                        status,
+                        heal_attempts: None,
+                        extra: Extra::new(),
+                    })
                 }
                 None => {
                     // Fall back to flat currentPhase/totalPhases without phases array
@@ -268,6 +296,8 @@ impl<'de> Deserialize<'de> for IssueContext {
                             total,
                             current,
                             status: PhaseProgressStatus::Executing,
+                            heal_attempts: None,
+                            extra: Extra::new(),
                         }),
                         _ => None,
                     }
@@ -294,6 +324,8 @@ impl<'de> Deserialize<'de> for IssueContext {
             yolo: raw.yolo,
             commit: raw.commit,
             parent_release: raw.parent_release,
+            error: raw.error,
+            extra: raw.extra,
         })
     }
 }
@@ -330,6 +362,10 @@ pub struct IssueRef {
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Phase progress tracking
@@ -339,6 +375,66 @@ pub struct PhaseProgress {
     pub total: u32,
     pub current: u32,
     pub status: PhaseProgressStatus,
+    /// Auto-heal attempts for this phase, appended by `state.mjs heal-attempt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_attempts: Option<Vec<HealAttempt>>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// One auto-heal attempt (`state.mjs heal-attempt`, #275).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealAttempt {
+    pub ts: String,
+    pub category: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Error details on a failed issue entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Error details on a failed release entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Parallel execution tracking (optional, present only during multi-phase parallel groups).
@@ -357,6 +453,10 @@ pub struct ParallelExecution {
     pub total_in_group: u32,
     /// ISO timestamp when the group started
     pub started_at: String,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Status of the current phase
@@ -379,10 +479,21 @@ pub struct ReleaseContext {
     pub status: WorkStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_step: Option<PipelineStep>,
+    /// Current phase of the release's current issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PhaseProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_execution: Option<ParallelExecution>,
     #[serde(default)]
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReleaseError>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Reference to a release
@@ -398,6 +509,16 @@ pub struct ReleaseRef {
     pub completed_issues: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
+    /// Issues in the wave currently running (`state.mjs release-wave --current`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_issues: Option<Vec<u32>>,
+    /// Branches the cascade already merged (`state.mjs release-wave --completed-branch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_branches: Option<Vec<String>>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Status of a work context
@@ -444,11 +565,31 @@ pub struct History {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_completed_issue: Option<CompletedIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_completed_release: Option<CompletedRelease>,
+    pub last_completed_release: Option<CompletedReleaseRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_issues: Option<Vec<CompletedIssue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_releases: Option<Vec<CompletedReleaseRecord>>,
+    /// Tombstones for entries removed by hand. The reconciler does not
+    /// bootstrap an entry back from evidence older than its tombstone (#311).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<RemovedRecord>>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Tombstone for a removed activeWork entry (#311).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedRecord {
+    pub work_id: String,
+    pub removed_at: String,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,13 +599,12 @@ pub struct CompletedIssue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub completed_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletedRelease {
-    pub version: String,
-    pub completed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_release: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +616,12 @@ pub struct CompletedReleaseRecord {
     pub completed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Fields this struct does not model. Kept so a desktop write never strips
+    /// what another writer put there (#311).
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Deserialize an optional field that may be a single string or an array of strings
@@ -525,6 +671,12 @@ pub struct TikiPlan {
     pub audited: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audited_at: Option<String>,
+    /// Test files locked against Edit/Write while the issue is at EXECUTE (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_files: Option<Vec<String>>,
+    /// Warnings from the last `plan.mjs red-check` run (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdd_warnings: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +696,66 @@ pub struct SuccessCriterion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub description: String,
+    /// Set only from stored evidence (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// `auto` | `manual`; absent = legacy (treated as manual). Kept as a string
+    /// so an unknown value never fails the whole plan read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CriterionCheck>,
+    /// Latest proof: a `verify-criteria --run` result or a manual mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CriterionEvidence>,
+    /// The `plan.mjs red-check` run before implementation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_evidence: Option<CriterionEvidence>,
+}
+
+/// Executable check of an auto success criterion (#314).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionCheck {
+    pub command: String,
+    #[serde(default)]
+    pub expect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Stored proof for a success criterion (#314): a check run or a manual mark.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionEvidence {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -683,6 +895,62 @@ pub struct DiagnosticsReport {
     /// healthy.
     #[serde(default)]
     pub stale_active_plans: Vec<StaleActivePlan>,
+    /// Tiki v1 leftovers in the project (#303): v1 command files still in
+    /// `.claude/commands/tiki/` and an orphaned `.tiki/state/current.json`.
+    #[serde(default)]
+    pub legacy_artifacts: LegacyArtifacts,
+    /// Summary of `.tiki/insights/findings.ndjson` (#306): `dropped-step`
+    /// (a command ended its turn without its `state.mjs step` call) and
+    /// `step-rejected` (the shim refused a step). An append-only history log,
+    /// so the panel shows it as information, never as a warning.
+    #[serde(default)]
+    pub workflow_findings: WorkflowFindings,
+    /// Runtime state files that git still tracks (#307), as project-relative
+    /// forward-slash paths (`.tiki/state.json`, `.tiki/journal.ndjson`). They
+    /// are per-machine and rewritten constantly; tracked, every checkout /
+    /// merge / pull replaces live state with a commit snapshot. Empty =
+    /// healthy (untracked, not a git repo, or git unavailable).
+    #[serde(default)]
+    pub tracked_runtime_state: Vec<String>,
+}
+
+/// Tiki v1 leftovers (#303). The v1 commands read `.tiki/state/current.json`,
+/// which nothing in v2 writes, so they show frozen state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyArtifacts {
+    /// Project-relative, forward-slash paths of legacy command files, sorted
+    /// (e.g. `.claude/commands/tiki/whats-next.md`). The list of legacy names
+    /// is `LEGACY_COMMAND_NAMES` in packages/framework/scripts/legacy-files.mjs.
+    pub legacy_command_files: Vec<String>,
+    /// Whether `.tiki/state/current.json` exists.
+    pub orphaned_state_view: bool,
+}
+
+/// Summary of the workflow findings log (#306).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFindings {
+    /// Parseable lines in the log.
+    pub total: usize,
+    /// Count per `kind` (`dropped-step`, `step-rejected`, ...).
+    pub by_kind: std::collections::BTreeMap<String, usize>,
+    /// The newest entries, newest first (at most `WORKFLOW_FINDINGS_RECENT`).
+    pub recent: Vec<WorkflowFinding>,
+}
+
+/// One line of `.tiki/insights/findings.ndjson`. Fields other than `kind`
+/// are optional: the two writers (detect-drops.mjs, state.mjs) set different
+/// ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFinding {
+    pub ts: Option<String>,
+    pub kind: String,
+    pub command: Option<String>,
+    pub work_id: Option<String>,
+    pub step: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// One active-location plan file whose issue already finished (#301) — surfaced

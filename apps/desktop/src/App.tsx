@@ -11,6 +11,7 @@ import { ReleasesSection } from "./components/sidebar/ReleasesSection";
 import { ResearchSection } from "./components/sidebar/ResearchSection";
 import { StateSection } from "./components/sidebar/StateSection";
 import { ClaudeUsageSection } from "./components/sidebar/ClaudeUsageSection";
+import { TikiSyncStatus } from "./components/sidebar/TikiSyncStatus";
 import { TerminalPane } from "./components/terminal";
 // DetailEmptyState stays eager (tiny, shown instantly when nothing is selected).
 // The real detail panels are lazy (#263): they pull MarkdownRenderer → react-markdown
@@ -37,10 +38,12 @@ import { CreateRepoDialog } from "./components/CreateRepoDialog";
 import { CommandPalette, ErrorBoundary, KeyboardShortcuts } from "./components/ui";
 import { useCommandActions, useStaleWorkDetection, useTikiFileSync, useGithubFreshness, useBulkYoloCascade } from "./hooks";
 import { StateRecoveryDialog } from "./components/recovery";
+import { useLoadTimeDoctor } from "./hooks/useLoadTimeDoctor";
 import { useLayoutStore, useDetailStore, useIssuesStore, useReleasesStore, useProjectsStore, useTikiReleasesStore, useTikiStateStore, useTerminalStore, usePullRequestsStore, useCommandPaletteStore, useSettingsStore } from "./stores";
 import type { GitHubIssue } from "./stores";
 import { terminalFocusRegistry } from "./stores/terminalStore";
-import { syncTikiStateStore, type TikiState } from "./utils/tikiStateSync";
+import { runGuardedLoad, switchTikiProject, syncTikiStateStore, type TikiState } from "./utils/tikiStateSync";
+import { tikiPathFor } from "./utils/tikiPath";
 import "./App.css";
 import "./components/layout/layout.css";
 
@@ -169,48 +172,43 @@ function App() {
   // Hoisted into useCallback so the recovery dialog's `onRecovered` handler
   // can re-trigger it after a successful restore/start-fresh action.
   const loadState = useCallback(async () => {
-    if (!activeProject) {
-      // No active project, use default cwd-based path
-      try {
-        const path = await invoke<string>("get_tiki_path");
-        setTikiPath(path);
-        console.log("Tiki path (default):", path);
+    const projectPath = activeProject?.path ?? null;
+    // A real project switch clears every .tiki-derived store first and
+    // invalidates in-flight reads for the old project (#309), so a project
+    // without state shows an empty board, never the previous project's.
+    if (switchTikiProject(projectPath)) {
+      prevStateRef.current = null;
+      setState(null);
+      setError("");
+    }
 
-        const currentState = await invoke<TikiState | null>("get_state", {});
-        console.log("State loaded:", currentState);
-        prevStateRef.current = currentState;
-        setState(currentState);
-        setRecoveryError(null);
-        // Sync parsed state into tikiStateStore (Kanban / Completed column).
-        syncTikiStateStore(currentState);
-      } catch (e) {
-        console.error("Error loading state:", e);
-        setError(String(e));
-        setRecoveryError(String(e));
-      }
+    // No project, no state: the backend no longer falls back to its own
+    // cwd when the path is missing (#313).
+    const projectTikiPath = tikiPathFor(activeProject);
+    setTikiPath(projectTikiPath ?? "");
+    if (!projectTikiPath) {
+      prevStateRef.current = null;
+      setState(null);
       return;
     }
 
-    // Use the active project's .tiki path
-    const projectTikiPath = `${activeProject.path}/.tiki`;
-    setTikiPath(projectTikiPath);
-    console.log("Tiki path (project):", projectTikiPath);
-
-    try {
-      const currentState = await invoke<TikiState | null>("get_state", {
-        tikiPath: projectTikiPath,
-      });
-      console.log("State loaded:", currentState);
-      prevStateRef.current = currentState;
-      setState(currentState);
-      setRecoveryError(null);
-      // Sync parsed state into tikiStateStore (Kanban / Completed column).
-      syncTikiStateStore(currentState);
-    } catch (e) {
-      console.error("Error loading state:", e);
-      setError(String(e));
-      setRecoveryError(String(e));
-    }
+    await runGuardedLoad(
+      "state",
+      projectPath,
+      () => invoke<TikiState | null>("get_state", { tikiPath: projectTikiPath }),
+      (currentState) => {
+        prevStateRef.current = currentState;
+        setState(currentState);
+        setError("");
+        setRecoveryError(null);
+        // Sync parsed state into tikiStateStore (Kanban / Completed column).
+        syncTikiStateStore(currentState);
+      },
+      (e) => {
+        setError(String(e));
+        setRecoveryError(String(e));
+      },
+    );
   }, [activeProject]);
 
   // Load initial state when active project changes
@@ -224,6 +222,8 @@ function App() {
   // activeProject / settings change, preserving the original behavior.
   const advanceBulkYolo = useBulkYoloCascade();
   useTikiFileSync({ activeProjectPath: activeProject?.path ?? null, prevStateRef, setState, bumpDetailRefresh, onStateChange: advanceBulkYolo });
+  // #312: surface stale defs/plans (and tracked runtime state) on project load.
+  useLoadTimeDoctor(tikiPath);
   useGithubFreshness(bumpDetailRefresh);
 
   const handleResetLayout = () => {
@@ -301,6 +301,7 @@ function App() {
           <div className="sidebar-content">
             <div className="sidebar-sections">
               {/* Active Work at the top for visibility */}
+              <TikiSyncStatus />
               {state && (
                 <StateSection activeWork={activeWork} staleFlags={staleFlags} />
               )}

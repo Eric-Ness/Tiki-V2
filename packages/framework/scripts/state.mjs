@@ -11,17 +11,52 @@
  *
  * Subcommands:
  *
- *   transition <work-id> --to-status <s> [--to-step <S>] [--phase-*] ...
+ *   step <work-id> <STEP> [--outcome start|ok|fail|pause] [--reason "..."]
+ *        [--title "..."] [--phase-current N --phase-total T --phase-status S]
+ *        [--parent-release V] [--release-issues "1,2"] [--reopen]
+ *     THE call framework commands make at each step boundary (#306): journal
+ *     line + transition (+ plan `audited` on AUDIT ok) under one lock. Prints
+ *     a `TIKI-STATE: ...` line. An illegal move writes a `rejected` journal
+ *     line and a `step-rejected` finding, prints `TIKI-STATE: REJECTED ...`
+ *     with a STOP instruction, and exits 1. AUDIT ok is also rejected when an
+ *     `auto` success criterion has no usable check (#314).
+ *
+ *     A child of an unfinished release (one that lists the issue) gets
+ *     parentRelease even when --parent-release was not passed (#308).
+ *
+ *   ship-finalize <issue> [--title "..."] [--completed-at ISO]
+ *     The whole SHIP teardown in one locked call (#307): history record,
+ *     then remove the entry (or mark a release child completed), then archive
+ *     the plan, then a SHIP `ok` journal line. ship.md runs it BEFORE
+ *     `git commit` so the ship commit contains the teardown. Idempotent.
+ *     Refuses (TIKI-STATE: REJECTED, exit 1, nothing written) unless every
+ *     `auto` success criterion has passing check evidence newer than its red
+ *     evidence (the #314 SHIP gate; see shipGateProblems).
+ *
+ *   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
+ *   release archive <version> [--completed-at ISO]
+ *     Own the release-definition lifecycle (#312): create writes
+ *     releases/<version>.json; archive marks it shipped and moves it to
+ *     releases/archive/. release.md never writes or moves defs itself.
+ *
+ *   transition <work-id> --to-status <s> [--to-step <S>] [--phase-*] [--reopen] ...
  *     Mutate status / step / phase on an activeWork entry (creating it if
- *     this is the first transition). Validates against the legal table.
+ *     this is the first transition). Validates against the legal table, the
+ *     reopen gate (leaving `completed` needs --reopen) and the step/status
+ *     table (#305). Commands no longer call this directly; use `step`.
+ *
+ *   findings [--json] [--limit N]
+ *     Summarize .tiki/insights/findings.ndjson (dropped-step / step-rejected).
+ *     Read-only, always exits 0. Surfaced by /tiki:version.
  *
  *   get <work-id> [--field <path>]
  *     Read an activeWork entry. With --field, returns just that
  *     dot-path (scalars print raw, objects/arrays as JSON).
  *
  *   remove <work-id>
- *     Delete activeWork[workId]. Used by ship.md when finalizing a
- *     standalone issue.
+ *     Delete activeWork[workId] and leave a history.removed tombstone so
+ *     the reconciler does not bootstrap it back from older evidence (#311).
+ *     Used by release.md's teardown (ship.md uses ship-finalize since #307).
  *
  *   append-history issue --number N --title "..." [--completed-at ISO]
  *   append-history release --version V [--issues "1,2,3"] [--tag T] [--completed-at ISO]
@@ -124,12 +159,29 @@ import process from "node:process";
 const LEGAL = {
   pending: new Set(["reviewing", "planning", "executing", "paused", "failed"]),
   reviewing: new Set(["planning", "executing", "paused", "failed"]),
-  planning: new Set(["executing", "paused", "failed"]),
-  executing: new Set(["shipping", "paused", "failed", "completed"]),
-  shipping: new Set(["completed", "failed"]),
+  planning: new Set(["reviewing", "executing", "paused", "failed"]),
+  executing: new Set(["pending", "reviewing", "planning", "shipping", "paused", "failed", "completed"]),
+  shipping: new Set(["completed", "paused", "failed"]),
   paused: new Set(["pending", "reviewing", "planning", "executing", "shipping"]),
-  failed: new Set(["pending", "reviewing", "planning", "executing"]),
-  completed: new Set(), // terminal
+  failed: new Set(["pending", "reviewing", "planning", "executing", "shipping", "completed"]),
+  completed: new Set(["pending"]), // reopen only: needs --reopen (REOPEN_FROM)
+};
+
+// Statuses whose outgoing edges are a REOPEN (#305): legal only with an
+// explicit --reopen flag, so a re-run or the reconciler can never resurrect
+// shipped work by accident. Mirrors REOPEN_FROM in transitions.ts.
+const REOPEN_FROM = new Set(["completed"]);
+
+// Which statuses each pipeline step may be recorded with (#305). Mirrors
+// STEP_STATUSES in transitions.ts and step_allows_status in
+// state_transition.rs (the parity test parses this block).
+const STEP_STATUSES = {
+  GET: new Set(["pending", "paused", "failed"]),
+  REVIEW: new Set(["reviewing", "paused", "failed"]),
+  PLAN: new Set(["planning", "paused", "failed"]),
+  AUDIT: new Set(["planning", "paused", "failed"]),
+  EXECUTE: new Set(["executing", "completed", "paused", "failed"]),
+  SHIP: new Set(["shipping", "completed", "paused", "failed"]),
 };
 
 // ---------------------------------------------------------------------------
@@ -168,8 +220,7 @@ const VALID_STEPS = ["GET", "REVIEW", "PLAN", "AUDIT", "EXECUTE", "SHIP"];
 // schema: config.schema.json $defs.autoHealConfig.properties.categories.items.enum
 const VALID_HEAL_CATEGORY = ["build-error", "type-error", "test-failure", "lint-error", "other"];
 
-// Heal outcome — not a schema enum (HealAttempt records are schema-loose), but
-// pinned here so the heal-attempt subcommand validates it.
+// schema: state.schema.json $defs.healAttempt.properties.outcome.enum (#311)
 const VALID_HEAL_OUTCOME = ["success", "failure"];
 
 // Set-wrapped lookups (membership checks below use these; the arrays above are
@@ -185,10 +236,47 @@ const VALID_HEAL_OUTCOME_SET = new Set(VALID_HEAL_OUTCOME);
 // truth for "which step is further along" instead of drifting copies.
 const STEP_ORDER = { GET: 0, REVIEW: 1, PLAN: 2, AUDIT: 3, EXECUTE: 4, SHIP: 5 };
 
-function isLegalTransition(from, to) {
+function isLegalTransition(from, to, opts = {}) {
   if (from === to) return true;
   const allowed = LEGAL[from];
-  return allowed ? allowed.has(to) : false;
+  if (!allowed || !allowed.has(to)) return false;
+  if (REOPEN_FROM.has(from) && opts.reopen !== true) return false;
+  return true;
+}
+
+/** True when `from -> to` is a table edge that needs the explicit reopen flag. */
+function requiresReopen(from, to) {
+  return from !== to && REOPEN_FROM.has(from) && Boolean(LEGAL[from] && LEGAL[from].has(to));
+}
+
+/** True when `status` may be recorded alongside pipeline `step` (#305). */
+function stepAllowsStatus(step, status) {
+  const allowed = STEP_STATUSES[step];
+  return allowed ? allowed.has(status) : false;
+}
+
+/**
+ * Validate a would-be transition WITHOUT exiting. Returns null when legal, or
+ * a human-readable reason string. Shared by applyTransition (which dies on a
+ * reason) and the `step` subcommand (which turns it into a STOP instruction).
+ */
+function transitionProblem(existing, toStatus, toStep, opts = {}) {
+  if (existing) {
+    const from = existing.status;
+    if (!isLegalTransition(from, toStatus, opts)) {
+      if (requiresReopen(from, toStatus)) {
+        return `${from} -> ${toStatus} reopens finished work and needs the explicit --reopen flag`;
+      }
+      return `${from} -> ${toStatus} is not in the transition table`;
+    }
+  }
+  const step = toStep || (existing ? existing.pipelineStep : undefined);
+  if (step && VALID_STEPS_SET.has(step) && !stepAllowsStatus(step, toStatus)) {
+    return `status '${toStatus}' contradicts step ${step} (allowed with ${step}: ${[
+      ...STEP_STATUSES[step],
+    ].join(", ")})`;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -338,16 +426,60 @@ function readState(tikiPath) {
   }
 }
 
-function writeStateAtomic(tikiPath, state) {
+// ---------------------------------------------------------------------------
+// Temp names and rename retry (#311).
+//
+// Every writer used to share `state.json.tmp`, so two writers could truncate
+// each other's half-written temp file. tmpPathFor() gives each write its own
+// name (pid + time + counter, still ending in .tmp so the desktop watcher
+// ignores it and its startup sweep removes leftovers).
+//
+// On Windows a rename onto a file that a reader (the desktop watcher) has open
+// fails with EPERM/EBUSY/EACCES for a few milliseconds. renameWithRetry() backs
+// off and retries those instead of failing the whole transition.
+// ---------------------------------------------------------------------------
+
+let TMP_COUNTER = 0;
+
+function tmpPathFor(file) {
+  TMP_COUNTER += 1;
+  return `${file}.${process.pid}.${Date.now().toString(36)}.${TMP_COUNTER}.tmp`;
+}
+
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_BACKOFF_MS = [10, 20, 40, 80, 160, 320, 640];
+
+/**
+ * fs.renameSync with backoff on the transient Windows errors above. Other
+ * errors, and the last retryable one, are thrown. `opts.renameSync` and
+ * `opts.sleep` are injectable for tests.
+ */
+function renameWithRetry(from, to, opts = {}) {
+  const rename = opts.renameSync ?? fs.renameSync;
+  const sleep = opts.sleep ?? sleepSync;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(from, to);
+      return attempt;
+    } catch (e) {
+      if (!RETRYABLE_RENAME_CODES.has(e?.code) || attempt >= RENAME_BACKOFF_MS.length) {
+        throw e;
+      }
+      sleep(RENAME_BACKOFF_MS[attempt]);
+    }
+  }
+}
+
+function writeStateAtomic(tikiPath, state, opts = {}) {
   if (!fs.existsSync(tikiPath)) {
     fs.mkdirSync(tikiPath, { recursive: true });
   }
   const stateFile = path.join(tikiPath, "state.json");
-  const tmp = stateFile + ".tmp";
+  const tmp = tmpPathFor(stateFile);
   const json = JSON.stringify(state, null, 2);
   try {
     fs.writeFileSync(tmp, json, "utf-8");
-    fs.renameSync(tmp, stateFile);
+    renameWithRetry(tmp, stateFile, opts);
   } catch (e) {
     // Best-effort cleanup of the temp file.
     try {
@@ -377,6 +509,11 @@ function writeStateAtomic(tikiPath, state) {
 
 let HELD_LOCK = null;
 
+/** Synchronous sleep with zero deps (no busy-spin). */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function releaseHeldLock() {
   if (!HELD_LOCK) return;
   const { fd, path: lockPath } = HELD_LOCK;
@@ -397,10 +534,6 @@ function releaseHeldLock() {
 // transition inside the lock never leaves the lockfile behind.
 process.on("exit", releaseHeldLock);
 
-/** Synchronous sleep with zero deps (no busy-spin). */
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
 
 /**
  * Run `fn` while holding an exclusive lock on `<tikiPath>/state.json.lock`.
@@ -525,12 +658,11 @@ function applyTransition(state, input) {
   const existing = state.activeWork[workId];
   const now = new Date().toISOString();
 
-  if (existing) {
-    // Existing entry — validate the transition first.
-    const fromStatus = existing.status;
-    if (!isLegalTransition(fromStatus, toStatus)) {
-      die(1, `illegal transition for ${workId}: ${fromStatus} -> ${toStatus}`);
-    }
+  // Validate the transition (table + reopen flag) and the resulting
+  // step/status pair (#305) before touching anything.
+  const problem = transitionProblem(existing, toStatus, toStep, { reopen: input.reopen === true });
+  if (problem) {
+    die(1, `illegal transition for ${workId}: ${problem}`);
   }
 
   // Build / update the entry.
@@ -697,6 +829,7 @@ function handleTransition(args) {
       parentRelease: parentRelease !== undefined ? parentRelease : undefined,
       issue,
       release,
+      reopen: args.reopen === true,
     });
     if (!dryRun) {
       writeStateAtomic(tikiPath, state);
@@ -743,6 +876,32 @@ function handleGet(args) {
 // Subcommand: remove
 // ---------------------------------------------------------------------------
 
+// Tombstones outlive the 14-day bootstrap window with margin. Mirrors
+// TOMBSTONE_TTL_DAYS in apps/desktop/src-tauri/src/commands.rs.
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Record in history.removed that `workId` was removed at `nowIso` (#311). The
+ * reconciler will not bootstrap the entry back from a plan or journal line
+ * older than this. One tombstone per work id (newest wins); tombstones older
+ * than TOMBSTONE_TTL_MS are dropped. Mirrors add_removal_tombstone in
+ * commands.rs (the desktop Remove action).
+ */
+function addRemovalTombstone(state, workId, nowIso) {
+  state.history = state.history || {};
+  const nowMs = Date.parse(nowIso);
+  const prev = Array.isArray(state.history.removed) ? state.history.removed : [];
+  const kept = prev.filter((r) => {
+    if (!r || r.workId === workId) return false;
+    const t = Date.parse(r.removedAt);
+    if (Number.isNaN(t) || Number.isNaN(nowMs)) return true;
+    return nowMs - t <= TOMBSTONE_TTL_MS;
+  });
+  kept.push({ workId, removedAt: nowIso });
+  state.history.removed = kept;
+  return state;
+}
+
 function handleRemove(args) {
   const workId = args._[1];
   if (!workId) {
@@ -762,6 +921,7 @@ function handleRemove(args) {
       die(1, `no active work for '${workId}'`);
     }
     delete state.activeWork[workId];
+    addRemovalTombstone(state, workId, new Date().toISOString());
     if (!dryRun) {
       writeStateAtomic(tikiPath, state);
     }
@@ -909,7 +1069,7 @@ const JOURNAL_FILE = "journal.ndjson";
  * failure (truthy/falsy contract — callers that only care about success can
  * treat the result as a boolean).
  */
-function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, title } = {}) {
+function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, title, extra } = {}) {
   try {
     if (!workId || !step) return false;
     if (!fs.existsSync(tikiPath)) {
@@ -922,6 +1082,7 @@ function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, ti
       event,
       ...(phase ? { phase } : {}),
       ...(title ? { title } : {}),
+      ...(extra && typeof extra === "object" ? extra : {}),
     };
     fs.appendFileSync(path.join(tikiPath, JOURNAL_FILE), JSON.stringify(entry) + "\n", "utf-8");
     return entry;
@@ -936,7 +1097,15 @@ function appendJournalEntry(tikiPath, { workId, step, event = "start", phase, ti
  * from an append racing a prune rewrite degrades to "that one line is lost",
  * never to a read failure. Returns [] when the journal doesn't exist.
  */
-function readJournalEntries(tikiPath) {
+// Journal events that are NOT "a step ran" (#306): prompt-hook invocation
+// records, step calls the shim rejected, and failures recorded for work that
+// has no entry. They are kept in the file for the drop detector but hidden
+// from step-floor / bootstrap readers by default, so they can never raise a
+// floor or resurrect an entry.
+const NON_STEP_EVENTS = new Set(["invoked", "rejected", "abort", "noop"]);
+
+function readJournalEntries(tikiPath, opts = {}) {
+  const includeAll = opts.all === true;
   const journalFile = path.join(tikiPath, JOURNAL_FILE);
   let raw;
   try {
@@ -950,6 +1119,7 @@ function readJournalEntries(tikiPath) {
     try {
       const parsed = JSON.parse(line);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (!includeAll && NON_STEP_EVENTS.has(parsed.event)) continue;
         entries.push(parsed);
       }
     } catch {
@@ -1010,11 +1180,18 @@ function pruneJournal(tikiPath, state) {
   }
 
   const history = (state && state.history) || {};
-  const shippedIssues = new Set(
-    (Array.isArray(history.recentIssues) ? history.recentIssues : [])
-      .filter((r) => r && r.number !== undefined)
-      .map((r) => String(r.number))
-  );
+  // number -> newest completedAt (ms; NaN when the record has none). A journal
+  // line newer than its issue's ship belongs to a later round of work on the
+  // same issue (#304) and must survive pruning.
+  const shippedIssues = new Map();
+  for (const r of Array.isArray(history.recentIssues) ? history.recentIssues : []) {
+    if (!r || r.number === undefined) continue;
+    const key = String(r.number);
+    const done = Date.parse(r.completedAt);
+    const prev = shippedIssues.get(key);
+    if (prev === undefined) shippedIssues.set(key, done);
+    else if (!Number.isNaN(done) && (Number.isNaN(prev) || done > prev)) shippedIssues.set(key, done);
+  }
   const shippedReleases = new Set(
     (Array.isArray(history.recentReleases) ? history.recentReleases : [])
       .filter((r) => r && r.version !== undefined)
@@ -1035,7 +1212,12 @@ function pruneJournal(tikiPath, state) {
     let prunable = false;
     if (typeof workId === "string") {
       if (workId.startsWith("issue:")) {
-        prunable = shippedIssues.has(workId.slice("issue:".length));
+        const key = workId.slice("issue:".length);
+        if (shippedIssues.has(key)) {
+          const done = shippedIssues.get(key);
+          const ts = Date.parse(entry.ts);
+          prunable = Number.isNaN(done) || Number.isNaN(ts) || ts <= done;
+        }
       } else if (workId.startsWith("release:")) {
         prunable = shippedReleases.has(workId.slice("release:".length));
       }
@@ -1052,10 +1234,10 @@ function pruneJournal(tikiPath, state) {
     return 0;
   }
 
-  const tmp = journalFile + ".tmp";
+  const tmp = tmpPathFor(journalFile);
   try {
     fs.writeFileSync(tmp, kept.length > 0 ? kept.join("\n") + "\n" : "", "utf-8");
-    fs.renameSync(tmp, journalFile);
+    renameWithRetry(tmp, journalFile);
   } catch {
     try {
       fs.unlinkSync(tmp);
@@ -1557,6 +1739,1047 @@ function handleReleaseWave(args) {
 }
 
 // ---------------------------------------------------------------------------
+// Findings log (#306): .tiki/insights/findings.ndjson
+//
+// One JSON object per line: { ts, kind, command?, workId?, step?, detail, ... }.
+// Kinds written today:
+//   dropped-step   — the Stop-hook detector saw a /tiki:<cmd> invocation with
+//                    no matching `state.mjs step` call (detect-drops.mjs)
+//   step-rejected  — a `state.mjs step` call the shim refused (illegal move)
+// Append-only, never throws: a findings failure must not break a command.
+// ---------------------------------------------------------------------------
+
+const INSIGHTS_DIR = "insights";
+const FINDINGS_FILE = "findings.ndjson";
+
+function findingsPath(tikiPath) {
+  return path.join(tikiPath, INSIGHTS_DIR, FINDINGS_FILE);
+}
+
+function appendFinding(tikiPath, finding) {
+  try {
+    const dir = path.join(tikiPath, INSIGHTS_DIR);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const line = { ts: new Date().toISOString(), ...finding };
+    fs.appendFileSync(findingsPath(tikiPath), JSON.stringify(line) + "\n", "utf-8");
+    return line;
+  } catch {
+    return false;
+  }
+}
+
+function readFindings(tikiPath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(findingsPath(tikiPath), "utf-8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) out.push(parsed);
+    } catch {
+      /* torn line — skip */
+    }
+  }
+  return out;
+}
+
+/**
+ * Subcommand: findings [--json] [--limit N]
+ * Summarize the findings log: totals by kind and by command/step, then the
+ * newest N entries. Read-only; always exits 0.
+ */
+function handleFindings(args) {
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const findings = readFindings(tikiPath);
+  const limitRaw = Number(args.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 10;
+
+  const byKind = {};
+  const byCommand = {};
+  for (const f of findings) {
+    const kind = typeof f.kind === "string" ? f.kind : "unknown";
+    byKind[kind] = (byKind[kind] || 0) + 1;
+    const key = `${f.command ? "/tiki:" + f.command : "?"} ${f.step || (f.expected || []).join("|") || ""}`.trim();
+    byCommand[key] = (byCommand[key] || 0) + 1;
+  }
+  const recent = findings.slice(-limit).reverse();
+
+  if (args.json === true) {
+    process.stdout.write(
+      JSON.stringify({ total: findings.length, byKind, byCommand, recent }, null, 2) + "\n"
+    );
+    return;
+  }
+  if (findings.length === 0) {
+    process.stdout.write("No findings recorded (.tiki/insights/findings.ndjson is empty or absent).\n");
+    return;
+  }
+  const lines = [`Findings: ${findings.length} total`];
+  for (const [k, n] of Object.entries(byKind).sort((a, b) => b[1] - a[1])) {
+    lines.push(`  ${k}: ${n}`);
+  }
+  lines.push("By command/step:");
+  for (const [k, n] of Object.entries(byCommand).sort((a, b) => b[1] - a[1])) {
+    lines.push(`  ${k}: ${n}`);
+  }
+  lines.push(`Newest ${recent.length}:`);
+  for (const f of recent) {
+    lines.push(`  ${f.ts} ${f.kind} ${f.workId || "-"} ${f.detail || ""}`.trimEnd());
+  }
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: step (#306) — the ONE boundary call a command makes per step.
+//
+//   step <work-id> <STEP> [--outcome start|ok|fail|pause] [--reason "..."]
+//        [--title "..."] [--phase-current N --phase-total T --phase-status S]
+//        [--parent-release V] [--release-issues "1,2"] [--reopen]
+//
+// Does, under the state lock and in this order: validate the move (transition
+// table + step/status pair), apply plan-file updates (AUDIT ok marks the plan
+// audited), write state.json, append the journal line. Prints a mandatory
+//   TIKI-STATE: <work-id> step=<STEP> outcome=<o> status=<s> (was <from>)
+// line. An illegal move writes nothing but a `rejected` journal line and a
+// `step-rejected` finding, prints `TIKI-STATE: REJECTED ...` plus a STOP
+// instruction, and exits 1.
+//
+// Outcome -> status:
+//   start (default) : the step's in-progress status (STEP_START_STATUS)
+//   ok              : same, except SHIP -> completed (and AUDIT marks plan audited)
+//   fail            : failed      pause : paused
+// A fail/pause for an issue that has no entry yet records an `abort` journal
+// line only (nothing to fail) and exits 0.
+// ---------------------------------------------------------------------------
+
+const STEP_START_STATUS = {
+  GET: "pending",
+  REVIEW: "reviewing",
+  PLAN: "planning",
+  AUDIT: "planning",
+  EXECUTE: "executing",
+  SHIP: "shipping",
+};
+
+const VALID_OUTCOMES = ["start", "ok", "fail", "pause"];
+
+function stepTargetStatus(step, outcome) {
+  if (outcome === "fail") return "failed";
+  if (outcome === "pause") return "paused";
+  if (outcome === "ok" && step === "SHIP") return "completed";
+  return STEP_START_STATUS[step];
+}
+
+function stepLine(text) {
+  process.stdout.write(`TIKI-STATE: ${text}\n`);
+}
+
+function rejectStep(tikiPath, ctx, reason, hint) {
+  const { workId, step, outcome, dryRun } = ctx;
+  if (!dryRun) {
+    appendJournalEntry(tikiPath, {
+      workId,
+      step,
+      event: "rejected",
+      extra: { outcome, reason },
+    });
+    appendFinding(tikiPath, {
+      kind: "step-rejected",
+      workId,
+      step,
+      outcome,
+      detail: reason,
+    });
+  }
+  stepLine(`REJECTED ${workId} step=${step} outcome=${outcome}: ${reason}`);
+  const stop =
+    "STOP. Do not continue this command and do not retry with a different status. " +
+    "Show this TIKI-STATE line to the user and ask how to proceed." +
+    (hint ? ` ${hint}` : "");
+  process.stdout.write(stop + "\n");
+  process.stderr.write(`state.mjs: step rejected: ${reason}\n`);
+  process.exit(1);
+}
+
+function markPlanAudited(tikiPath, number) {
+  const planFile = path.join(tikiPath, "plans", `issue-${number}.json`);
+  let plan;
+  try {
+    plan = JSON.parse(fs.readFileSync(planFile, "utf-8"));
+  } catch (e) {
+    return { error: `cannot mark AUDIT ok: plan ${planFile} is missing or not valid JSON (${e.code || e.message})` };
+  }
+  // #314: an auto criterion without a usable check fails AUDIT here, in the
+  // script, so a model that skips the prose check still cannot mark it audited.
+  const { errors } = auditCriteriaProblems(plan);
+  if (errors.length > 0) {
+    return { error: `cannot mark AUDIT ok: success criteria fail the audit: ${errors.join("; ")}`, audit: true };
+  }
+  return {
+    commit() {
+      plan.audited = true;
+      plan.auditedAt = new Date().toISOString();
+      const tmp = `${planFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(plan, null, 2) + "\n", "utf-8");
+      fs.renameSync(tmp, planFile);
+    },
+  };
+}
+
+/**
+ * The version of the one unfinished release that lists issue `number`, or
+ * undefined (none, or ambiguous). Used when a step call for a release child
+ * arrives without --parent-release (#308).
+ */
+function detectParentRelease(state, number) {
+  const hits = [];
+  for (const [key, entry] of Object.entries((state && state.activeWork) || {})) {
+    if (!key.startsWith("release:") || !entry || entry.type !== "release") continue;
+    if (entry.status === "completed") continue;
+    const issues = Array.isArray(entry.release?.issues) ? entry.release.issues : [];
+    const listed = issues.some((i) => (typeof i === "number" ? i : i?.number) === number);
+    if (listed) hits.push(entry.release?.version || key.slice("release:".length));
+  }
+  return hits.length === 1 ? hits[0] : undefined;
+}
+
+function handleStep(args) {
+  const workId = args._[1];
+  const step = args._[2];
+  if (!workId || typeof workId !== "string") {
+    die(1, "step: missing <work-id> (e.g. 'issue:42' or 'release:v1.2')");
+  }
+  const { isIssue } = assertWorkIdShape(workId);
+  if (typeof step !== "string" || !VALID_STEPS_SET.has(step)) {
+    die(1, `step: invalid <STEP> '${step}' (must be one of: ${VALID_STEPS.join(", ")})`);
+  }
+  const outcomeRaw = args.outcome === undefined ? "start" : args.outcome;
+  if (typeof outcomeRaw !== "string" || !VALID_OUTCOMES.includes(outcomeRaw)) {
+    die(1, `step: invalid --outcome '${outcomeRaw}' (must be one of: ${VALID_OUTCOMES.join(", ")})`);
+  }
+  const outcome = outcomeRaw;
+  const reason = typeof args.reason === "string" ? args.reason : undefined;
+  const reopen = args.reopen === true;
+  const dryRun = args["dry-run"] === true;
+  const toStatus = stepTargetStatus(step, outcome);
+
+  // Optional phase tri-tuple (EXECUTE), same contract as `transition`.
+  let phase = null;
+  const pc = args["phase-current"];
+  const pt = args["phase-total"];
+  const ps = args["phase-status"];
+  if (pc !== undefined || pt !== undefined || ps !== undefined) {
+    if (pc === undefined || pt === undefined || ps === undefined) {
+      die(1, "--phase-current, --phase-total, and --phase-status must all be provided together");
+    }
+    phase = { current: Number(pc), total: Number(pt), status: ps };
+    if (Number.isNaN(phase.current) || Number.isNaN(phase.total)) {
+      die(1, "--phase-current and --phase-total must be numbers");
+    }
+  }
+
+  const number = isIssue ? Number(workId.slice("issue:".length)) : null;
+  if (isIssue && (!Number.isInteger(number) || number < 1)) {
+    die(1, `step: invalid issue number in '${workId}'`);
+  }
+  const titleArg = typeof args.title === "string" && args.title ? args.title : undefined;
+  const parentReleaseArg = typeof args["parent-release"] === "string" ? args["parent-release"] : undefined;
+  const releaseIssuesRaw = args["release-issues"];
+
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const ctx = { workId, step, outcome, dryRun };
+
+  let report;
+  const apply = () => {
+    const state = readState(tikiPath);
+    state.activeWork = state.activeWork || {};
+    const existing = state.activeWork[workId];
+
+    // Fail/pause for work that has no entry: nothing to fail. Record the
+    // attempt (so the drop detector sees the step call) and stop cleanly.
+    if (!existing && (outcome === "fail" || outcome === "pause")) {
+      if (!dryRun) {
+        appendJournalEntry(tikiPath, { workId, step, event: "abort", extra: { outcome, ...(reason ? { reason } : {}) } });
+      }
+      report = { line: `${workId} step=${step} outcome=${outcome} status=none (no entry; recorded in journal only)` };
+      return;
+    }
+
+    // SHIP ok for an issue ship-finalize already tore down (#307): nothing to
+    // do. Creating a fresh `completed` entry here would resurrect it, and a
+    // normal journal line newer than its ship record would let the reconciler
+    // bootstrap it back, so only a hidden `noop` line is written.
+    if (
+      !existing &&
+      isIssue &&
+      step === "SHIP" &&
+      outcome === "ok" &&
+      (state.history?.recentIssues || []).some((r) => r && r.number === number)
+    ) {
+      if (!dryRun) appendJournalEntry(tikiPath, { workId, step, event: "noop", extra: { reason: "already finalized" } });
+      report = { line: `${workId} step=SHIP outcome=ok status=none (already finalized by ship-finalize; nothing to do)` };
+      return;
+    }
+
+    if (!existing && !isIssue && !releaseIssuesRaw) {
+      rejectStep(tikiPath, ctx, `no entry for ${workId}; the first step of a release needs --release-issues "N,M"`);
+    }
+
+    const fromStatus = existing ? existing.status : null;
+    const fromStep = existing ? existing.pipelineStep : null;
+
+    // Release children (#308): /tiki:release passes --parent-release through
+    // /tiki:yolo and /tiki:get. When the flag was dropped, an unfinished
+    // release that lists this issue still claims it, so a child is never torn
+    // down as standalone.
+    const parentRelease =
+      parentReleaseArg !== undefined
+        ? parentReleaseArg
+        : isIssue && !(existing && existing.parentRelease)
+          ? detectParentRelease(state, number)
+          : undefined;
+    if (existing && parentRelease !== undefined && existing.parentRelease !== parentRelease && step === "GET") {
+      existing.parentRelease = parentRelease;
+    }
+
+    // Re-running GET on work that is already tracked (and not finished) only
+    // refreshes it: it never rewinds an in-flight, paused or failed entry to
+    // pending. Rework goes through REVIEW / PLAN, which have back-edges.
+    if (existing && step === "GET" && (outcome === "start" || outcome === "ok") && fromStatus !== "completed") {
+      if (!dryRun) {
+        const retitle = isIssue && titleArg && existing.issue;
+        if (retitle) existing.issue.title = titleArg;
+        if (retitle || parentRelease !== undefined) {
+          existing.lastActivity = new Date().toISOString();
+          writeStateAtomic(tikiPath, state);
+        }
+        appendJournalEntry(tikiPath, { workId, step, event: outcome, title: titleArg });
+      }
+      report = {
+        line: `${workId} step=GET outcome=${outcome} status=${fromStatus} (unchanged: already tracked at ${fromStatus}/${fromStep || "-"})`,
+      };
+      return;
+    }
+
+    // Reopen (explicit): completed -> pending first, then on to the target.
+    const hops = [];
+    if (existing && fromStatus === "completed" && toStatus !== "completed") {
+      if (!reopen) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `${workId} is completed; ${step} ${outcome} would need completed -> ${toStatus}`,
+          "If the user wants to restart this finished work, re-run the same step call with --reopen."
+        );
+      }
+      if (toStatus !== "pending") hops.push("pending");
+    }
+    hops.push(toStatus);
+
+    // Validate every hop in memory first (no die()).
+    let probe = existing ? { ...existing } : null;
+    for (const [i, hopStatus] of hops.entries()) {
+      const hopStep = i === hops.length - 1 ? step : "GET";
+      const problem = transitionProblem(probe, hopStatus, hopStep, { reopen });
+      if (problem) {
+        rejectStep(tikiPath, ctx, problem);
+      }
+      probe = { ...(probe || {}), status: hopStatus, pipelineStep: hopStep };
+    }
+
+    // Plan-field updates that belong to the step boundary.
+    let planCommit = null;
+    if (step === "AUDIT" && outcome === "ok" && isIssue) {
+      const res = markPlanAudited(tikiPath, number);
+      if (res.error) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          res.error,
+          res.audit
+            ? "Record the AUDIT verdict as FAIL: give every auto criterion a check { command, expect } (or make it kind \"manual\"), rewrite the plan with plan.mjs write, then re-run the audit."
+            : "Run /tiki:plan first, then re-run the audit."
+        );
+      }
+      planCommit = res.commit;
+    }
+
+    // Apply.
+    const issuePayload = isIssue
+      ? {
+          number,
+          title:
+            titleArg ||
+            (journalFloor(readJournalEntries(tikiPath), workId) || {}).title ||
+            `Issue ${number}`,
+        }
+      : null;
+    const releasePayload =
+      !isIssue && releaseIssuesRaw
+        ? {
+            version: workId.slice("release:".length),
+            issues: String(releaseIssuesRaw)
+              .split(",")
+              .map((x) => Number(x.trim()))
+              .filter((n) => Number.isFinite(n) && n >= 1),
+            completedIssues: [],
+          }
+        : null;
+    let entry;
+    for (const [i, hopStatus] of hops.entries()) {
+      const last = i === hops.length - 1;
+      entry = applyTransition(state, {
+        workId,
+        toStatus: hopStatus,
+        toStep: last ? step : "GET",
+        phase: last ? phase : null,
+        parallelExecution: null,
+        parentRelease,
+        issue: issuePayload,
+        release: releasePayload,
+        reopen,
+      });
+    }
+    // A fresh GET with --title: keep the real title on an existing placeholder.
+    if (isIssue && titleArg && entry.issue && entry.issue.title !== titleArg && step === "GET") {
+      entry.issue.title = titleArg;
+    }
+
+    if (!dryRun) {
+      if (planCommit) planCommit();
+      writeStateAtomic(tikiPath, state);
+      appendJournalEntry(tikiPath, {
+        workId,
+        step,
+        event: outcome,
+        phase: phase ? { current: phase.current, total: phase.total } : undefined,
+        title: step === "GET" ? issuePayload && issuePayload.title : undefined,
+        extra: reason ? { reason } : undefined,
+      });
+    }
+    const was = existing ? `${fromStatus}/${fromStep || "-"}` : "new";
+    report = {
+      line: `${workId} step=${step} outcome=${outcome} status=${entry.status} (was ${was})${
+        planCommit ? " plan=audited" : ""
+      }${dryRun ? " [dry-run]" : ""}`,
+    };
+  };
+  if (dryRun) apply();
+  else withStateLock(tikiPath, apply);
+
+  stepLine(report.line);
+}
+
+// ---------------------------------------------------------------------------
+// Executable success criteria (#314).
+//
+// A success criterion has `kind: "auto" | "manual"`. An auto criterion carries
+// `check: { command, expect }`: the command runs in a shell, it passes when it
+// exits 0 AND its combined output matches `expect` (a `/regex/flags` literal,
+// or else a plain substring). A criterion without `kind` predates #314 and is
+// treated as a legacy manual criterion.
+//
+// These pure rules live here (not in plan.mjs) because both shims enforce
+// them: `step ... AUDIT --outcome ok` refuses a plan that fails the audit
+// rule, and `ship-finalize` refuses an issue that fails the ship gate.
+// plan.mjs imports them for `audit-check`, `ship-check` and `audited`.
+// ---------------------------------------------------------------------------
+
+const VALID_CRITERION_KIND = ["auto", "manual"];
+const VALID_TDD_MODE = ["required", "preferred", "off"];
+const VERIFICATION_DEFAULTS = { tdd: "preferred", checkTimeoutSeconds: 120, maxOutputBytes: 16 * 1024 * 1024 };
+
+/** "auto" | "manual" | "legacy" (no kind: pre-#314 criterion, treated as manual). */
+function criterionKind(c) {
+  if (c && c.kind === "auto") return "auto";
+  if (c && c.kind === "manual") return "manual";
+  return "legacy";
+}
+
+/**
+ * Parse a check's `expect`. `/body/flags` is a regex; anything else is a plain
+ * substring. Returns { test(output) } or { error }.
+ */
+function parseExpect(expect) {
+  if (typeof expect !== "string" || expect.length === 0) {
+    return { error: "expect must be a non-empty string" };
+  }
+  const m = /^\/([\s\S]+)\/([dgimsuy]*)$/.exec(expect);
+  if (m) {
+    try {
+      const re = new RegExp(m[1], m[2].replace(/g/g, ""));
+      return { kind: "regex", test: (out) => re.test(out) };
+    } catch (e) {
+      return { error: `expect is not a valid regex: ${e.message}` };
+    }
+  }
+  return { kind: "substring", test: (out) => out.includes(expect) };
+}
+
+/**
+ * The audit rule for criteria. Errors block AUDIT: an auto criterion without a
+ * usable check, an unknown kind, an `expect` regex that does not compile.
+ * Warnings do not: a legacy criterion without `kind`.
+ */
+function auditCriteriaProblems(plan) {
+  const errors = [];
+  const warnings = [];
+  for (const c of (plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [])) {
+    const id = c && c.id ? c.id : "?";
+    if (c && c.kind !== undefined && !VALID_CRITERION_KIND.includes(c.kind)) {
+      errors.push(`${id}: kind must be one of ${VALID_CRITERION_KIND.join(", ")} (got ${JSON.stringify(c.kind)})`);
+      continue;
+    }
+    const kind = criterionKind(c);
+    if (kind === "legacy") {
+      warnings.push(`${id}: no kind; treated as a legacy manual criterion (add kind "auto" with a check, or kind "manual")`);
+      continue;
+    }
+    if (kind !== "auto") continue;
+    const check = c.check;
+    if (!check || typeof check !== "object") {
+      errors.push(`${id}: auto criterion has no check (needs check.command and check.expect)`);
+      continue;
+    }
+    if (typeof check.command !== "string" || check.command.trim() === "") {
+      errors.push(`${id}: auto criterion check has no command`);
+    }
+    const parsed = parseExpect(check.expect);
+    if (parsed.error) errors.push(`${id}: auto criterion check ${parsed.error}`);
+  }
+  return { errors, warnings };
+}
+
+/** Read workflow.verification from .tiki/config.json, with defaults. Never throws. */
+function readVerificationConfig(tikiPath) {
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(path.join(tikiPath, "config.json"), "utf-8"))?.workflow?.verification ?? {};
+  } catch {
+    cfg = {};
+  }
+  const tdd = VALID_TDD_MODE.includes(cfg.tdd) ? cfg.tdd : VERIFICATION_DEFAULTS.tdd;
+  const timeout = Number.isInteger(cfg.checkTimeoutSeconds) && cfg.checkTimeoutSeconds >= 1
+    ? cfg.checkTimeoutSeconds
+    : VERIFICATION_DEFAULTS.checkTimeoutSeconds;
+  const maxOutputBytes = Number.isInteger(cfg.maxOutputBytes) && cfg.maxOutputBytes >= 1024
+    ? cfg.maxOutputBytes
+    : VERIFICATION_DEFAULTS.maxOutputBytes;
+  const shell = typeof cfg.shell === "string" && cfg.shell.trim() !== "" ? cfg.shell : undefined;
+  return { tdd, checkTimeoutSeconds: timeout, maxOutputBytes, shell };
+}
+
+/**
+ * Does this criterion's stored evidence prove it? Auto: a passing `check` run
+ * of the CURRENT command, newer than any red evidence. Manual and legacy: an
+ * explicit manual mark. This is the only rule that may set `verified: true`.
+ */
+function evidenceProves(c) {
+  const ev = c && c.evidence;
+  if (!ev || ev.passed !== true) return false;
+  if (criterionKind(c) === "auto") {
+    if (ev.method !== "check") return false;
+    if (c.check && typeof ev.command === "string" && ev.command !== c.check.command) return false;
+    const red = c.redEvidence;
+    if (red && !(Date.parse(ev.ts) > Date.parse(red.ts))) return false;
+    return true;
+  }
+  return ev.method === "manual";
+}
+
+/**
+ * The SHIP gate. Every auto criterion needs passing check evidence for its
+ * current command that is newer than its red evidence. Under `tdd: required`
+ * every auto criterion also needs failing red evidence. Returns problems
+ * (empty = may ship) and warnings (manual criteria nobody confirmed).
+ */
+function shipGateProblems(plan, { tdd = VERIFICATION_DEFAULTS.tdd } = {}) {
+  const problems = [];
+  const warnings = [];
+  for (const c of (plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [])) {
+    const id = c && c.id ? c.id : "?";
+    const kind = criterionKind(c);
+    if (kind !== "auto") {
+      if (!evidenceProves(c)) warnings.push(`${id}: ${kind} criterion not confirmed (plan.mjs verify-manual)`);
+      continue;
+    }
+    const ev = c.evidence;
+    const red = c.redEvidence;
+    if (!c.check || typeof c.check.command !== "string") {
+      problems.push(`${id}: auto criterion has no check`);
+    } else if (!ev || ev.method !== "check") {
+      problems.push(`${id}: no check evidence (run plan.mjs verify-criteria <issue> --run)`);
+    } else if (ev.passed !== true) {
+      problems.push(`${id}: last check run failed (exit ${ev.exitCode ?? "?"}, expect ${ev.matched ? "matched" : "not matched"})`);
+    } else if (typeof ev.command === "string" && ev.command !== c.check.command) {
+      problems.push(`${id}: evidence was recorded for a different command than the current check`);
+    } else if (red && !(Date.parse(ev.ts) > Date.parse(red.ts))) {
+      problems.push(`${id}: passing evidence (${ev.ts}) is not newer than the red evidence (${red.ts})`);
+    }
+    if (tdd === "required" && (!red || red.passed !== false)) {
+      problems.push(`${id}: tdd is required but there is no failing red evidence (plan.mjs red-check)`);
+    }
+  }
+  return { problems, warnings };
+}
+
+/** Read the plan for an issue from plans/ or plans/archive/; undefined when absent or unreadable. */
+function readPlanAnywhere(tikiPath, number) {
+  const { active, archived } = planPaths(tikiPath, number);
+  for (const file of [active, archived]) {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf-8"));
+    } catch {
+      /* try the next location */
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Plan archive (#307, #308).
+//
+// The ONE implementation of "move plans/issue-N.json into plans/archive/".
+// ship-finalize calls it inside its locked teardown, `plan.mjs archive` calls
+// it on its own. Both resolve the MAIN repo's .tiki (resolveTikiPath), so an
+// archive run from a release-wave worktree lands where the reconciler and the
+// desktop look. Never dies: returns a status record and throws only on an I/O
+// failure of the rename itself.
+// ---------------------------------------------------------------------------
+
+function planPaths(tikiPath, number) {
+  return {
+    active: path.join(tikiPath, "plans", `issue-${number}.json`),
+    archived: path.join(tikiPath, "plans", "archive", `issue-${number}.json`),
+  };
+}
+
+/**
+ * Move the active plan for `number` into plans/archive/. Returns
+ * `{ status, from, to }` where status is "archived" (moved now),
+ * "already-archived" (no active plan, archived copy present) or "missing"
+ * (neither exists). An older archived copy is replaced (a re-shipped issue).
+ */
+function archivePlanFile(tikiPath, number, opts = {}) {
+  const { active, archived } = planPaths(tikiPath, number);
+  if (!fs.existsSync(active)) {
+    return { status: fs.existsSync(archived) ? "already-archived" : "missing", from: active, to: archived };
+  }
+  if (opts.dryRun) return { status: "archived", from: active, to: archived, dryRun: true };
+  fs.mkdirSync(path.dirname(archived), { recursive: true });
+  renameWithRetry(active, archived, opts);
+  return { status: "archived", from: active, to: archived };
+}
+
+/** Accept `42`, `#42` or `issue:42`; returns the integer or null. */
+function parseIssueRef(raw) {
+  if (raw === undefined || raw === null || raw === true) return null;
+  const s = String(raw).replace(/^issue:/, "").replace(/^#/, "");
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+/** Idempotent history append (filter the same number, unshift the record). */
+function recordIssueInHistory(state, record) {
+  state.history = state.history || {};
+  const prior = Array.isArray(state.history.recentIssues) ? state.history.recentIssues : [];
+  state.history.recentIssues = [record, ...prior.filter((r) => !(r && r.number === record.number))];
+  state.history.lastCompletedIssue = record;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: ship-finalize (#307)
+//
+//   ship-finalize <issue> [--title "..."] [--completed-at ISO]
+//
+// The whole SHIP teardown in ONE call, run by ship.md BEFORE `git commit` so
+// the ship commit contains it. Under the state lock, in this order:
+//   1. validate (the entry may move to `completed`; else REJECTED, exit 1),
+//   2. append the history record (parentRelease kept on it),
+//   3. remove the entry (standalone, with a tombstone) or mark it completed /
+//      SHIP (release child; also recorded in the release's completedIssues),
+//   4. write state.json once (2 + 3 land together),
+//   5. archive the plan,
+//   6. journal a SHIP `ok` line stamped with the same completedAt.
+// The journal line and tombstone carry completedAt, never a later time, so
+// no evidence of the work is newer than its ship record: a reconcile pass
+// after a crash at any point cannot bootstrap the issue back.
+//
+// Idempotent: re-running after a full or partial finalize only finishes what
+// is missing (history is re-keyed by number, the plan move is skipped when
+// already archived).
+// ---------------------------------------------------------------------------
+
+function handleShipFinalize(args) {
+  const number = parseIssueRef(args._[1]);
+  if (number === null) {
+    die(1, `ship-finalize: missing/invalid <issue> (got '${args._[1]}'; use 42 or issue:42)`);
+  }
+  const workId = `issue:${number}`;
+  const titleArg = typeof args.title === "string" && args.title ? args.title : undefined;
+  const completedAt =
+    typeof args["completed-at"] === "string" ? args["completed-at"] : new Date().toISOString();
+  if (Number.isNaN(Date.parse(completedAt))) {
+    die(1, `ship-finalize: invalid --completed-at '${completedAt}'`);
+  }
+  const dryRun = args["dry-run"] === true;
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const ctx = { workId, step: "SHIP", outcome: "ok", dryRun };
+
+  let report;
+  const apply = () => {
+    const state = readState(tikiPath);
+    state.activeWork = state.activeWork || {};
+    state.history = state.history || {};
+    const entry = state.activeWork[workId];
+    if (entry && entry.type !== "issue") {
+      die(1, `ship-finalize: ${workId} is a ${entry.type} entry`);
+    }
+
+    // SHIP gate (#314): every auto criterion needs passing check evidence
+    // newer than its red evidence. Checked before anything is written.
+    const gatePlan = readPlanAnywhere(tikiPath, number);
+    if (gatePlan) {
+      const { tdd } = readVerificationConfig(tikiPath);
+      const { problems } = shipGateProblems(gatePlan, { tdd });
+      if (problems.length > 0) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `ship gate: ${problems.join("; ")}`,
+          `Run \`node .claude/tiki/scripts/plan.mjs verify-criteria ${number} --run\` until every auto criterion passes, then finalize again.`
+        );
+      }
+    }
+
+    if (entry && entry.status !== "completed") {
+      const problem = transitionProblem(entry, "completed", "SHIP");
+      if (problem) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `cannot finalize ship: ${problem}`,
+          "Run the SHIP step call first (`state.mjs step issue:N SHIP`), then finalize."
+        );
+      }
+    }
+
+    let planTitle;
+    try {
+      const { active, archived } = planPaths(tikiPath, number);
+      const file = fs.existsSync(active) ? active : archived;
+      planTitle = JSON.parse(fs.readFileSync(file, "utf-8"))?.issue?.title;
+    } catch {
+      planTitle = undefined;
+    }
+    const prior = (state.history.recentIssues || []).find((r) => r && r.number === number);
+    const title =
+      titleArg || entry?.issue?.title || planTitle || prior?.title || `Issue ${number}`;
+    const parentRelease = entry?.parentRelease;
+
+    const record = {
+      number,
+      title,
+      completedAt,
+      ...(parentRelease ? { parentRelease } : {}),
+    };
+    recordIssueInHistory(state, record);
+
+    let entryAction;
+    if (entry && parentRelease) {
+      if (entry.status !== "completed") {
+        applyTransition(state, {
+          workId,
+          toStatus: "completed",
+          toStep: "SHIP",
+          phase: null,
+          parallelExecution: null,
+          parentRelease: undefined, // preserve
+          issue: null,
+          release: null,
+        });
+      }
+      state.activeWork[workId].lastActivity = completedAt;
+      const rel = state.activeWork[`release:${parentRelease}`];
+      if (rel && rel.type === "release") {
+        rel.release = rel.release || {};
+        if (!Array.isArray(rel.release.completedIssues)) rel.release.completedIssues = [];
+        if (!rel.release.completedIssues.includes(number)) rel.release.completedIssues.push(number);
+      }
+      entryAction = `completed (release child of ${parentRelease})`;
+    } else if (entry) {
+      delete state.activeWork[workId];
+      addRemovalTombstone(state, workId, completedAt);
+      entryAction = "removed";
+    } else {
+      entryAction = "no entry";
+    }
+
+    if (!dryRun) writeStateAtomic(tikiPath, state);
+
+    let plan;
+    try {
+      plan = archivePlanFile(tikiPath, number, { dryRun });
+    } catch (e) {
+      die(2, `ship-finalize: state written, but archiving the plan failed: ${e.message} (re-run ship-finalize)`);
+    }
+
+    if (!dryRun) {
+      appendJournalEntry(tikiPath, {
+        workId,
+        step: "SHIP",
+        event: "ok",
+        extra: { ts: completedAt, finalize: true },
+      });
+    }
+    report = {
+      line: `${workId} ship-finalize status=${parentRelease ? "completed" : "done"} entry=${entryAction} history=recorded plan=${plan.status}${
+        dryRun ? " [dry-run]" : ""
+      }`,
+      record,
+      plan,
+    };
+  };
+  if (dryRun) apply();
+  else withStateLock(tikiPath, apply);
+
+  stepLine(report.line);
+}
+
+// ---------------------------------------------------------------------------
+// Release definitions (#312): releases/<version>.json lifecycle.
+//
+//   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
+//   release archive <version> [--completed-at ISO]
+//
+// The def is the desktop's TikiRelease shape: { version, name?, status,
+// issues: [{ number, title }], createdAt, updatedAt? } plus, once archived,
+// { shipped: true, completedAt } with status "shipped". Location is the truth
+// (#259): an archived def lives in releases/archive/. Both subcommands run
+// under the state lock (the reconciler archives defs inside its locked pass)
+// and resolve the MAIN repo's .tiki from a worktree.
+// ---------------------------------------------------------------------------
+
+const RELEASE_VERSION_RE = /^v?\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.]+)?$/;
+
+function toggledVersion(version) {
+  return version.startsWith("v") ? version.slice(1) : `v${version}`;
+}
+
+/**
+ * Locate a release def. `where` is "active" (releases/) or "archive"
+ * (releases/archive/). Tolerates the v-prefix variance (v1.2.json vs
+ * 1.2.json). Returns the file path or null.
+ */
+function findReleaseDefFile(tikiPath, version, where = "active") {
+  const dir = where === "archive" ? path.join(tikiPath, "releases", "archive") : path.join(tikiPath, "releases");
+  for (const name of [version, toggledVersion(version)]) {
+    const file = path.join(dir, `${name}.json`);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+function writeJsonFileAtomic(file, obj, opts = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tmpPathFor(file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf-8");
+    renameWithRetry(tmp, file, opts);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
+}
+
+/**
+ * Archive the active def for `version`: status "shipped", shipped: true,
+ * completedAt, written to releases/archive/<same name>.json, then the active
+ * file is removed. Returns { status: "archived" | "already-archived" |
+ * "missing", from?, to? }. Throws only on I/O failure. Shared by
+ * `release archive` and the reconciler's derived release teardown.
+ */
+function archiveReleaseDef(tikiPath, version, opts = {}) {
+  const active = findReleaseDefFile(tikiPath, version, "active");
+  if (!active) {
+    const archived = findReleaseDefFile(tikiPath, version, "archive");
+    return archived ? { status: "already-archived", to: archived } : { status: "missing" };
+  }
+  const def = JSON.parse(fs.readFileSync(active, "utf-8"));
+  const to = path.join(tikiPath, "releases", "archive", path.basename(active));
+  if (opts.dryRun) return { status: "archived", from: active, to, dryRun: true };
+  const archivedDef = {
+    ...def,
+    status: "shipped",
+    shipped: true,
+    completedAt: opts.completedAt || def.completedAt || new Date().toISOString(),
+  };
+  writeJsonFileAtomic(to, archivedDef, opts);
+  fs.unlinkSync(active);
+  return { status: "archived", from: active, to };
+}
+
+/**
+ * Parse one JSON value, or a stream of JSON values (NDJSON, or `gh issue view`
+ * outputs concatenated by a shell loop). Returns an array of values.
+ */
+function parseJsonValues(raw) {
+  const text = String(raw).trim();
+  if (!text) return [];
+  try {
+    const one = JSON.parse(text);
+    return Array.isArray(one) ? one : [one];
+  } catch {
+    /* fall through to the streaming split */
+  }
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{" || ch === "[") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        const value = JSON.parse(text.slice(start, i + 1));
+        if (Array.isArray(value)) out.push(...value);
+        else out.push(value);
+        start = -1;
+      }
+    }
+  }
+  if (depth !== 0) throw new Error("unbalanced JSON input");
+  return out;
+}
+
+function readJsonSource(source, label) {
+  if (source === "-") {
+    try {
+      return fs.readFileSync(0, "utf-8");
+    } catch (e) {
+      die(2, `${label}: failed to read stdin: ${e.message}`);
+    }
+  }
+  const file = path.resolve(String(source));
+  if (!fs.existsSync(file)) die(1, `${label}: file not found: ${file}`);
+  return fs.readFileSync(file, "utf-8");
+}
+
+/** Normalize the def issue list; dies on a malformed item. */
+function normalizeReleaseIssues(items) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const number = typeof item === "number" ? item : Number(item?.number);
+    if (!Number.isInteger(number) || number < 1) {
+      die(1, `release create: invalid issue ${JSON.stringify(item)} (need a positive integer number)`);
+    }
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const title = typeof item === "object" && typeof item.title === "string" && item.title ? item.title : `Issue ${number}`;
+    out.push({ number, title });
+  }
+  return out;
+}
+
+function handleRelease(args) {
+  const action = args._[1];
+  const version = args._[2];
+  if (action !== "create" && action !== "archive") {
+    die(1, `release: expected 'create' or 'archive' (got '${action}')`);
+  }
+  if (typeof version !== "string" || !RELEASE_VERSION_RE.test(version)) {
+    die(1, `release ${action}: invalid <version> '${version}' (e.g. v1.2 or v1.2.3)`);
+  }
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const dryRun = args["dry-run"] === true;
+
+  let line;
+  if (action === "create") {
+    let items;
+    if (typeof args["issues-json"] === "string") {
+      try {
+        items = parseJsonValues(readJsonSource(args["issues-json"], "release create"));
+      } catch (e) {
+        die(1, `release create: --issues-json is not valid JSON: ${e.message}`);
+      }
+    } else if (typeof args.issues === "string") {
+      items = parseIntList(args.issues, "--issues");
+    } else {
+      die(1, "release create requires --issues \"41,42\" or --issues-json <file|->");
+    }
+    const issues = normalizeReleaseIssues(items);
+    if (issues.length === 0) die(1, "release create: the release has no issues");
+    const name = typeof args.name === "string" && args.name ? args.name : undefined;
+
+    const apply = () => {
+      if (findReleaseDefFile(tikiPath, version, "archive")) {
+        die(1, `release create: ${version} is already archived (shipped); pick a new version`);
+      }
+      const existing = findReleaseDefFile(tikiPath, version, "active");
+      if (existing) {
+        line = `release:${version} def=exists (unchanged) file=${existing}`;
+        return;
+      }
+      const file = path.join(tikiPath, "releases", `${version}.json`);
+      const def = {
+        version,
+        ...(name ? { name } : {}),
+        status: "active",
+        issues,
+        createdAt: new Date().toISOString(),
+      };
+      if (!dryRun) writeJsonFileAtomic(file, def);
+      line = `release:${version} def=created issues=${issues.map((i) => i.number).join(",")} file=${file}${
+        dryRun ? " [dry-run]" : ""
+      }`;
+    };
+    if (dryRun) apply();
+    else withStateLock(tikiPath, apply);
+  } else {
+    const completedAt = typeof args["completed-at"] === "string" ? args["completed-at"] : undefined;
+    if (completedAt !== undefined && Number.isNaN(Date.parse(completedAt))) {
+      die(1, `release archive: invalid --completed-at '${completedAt}'`);
+    }
+    const apply = () => {
+      let res;
+      try {
+        res = archiveReleaseDef(tikiPath, version, { completedAt, dryRun });
+      } catch (e) {
+        die(2, `release archive: ${e.message}`);
+      }
+      if (res.status === "missing") {
+        die(1, `release archive: no def for ${version} in releases/ or releases/archive/`);
+      }
+      line = `release:${version} def=${res.status}${res.to ? ` file=${res.to}` : ""}${dryRun ? " [dry-run]" : ""}`;
+    };
+    if (dryRun) apply();
+    else withStateLock(tikiPath, apply);
+  }
+  stepLine(line);
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point.
 // ---------------------------------------------------------------------------
 
@@ -1593,10 +2816,22 @@ function main() {
     case "release-wave":
       handleReleaseWave(args);
       return;
+    case "step":
+      handleStep(args);
+      return;
+    case "findings":
+      handleFindings(args);
+      return;
+    case "ship-finalize":
+      handleShipFinalize(args);
+      return;
+    case "release":
+      handleRelease(args);
+      return;
     default:
       die(
         1,
-        `unknown subcommand '${subcommand}' (expected one of: transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave)`
+        `unknown subcommand '${subcommand}' (expected one of: step, ship-finalize, release, transition, get, remove, append-history, journal, parallel, heal-attempt, enrich, release-wave, findings)`
       );
   }
 }
@@ -1627,10 +2862,37 @@ export {
   resolveTikiPath,
   readState,
   writeStateAtomic,
+  tmpPathFor,
+  renameWithRetry,
+  addRemovalTombstone,
   withStateLock,
   applyTransition,
   isLegalTransition,
+  requiresReopen,
+  stepAllowsStatus,
+  transitionProblem,
   STEP_ORDER,
+  STEP_START_STATUS,
+  appendFinding,
+  readFindings,
+  findingsPath,
+  NON_STEP_EVENTS,
+  archivePlanFile,
+  readPlanAnywhere,
+  // Executable success criteria (#314), shared with plan.mjs.
+  VALID_CRITERION_KIND,
+  VALID_TDD_MODE,
+  VERIFICATION_DEFAULTS,
+  criterionKind,
+  parseExpect,
+  auditCriteriaProblems,
+  readVerificationConfig,
+  evidenceProves,
+  shipGateProblems,
+  archiveReleaseDef,
+  findReleaseDefFile,
+  detectParentRelease,
+  JOURNAL_FILE,
   appendJournalEntry,
   readJournalEntries,
   journalFloor,

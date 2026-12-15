@@ -74,14 +74,22 @@ pub struct TransitionInput {
     /// Override the .tiki path. Defaults to `<cwd>/.tiki`.
     #[serde(default)]
     pub tiki_path: Option<String>,
+    /// Explicit reopen (#305): edges out of `Completed` are legal only when
+    /// this is true. Mirrors `state.mjs --reopen` and `REOPEN_FROM` in
+    /// transitions.ts.
+    #[serde(default)]
+    pub reopen: bool,
 }
 
 /// Is moving from `from` → `to` a legal status transition?
 ///
 /// The state machine is intentionally permissive: it rejects only the
-/// transitions that would clearly corrupt the model (e.g. resurrecting a
-/// `Completed` item back to `Executing`). It allows the recovery paths used
-/// by `<auto-heal>` and the manual pause/resume flows.
+/// transitions that would clearly corrupt the model. It allows the recovery
+/// paths used by `<auto-heal>`, the manual pause/resume flows, re-plan /
+/// re-review back-edges and the explicit reopen (#305).
+///
+/// This is the TABLE only. Edges out of `Completed` additionally need the
+/// explicit reopen flag — see [`is_legal_transition_with`].
 ///
 /// Canonical table: `packages/shared/src/types/transitions.ts`. This file
 /// mirrors that table and must be kept in sync with the JS shim at
@@ -105,31 +113,71 @@ pub fn is_legal_transition(from: &WorkStatus, to: &WorkStatus) -> bool {
         (Reviewing, Planning) | (Reviewing, Executing) | (Reviewing, Paused)
         | (Reviewing, Failed) => true,
 
-        // From planning: into execution or pause/fail.
-        (Planning, Executing) | (Planning, Paused) | (Planning, Failed) => true,
+        // From planning: into execution, back to review (re-review), or
+        // pause/fail.
+        (Planning, Reviewing) | (Planning, Executing) | (Planning, Paused)
+        | (Planning, Failed) => true,
 
-        // From executing: forward to shipping, or pause/fail/retry. The
-        // (Executing, Completed) arm is the short-circuit path that bypasses
-        // the SHIP pipeline step.
-        (Executing, Shipping) | (Executing, Paused) | (Executing, Failed) | (Executing, Completed) => true,
+        // From executing: forward to shipping, back to review/plan (re-plan,
+        // #305), back to pending (desktop Reset), or pause/fail.
+        // (Executing, Completed) is the short-circuit path that bypasses the
+        // SHIP pipeline step.
+        (Executing, Pending) | (Executing, Reviewing) | (Executing, Planning) | (Executing, Shipping)
+        | (Executing, Paused) | (Executing, Failed) | (Executing, Completed) => true,
 
-        // From shipping: terminal or fail.
-        (Shipping, Completed) | (Shipping, Failed) => true,
+        // From shipping: done, paused (SHIP test failure / blocking pre-ship
+        // hook, #305) or failed.
+        (Shipping, Completed) | (Shipping, Paused) | (Shipping, Failed) => true,
 
         // From paused: rewind to any earlier active state. This is the
         // "fix and resume" path documented in pause-conditions.
         (Paused, Pending) | (Paused, Reviewing) | (Paused, Planning)
         | (Paused, Executing) | (Paused, Shipping) => true,
 
-        // From failed: any recovery path. <auto-heal> and the manual recovery
-        // options need this to be open.
+        // From failed: any recovery path, including shipping or recording a
+        // ship that succeeded after a SHIP failure (#305).
         (Failed, Pending) | (Failed, Reviewing) | (Failed, Planning)
-        | (Failed, Executing) => true,
+        | (Failed, Executing) | (Failed, Shipping) | (Failed, Completed) => true,
 
-        // Completed is terminal. Nothing escapes it.
-        (Completed, _) => false,
+        // From completed: reopen only (needs `reopen`, see is_legal_transition_with).
+        (Completed, Pending) => true,
 
         // Anything not listed is illegal.
+        _ => false,
+    }
+}
+
+/// Statuses whose outgoing edges need the explicit reopen flag (#305).
+/// Mirrors `REOPEN_FROM` in transitions.ts.
+pub fn requires_reopen(from: &WorkStatus, to: &WorkStatus) -> bool {
+    from != to && matches!(from, WorkStatus::Completed) && is_legal_transition(from, to)
+}
+
+/// The table plus the reopen gate: an edge out of `Completed` is legal only
+/// when `reopen` is true.
+pub fn is_legal_transition_with(from: &WorkStatus, to: &WorkStatus, reopen: bool) -> bool {
+    if !is_legal_transition(from, to) {
+        return false;
+    }
+    !requires_reopen(from, to) || reopen
+}
+
+/// Which statuses each pipeline step may be recorded with (#305). Paused and
+/// Failed are legal at every step. Mirrors `STEP_STATUSES` in transitions.ts
+/// and state.mjs (the parity test parses the arms below, so keep the explicit
+/// `=> true` match instead of `matches!`).
+#[allow(clippy::match_like_matches_macro)]
+pub fn step_allows_status(step: &PipelineStep, status: &WorkStatus) -> bool {
+    use PipelineStep as S;
+    use WorkStatus::*;
+    match (step, status) {
+        (_, Paused) | (_, Failed) => true,
+        (S::Get, Pending) => true,
+        (S::Review, Reviewing) => true,
+        (S::Plan, Planning) => true,
+        (S::Audit, Planning) => true,
+        (S::Execute, Executing) | (S::Execute, Completed) => true,
+        (S::Ship, Shipping) | (S::Ship, Completed) => true,
         _ => false,
     }
 }
@@ -153,16 +201,34 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
 
     let now = chrono::Utc::now().to_rfc3339();
 
-    // If the entry exists, check the transition is legal first.
+    // If the entry exists, check the transition is legal first (table +
+    // explicit reopen gate).
+    let mut existing_step: Option<PipelineStep> = None;
     if let Some(existing) = state.active_work.get(&input.work_id) {
-        let from = match existing {
-            WorkContext::Issue(ctx) => &ctx.status,
-            WorkContext::Release(ctx) => &ctx.status,
+        let (from, step) = match existing {
+            WorkContext::Issue(ctx) => (&ctx.status, &ctx.pipeline_step),
+            WorkContext::Release(ctx) => (&ctx.status, &ctx.pipeline_step),
         };
-        if !is_legal_transition(from, &input.to_status) {
+        existing_step = step.clone();
+        if !is_legal_transition_with(from, &input.to_status, input.reopen) {
+            let why = if requires_reopen(from, &input.to_status) {
+                " (reopening finished work needs the explicit reopen flag)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "illegal transition for {}: {:?} -> {:?}",
-                input.work_id, from, input.to_status
+                "illegal transition for {}: {:?} -> {:?}{}",
+                input.work_id, from, input.to_status, why
+            ));
+        }
+    }
+
+    // The resulting step/status pair must agree (#305).
+    if let Some(step) = input.to_step.as_ref().or(existing_step.as_ref()) {
+        if !step_allows_status(step, &input.to_status) {
+            return Err(format!(
+                "illegal transition for {}: status {:?} contradicts step {:?}",
+                input.work_id, input.to_status, step
             ));
         }
     }
@@ -201,6 +267,8 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
                     yolo: None,
                     commit: None,
                     parent_release: input.parent_release.clone(),
+                    error: None,
+                    extra: Default::default(),
                 }
             }
         };
@@ -263,8 +331,12 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
                     release: release_ref,
                     status: input.to_status.clone(),
                     pipeline_step: input.to_step.clone(),
+                    phase: None,
+                    parallel_execution: None,
                     created_at: now.clone(),
                     last_activity: Some(now.clone()),
+                    error: None,
+                    extra: Default::default(),
                 }
             }
         };
@@ -286,24 +358,28 @@ pub fn apply_transition(state: &mut TikiState, input: TransitionInput) -> Result
 /// without a separate `get_state` round-trip.
 #[tauri::command]
 pub fn state_transition(input: TransitionInput) -> Result<TikiState, String> {
-    let path = resolve_tiki_path(input.tiki_path.clone())?;
+    let path = resolve_tiki_path(input.tiki_path.as_deref())?;
     let state_file = path.join("state.json");
 
-    // Read the existing state, or initialize a fresh one if missing.
-    let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
-        .unwrap_or_else(|| TikiState {
-            schema_version: 1,
-            active_work: HashMap::new(),
-            history: None,
-        });
+    // Same cross-process lock as state.mjs and update_work_status (#311).
+    fs_utils::with_state_lock(&path, || {
+        // Read the existing state, or initialize a fresh one if missing.
+        let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
+            .unwrap_or_else(|| TikiState {
+                schema_version: 1,
+                active_work: HashMap::new(),
+                history: None,
+                extra: Default::default(),
+            });
 
-    apply_transition(&mut state, input)?;
+        apply_transition(&mut state, input)?;
 
-    // Persist atomically so the watcher doesn't see partial JSON.
-    let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs_utils::atomic_write(&state_file, &content)?;
+        // Persist atomically so the watcher doesn't see partial JSON.
+        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        fs_utils::atomic_write(&state_file, &content)?;
 
-    Ok(state)
+        Ok(state)
+    })
 }
 
 #[cfg(test)]
@@ -316,6 +392,7 @@ mod tests {
             schema_version: 1,
             active_work: HashMap::new(),
             history: None,
+            extra: Default::default(),
         }
     }
 
@@ -330,6 +407,7 @@ mod tests {
             url: None,
             created_at: None,
             updated_at: None,
+            extra: Default::default(),
         }
     }
 
@@ -351,6 +429,8 @@ mod tests {
             yolo: None,
             commit: None,
             parent_release: parent.map(|s| s.to_string()),
+            error: None,
+            extra: Default::default(),
         };
         state
             .active_work
@@ -382,7 +462,6 @@ mod tests {
     fn test_illegal_transitions() {
         let illegal = [
             (WorkStatus::Completed, WorkStatus::Executing),
-            (WorkStatus::Completed, WorkStatus::Pending),
             (WorkStatus::Completed, WorkStatus::Reviewing),
             (WorkStatus::Completed, WorkStatus::Failed),
             // Skipping the lifecycle backwards from shipping to pending is
@@ -411,12 +490,86 @@ mod tests {
     #[test]
     fn test_failed_recovery() {
         // Failed -> Executing is the retry path. Failed -> Pending is the
-        // "start over" path. Both must be legal. Failed -> Shipping is now
-        // an illegal path per the canonical table in
-        // packages/shared/src/types/transitions.ts.
+        // "start over" path. Failed -> Shipping / Completed record a ship that
+        // succeeded after a SHIP failure (#305).
         assert!(is_legal_transition(&WorkStatus::Failed, &WorkStatus::Executing));
         assert!(is_legal_transition(&WorkStatus::Failed, &WorkStatus::Pending));
-        assert!(!is_legal_transition(&WorkStatus::Failed, &WorkStatus::Shipping));
+        assert!(is_legal_transition(&WorkStatus::Failed, &WorkStatus::Shipping));
+        assert!(is_legal_transition(&WorkStatus::Failed, &WorkStatus::Completed));
+    }
+
+    /// #305 edges: shipping -> paused, re-plan / re-review back-edges.
+    #[test]
+    fn test_305_new_edges() {
+        use WorkStatus::*;
+        for (from, to) in [
+            (Shipping, Paused),
+            (Executing, Pending),
+            (Executing, Planning),
+            (Executing, Reviewing),
+            (Planning, Reviewing),
+        ] {
+            assert!(is_legal_transition(&from, &to), "{:?} -> {:?}", from, to);
+            assert!(is_legal_transition_with(&from, &to, false), "{:?} -> {:?}", from, to);
+        }
+    }
+
+    /// #305: completed -> pending is a table edge but needs the explicit reopen flag.
+    #[test]
+    fn test_reopen_requires_flag() {
+        assert!(is_legal_transition(&WorkStatus::Completed, &WorkStatus::Pending));
+        assert!(!is_legal_transition_with(&WorkStatus::Completed, &WorkStatus::Pending, false));
+        assert!(is_legal_transition_with(&WorkStatus::Completed, &WorkStatus::Pending, true));
+
+        let mut state = fresh_state();
+        seed_issue(&mut state, 6, WorkStatus::Completed, Some("v1.1"));
+        let mk = |reopen: bool| TransitionInput {
+            work_id: "issue:6".to_string(),
+            to_status: WorkStatus::Pending,
+            to_step: Some(PipelineStep::Get),
+            phase: None,
+            parallel_execution: None,
+            parent_release: None,
+            issue: None,
+            release: None,
+            tiki_path: None,
+            reopen,
+        };
+        let err = apply_transition(&mut state, mk(false)).expect_err("needs reopen");
+        assert!(err.contains("reopen"), "got: {}", err);
+        apply_transition(&mut state, mk(true)).expect("reopen allowed");
+        match state.active_work.get("issue:6").unwrap() {
+            WorkContext::Issue(c) => {
+                assert_eq!(c.status, WorkStatus::Pending);
+                assert_eq!(c.parent_release.as_deref(), Some("v1.1"));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// #305: the resulting step/status pair is validated.
+    #[test]
+    fn test_step_status_validation() {
+        assert!(step_allows_status(&PipelineStep::Audit, &WorkStatus::Planning));
+        assert!(!step_allows_status(&PipelineStep::Audit, &WorkStatus::Executing));
+        assert!(step_allows_status(&PipelineStep::Ship, &WorkStatus::Paused));
+
+        let mut state = fresh_state();
+        seed_issue(&mut state, 3, WorkStatus::Planning, None);
+        let input = TransitionInput {
+            work_id: "issue:3".to_string(),
+            to_status: WorkStatus::Executing,
+            to_step: Some(PipelineStep::Audit),
+            phase: None,
+            parallel_execution: None,
+            parent_release: None,
+            issue: None,
+            release: None,
+            tiki_path: None,
+            reopen: false,
+        };
+        let err = apply_transition(&mut state, input).expect_err("executing + AUDIT contradicts");
+        assert!(err.contains("contradicts"), "got: {}", err);
     }
 
     #[test]
@@ -442,6 +595,7 @@ mod tests {
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
 
         apply_transition(&mut state, input).expect("transition should succeed");
@@ -471,6 +625,7 @@ mod tests {
             issue: Some(issue_ref(99)),
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         apply_transition(&mut state, input).expect("fresh create");
         let entry = state.active_work.get("issue:99").expect("entry created");
@@ -505,6 +660,7 @@ mod tests {
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         apply_transition(&mut state, input).unwrap();
         let new_last = match state.active_work.get("issue:7").unwrap() {
@@ -527,12 +683,15 @@ mod tests {
                 current: 2,
                 total: 5,
                 status: PhaseProgressStatus::Executing,
+                heal_attempts: None,
+                extra: Default::default(),
             }),
             parallel_execution: None,
             parent_release: None,
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         apply_transition(&mut state, input).unwrap();
         match state.active_work.get("issue:1").unwrap() {
@@ -559,6 +718,8 @@ mod tests {
                 current: 1,
                 total: 3,
                 status: PhaseProgressStatus::Executing,
+                heal_attempts: None,
+                extra: Default::default(),
             });
         }
         let input = TransitionInput {
@@ -571,6 +732,7 @@ mod tests {
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         apply_transition(&mut state, input).expect("ship to completed");
         match state.active_work.get("issue:8").unwrap() {
@@ -598,6 +760,7 @@ mod tests {
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         let err = apply_transition(&mut state, input).expect_err("must reject");
         assert!(
@@ -620,6 +783,7 @@ mod tests {
             issue: None,
             release: None,
             tiki_path: None,
+            reopen: false,
         };
         let err = apply_transition(&mut state, input).expect_err("must reject");
         assert!(err.contains("invalid work_id"));

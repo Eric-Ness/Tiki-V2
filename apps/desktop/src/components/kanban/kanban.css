@@ -366,6 +366,13 @@
   color: #ef4444;
 }
 
+/* #310 — display anomaly (e.g. closed on GitHub while in flight) */
+.kanban-card-badge--anomaly {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+  cursor: help;
+}
+
 .kanban-card-title {
   font-size: 13px;
   color: var(--text-primary);

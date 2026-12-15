@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import "./ResearchDetail.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 interface ResearchDetailProps {
   filename: string;
@@ -131,7 +132,7 @@ export function ResearchDetail({ filename, projectPath }: ResearchDetailProps) {
     setError(null);
     setContent(null);
 
-    const tikiPath = projectPath ? `${projectPath}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(projectPath);
 
     invoke<string>("read_research_doc", { filename, tikiPath })
       .then((raw) => {

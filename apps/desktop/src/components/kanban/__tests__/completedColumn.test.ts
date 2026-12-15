@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   collectCompletedIssueNumbers,
   buildCompletedCards,
+  collectInFlightIssueNumbers,
+  collectHistoryOnlyIssueNumbers,
 } from '../completedColumn';
 import type { CompletedIssue, CompletedRelease } from '../../../stores';
 
@@ -119,5 +121,34 @@ describe('completedColumn helpers (issue #219)', () => {
       expect(collectCompletedIssueNumbers([], []).size).toBe(0);
       expect(buildCompletedCards([], [])).toEqual([]);
     });
+  });
+});
+
+describe('in-flight work outranks history (#55, #304)', () => {
+  it('collects issue numbers of non-completed activeWork entries only', () => {
+    const set = collectInFlightIssueNumbers({
+      'issue:1': { type: 'issue', status: 'executing', issue: { number: 1 } },
+      'issue:2': { type: 'issue', status: 'completed', issue: { number: 2 } },
+      'issue:3': { type: 'issue', status: 'reviewing' },
+      'release:v1': { type: 'release', status: 'executing' },
+    });
+    expect([...set].sort()).toEqual([1, 3]);
+  });
+
+  it('a shipped issue being worked on again is not hidden from in-flight columns', () => {
+    const completed = collectCompletedIssueNumbers(
+      [{ number: 42, title: 't', completedAt: '2026-01-10T14:00:00.000Z' }],
+      [],
+    );
+    const hidden = collectHistoryOnlyIssueNumbers(
+      completed,
+      collectInFlightIssueNumbers({ 'issue:42': { type: 'issue', status: 'reviewing', issue: { number: 42 } } }),
+    );
+    expect(hidden.has(42)).toBe(false);
+  });
+
+  it('null activeWork leaves the completed set unchanged', () => {
+    const completed = new Set([5, 6]);
+    expect(collectHistoryOnlyIssueNumbers(completed, collectInFlightIssueNumbers(null))).toEqual(completed);
   });
 });

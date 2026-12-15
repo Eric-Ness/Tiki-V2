@@ -19,19 +19,10 @@ Execute a multi-issue release pipeline. Loads a release definition, calculates i
   </step>
   <step>**Load or create release definition** at `.tiki/releases/{version}.json`:
     - **If the file exists:** load it. Extract issue list and metadata. Check for linked milestone.
-    - **If it does not exist:** create a minimal scaffold via the `Write` tool. (The framework cannot call `save_tiki_release` — that's a desktop-only Tauri IPC.) Derive the issue list in this order:
+    - **If it does not exist:** create it with `state.mjs release create` (see `<release-def>`). Never write or move a release def yourself. Derive the issue list in this order:
       1. From `--issues '147,148,149'` CLI flag if provided.
-      2. From a matching GitHub milestone: `gh api repos/{owner}/{repo}/milestones --jq '.[] | select(.title=="{version}")'` — if present, use its issue list.
+      2. From a matching GitHub milestone (`gh issue list --milestone "{version}" --state all --json number,title`) — if present, use its issue list.
       3. If no `--issues` flag and no matching milestone, error with `release-not-found` (see <errors>). Releases must be defined either by CLI flag, GitHub milestone, or a pre-existing `.tiki/releases/{version}.json` (which the desktop app's Releases section creates).
-    - Scaffold shape:
-      ```json
-      {
-        "version": "{version}",
-        "status": "active",
-        "issues": [ { "number": 42, "title": "..." } ],
-        "createdAt": "{ISO timestamp now}"
-      }
-      ```
     - Only error with `release-not-found` if all three derivation paths fail.
   </step>
   <step>**Fetch issue details** for dependency analysis:
@@ -46,7 +37,7 @@ Execute a multi-issue release pipeline. Loads a release definition, calculates i
   </step>
   <step>**Initialize state** in `.tiki/state.json`:
     - Create `release:{version}` work entry
-    - Set status to `executing`
+    - Set status to `executing` (the start `state.mjs step release:{version} EXECUTE` call in `<state-management>`)
     - Initialize `currentIssue` and `completedIssues`
   </step>
   <step>**Execute issues by wave** (parallel dispatch via worktree sub-agents):
@@ -56,22 +47,30 @@ Execute a multi-issue release pipeline. Loads a release definition, calculates i
          - description: `Run /tiki:yolo {N}`
          - subagent_type: `general-purpose`
          - isolation: `worktree`
-         - prompt: `Run the /tiki:yolo {N} skill in this worktree. Report back the branch name, head SHA, and PR URL on completion. Pause and report any failure.`
+         - prompt: `Run the /tiki:yolo {N} --parent-release {version} skill in this worktree. Report back the branch name, head SHA, and PR URL on completion. Pause and report any failure.`
+         - The `--parent-release {version}` argument is REQUIRED: it marks `issue:{N}` as a child of this release, so its ship keeps the entry as `completed` for the release teardown instead of removing it as a standalone issue. Plans and state written by the sub-agent land in the main repo's `.tiki` (the shims resolve it from the worktree).
       3. Wait for ALL Agents in the wave to return (block until all done).
       4. For each completed Agent, append the issue number to `release.completedIssues` and the worktree branch name to `release.completedBranches`.
       5. After the wave, in deterministic order (sort by issue number ascending), merge each completed branch into the main release branch via `git merge --no-ff origin/{branch-name}`. Abort the wave merge on the first conflict and surface the conflict to the user with both branches' names.
       6. Move to the next wave.
 
     **If any single Agent in a wave fails:**
-    - Mark its issue as failed in state.
+    - Mark its issue as failed in state, at the step it failed in (`{STEP}` from the Agent's report; EXECUTE if unknown).
     - Wait for the OTHER Agents in the wave to finish (don't kill them — they may have produced useful work).
-    - After the wave drains, pause the cascade and report which issue failed and where (worktree path, branch). Do not auto-continue.
+    - After the wave drains, pause the cascade (literal lines below) and report which issue failed and where (worktree path, branch). Do not auto-continue.
+
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{N} {STEP} --outcome fail --reason "{one-line failure}"
+    # After the wave drains:
+    node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome pause --reason "issue #{N} failed in wave {W}"
+    ```
+    **Stop rule:** if either line exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
     **Worktree merge order rule:** merge in ascending issue-number order within each wave. Deterministic across runs. If issues touch genuinely independent files (which they should — they're in the same wave because the analysis said no conflicts), order is just for reproducibility.
 
     **Failure modes:**
     1. **Agent reports phase failure** — that issue's worktree is left intact; user can `cd` into it to investigate. Wave continues until all Agents return; cascade then pauses.
-    2. **Merge conflict during wave merge** — analysis missed a soft conflict. Abort the wave merge at the first conflict, leave the conflicting branches unmerged. Report the conflict path to the user and pause.
+    2. **Merge conflict during wave merge** — analysis missed a soft conflict. Abort the wave merge at the first conflict, leave the conflicting branches unmerged. Report the conflict path to the user and pause: `node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome pause --reason "merge conflict: {branch}"`.
     3. **Worktree creation failure** (e.g. branch already exists from a prior run) — try `git worktree add -B {branch}` to force-recreate. If still failing, fall back to serial execution for that wave with a warning.
 
     Conservative default: when in doubt about independence, serialize.
@@ -87,10 +86,11 @@ Execute a multi-issue release pipeline. Loads a release definition, calculates i
     (See `<changelog-generation>` section for detailed format)
   </step>
   <step>**Ship the release** after changelog is approved:
+    - Record the SHIP step (`state.mjs step release:{version} SHIP`), then run the readiness gate
     - Create and push git tag
     - Create GitHub release with changelog as body (`gh release create`)
     - Close GitHub milestone (if linked)
-    - Archive release file
+    - Archive the release def with `state.mjs release archive {version}`
     - Update state history
   </step>
 </instructions>
@@ -246,13 +246,11 @@ This is informational. Do NOT prompt for confirmation. The user invoked the comm
 <state-management>
 Release lifecycle: **start** → **per-wave** → **ship**. See `yolo.md` `<state-management>` for the issue-side canonical shape.
 
-Each lifecycle point starts with a `state.mjs journal` line (#272) — the drop-proof intent record: even if the transition after it is dropped, the reconciler reconstructs the release step from the journal. It never exits non-zero; emit it unconditionally, first.
+`state.mjs step` is the single state boundary at each lifecycle point: it appends the intent journal line (#272) and writes the transition in one locked call, then prints a `TIKI-STATE:` line. Never call `state.mjs transition` or `state.mjs journal` directly. Emit each call unconditionally.
 
 ```bash
-# Start (cascade kickoff) — journal first, then transition:
-node .claude/tiki/scripts/state.mjs journal release:{version} --step EXECUTE
-node .claude/tiki/scripts/state.mjs transition release:{version} \
-  --to-status executing --to-step EXECUTE --release-version {version} --release-issues "41,42,43"
+# Start (cascade kickoff; also the resume call for a paused/failed release):
+node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --release-issues "41,42,43"
 # Per wave: set the current wave via the shim, then spawn one Agent per issue with
 # isolation: 'worktree'. Wait for the wave to drain, then record each completed issue
 # number and worktree branch (idempotent) — all via state.mjs release-wave:
@@ -260,10 +258,22 @@ node .claude/tiki/scripts/state.mjs release-wave release:{version} --current "41
 # As each issue's worktree drains:
 node .claude/tiki/scripts/state.mjs release-wave release:{version} \
   --completed-issue {number} --completed-branch {worktree-branch-name}
-# Ship (BEFORE tagging) — journal first, then transition:
-node .claude/tiki/scripts/state.mjs journal release:{version} --step SHIP
-node .claude/tiki/scripts/state.mjs transition release:{version} --to-status shipping --to-step SHIP
+# Ship (BEFORE tagging):
+node .claude/tiki/scripts/state.mjs step release:{version} SHIP
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+**Failure and pause at release level** (the cascade stops on these branches; use the literal line):
+
+```bash
+# A wave failed, a merge conflicted, or the readiness gate failed:
+node .claude/tiki/scripts/state.mjs step release:{version} {STEP} --outcome pause --reason "{why}"
+# Tagging or pushing the tag failed:
+node .claude/tiki/scripts/state.mjs step release:{version} SHIP --outcome fail --reason "{what failed}"
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 
 **Release state shape** (additive — `currentIssue` retained for back-compat with serial mode and is ignored when `currentIssues` is set):
 
@@ -280,7 +290,7 @@ node .claude/tiki/scripts/state.mjs transition release:{version} --to-status shi
 }
 ```
 
-`currentIssues`, `completedIssues`, and `completedBranches` are all written through `state.mjs release-wave` (validated, atomic) — never edit nested `release.*` fields by hand. `currentIssue` (singular, legacy serial mode) is set by the `--release-issues` transition above and is ignored when `currentIssues` is populated.
+`currentIssues`, `completedIssues`, and `completedBranches` are all written through `state.mjs release-wave` (validated, atomic) — never edit nested `release.*` fields by hand. `currentIssue` (singular, legacy serial mode) is ignored when `currentIssues` is populated.
 
 After shipping:
 
@@ -299,8 +309,38 @@ node .claude/tiki/scripts/state.mjs remove issue:{number}
 node .claude/tiki/scripts/state.mjs append-history release --version {version} --issues "41,42,43" --tag {version}
 ```
 
-Then archive the release file: first set its `"status"` to `"shipped"` and add `"shipped": true` plus a `"completedAt"` ISO timestamp, then move it to `.tiki/releases/archive/` as a regular filesystem rename (no shim involvement — it's not a state.json mutation). Setting `status` matters: the desktop derives the "completed" badge from the archive LOCATION, but it falls back to the on-disk `status` if the location-derived `archived` flag is ever unavailable — leaving a stale `"status":"active"` in an archived file is the footgun that caused #258. Keep location and status in agreement.
+**Stop rule:** if this exits non-zero STOP. Show the output to the user and do not continue this command.
+
+Then archive the release def (see `<release-def>`): `state.mjs release archive {version}` sets `"status": "shipped"`, `"shipped": true` and `"completedAt"`, and moves the def to `.tiki/releases/archive/` in one locked call, so location and status always agree (the #258 footgun).
+
+If this teardown is skipped, the Stop-hook reconciler finishes it: once every child is `completed` and the `{version}` tag exists, it archives the def, records the release and its children in history and removes the entries. While the cascade runs, it also derives the release's step from its children (any child started → `EXECUTE`, every child completed → `SHIP`).
 </state-management>
+
+<release-def>
+## Release definition lifecycle
+
+`state.mjs release` owns `.tiki/releases/{version}.json`. It resolves the main repo's `.tiki` (also from a worktree) and runs under the state lock. Never create, edit-to-ship or move a def by hand.
+
+```bash
+# Create (no def yet). Issues from a milestone, with titles:
+gh issue list --milestone "{version}" --state all --json number,title \
+  | node .claude/tiki/scripts/state.mjs release create {version} --issues-json -
+# Or from an explicit --issues list (one gh call per issue; the shim accepts the concatenated objects):
+for n in 147 148 149; do gh issue view $n --json number,title; done \
+  | node .claude/tiki/scripts/state.mjs release create {version} --issues-json -
+```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
+
+`create` leaves an existing def unchanged and refuses a version that is already archived.
+
+```bash
+# Archive (after the tag is pushed and the GitHub release exists):
+node .claude/tiki/scripts/state.mjs release archive {version}
+```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
+</release-def>
 
 <output>
 ## Release: {version}
@@ -530,14 +570,14 @@ Resume action: Start from beginning (same as without --continue)
 ```
 
 **State update on resume:**
-- Set status back to `executing`
+- Set status back to `executing` with the start call: `node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE` (`paused`/`failed → executing` is legal). **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 - Clear any error state
 - Keep `completedIssues` intact
 - Update `lastActivity` timestamp
 </resume-logic>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No version or subcommand provided. Usage:
     ```
     /tiki:release v1.2              # Execute release
@@ -547,6 +587,10 @@ Resume action: Start from beginning (same as without --continue)
     ```
   </error>
   <error type="release-not-found">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome fail --reason "release not found"
+    ```
+
     Release file not found and no issue list could be derived: `.tiki/releases/{version}.json`
 
     `/tiki:release` will auto-create the file when invoked with one of:
@@ -554,26 +598,20 @@ Resume action: Start from beginning (same as without --continue)
     - A matching GitHub milestone titled `{version}` containing at least one issue
     - An interactive issue list provided when prompted
 
-    If none of the above is available, create the file manually:
+    If none of the above is available, define the release first:
     1. Use the desktop app's Releases section, or
-    2. Write the file directly with this structure:
-    ```json
-    {
-      "version": "{version}",
-      "status": "active",
-      "issues": [
-        { "number": 42, "title": "Issue title" }
-      ],
-      "createdAt": "2026-02-03T10:00:00.000Z"
-    }
-    ```
+    2. Run `state.mjs release create {version} --issues "42,43"` (see `<release-def>`; prefer `--issues-json` so the def carries real titles).
   </error>
   <error type="no-issues">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome fail --reason "release has no issues"
+    ```
+
     Release {version} has no issues defined.
 
-    Add issues to the release via the desktop app or edit the release file directly.
+    Add issues to the release via the desktop app.
   </error>
-  <error type="all-complete">
+  <error type="all-complete" state="none">
     All issues in release {version} are already complete.
 
     **Completed issues:**
@@ -585,6 +623,10 @@ Resume action: Start from beginning (same as without --continue)
     3. Run `/tiki:release {version}` again
   </error>
   <error type="circular-dependency">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome fail --reason "circular dependency"
+    ```
+
     Circular dependency detected in release {version}:
 
     {dependency cycle visualization}
@@ -596,6 +638,10 @@ Resume action: Start from beginning (same as without --continue)
     2. Or splitting into multiple releases
   </error>
   <error type="issue-not-found">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} EXECUTE --outcome pause --reason "issue #{number} not found"
+    ```
+
     Issue #{number} referenced in release but not found in GitHub.
 
     Options:
@@ -603,13 +649,13 @@ Resume action: Start from beginning (same as without --continue)
     - Create the missing issue
     - Check if issue number is correct
   </error>
-  <error type="invalid-flags">
+  <error type="invalid-flags" state="none">
     Invalid flag combination: {flags}
 
     `--dry-run` cannot be combined with `--continue`.
     Use one or the other.
   </error>
-  <error type="no-state-to-resume">
+  <error type="no-state-to-resume" state="none">
     No interrupted release found for {version}.
 
     The release either:
@@ -622,6 +668,10 @@ Resume action: Start from beginning (same as without --continue)
     ```
   </error>
   <error type="tag-exists">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} SHIP --outcome pause --reason "tag {version} already exists"
+    ```
+
     Git tag {version} already exists.
 
     Options:
@@ -630,6 +680,10 @@ Resume action: Start from beginning (same as without --continue)
     - Use `--no-tag` to skip tagging
   </error>
   <error type="push-failed">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step release:{version} SHIP --outcome fail --reason "tag push failed"
+    ```
+
     Failed to push tag to remote:
     {error message}
 
@@ -640,7 +694,7 @@ Resume action: Start from beginning (same as without --continue)
 
     Try pushing manually: `git push origin {version}`
   </error>
-  <error type="milestone-not-found">
+  <error type="milestone-not-found" state="none">
     GitHub milestone "{milestone}" not found.
 
     The release will complete but the milestone won't be closed.
@@ -831,11 +885,17 @@ After all issues complete and changelog is approved, ship the release:
    cp .tiki/state.json ".tiki/backups/state.$(date -u +%Y-%m-%dT%H-%M-%S).json"
    ```
 
+   **Record the SHIP step before the gate** (the gate fails on reconcile drift, and a release whose children are all completed derives `SHIP`):
+   ```bash
+   node .claude/tiki/scripts/state.mjs step release:{version} SHIP
+   ```
+   **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
    **Release-readiness gate (#265) — REQUIRED, run AFTER version-bump + changelog, BEFORE tagging:**
    ```bash
    node scripts/check-release-readiness.mjs {version}
    ```
-   If this exits non-zero, **HALT** — do NOT tag or push. The gate verifies every release issue has an archived + `audited` plan and is in `history.recentIssues`, version parity across the 5 version files, a `{version}-changelog.md`, and zero reconcile drift. Surface the failures, fix them, and re-run. (CI also runs this gate in `release.yml`'s pre-deploy job, so a release that skips it locally still cannot build installers.)
+   If this exits non-zero, **HALT** — do NOT tag or push; record the pause with `node .claude/tiki/scripts/state.mjs step release:{version} SHIP --outcome pause --reason "readiness gate failed"`. The gate verifies every release issue has an archived + `audited` plan and is in `history.recentIssues`, version parity across the 5 version files, a `{version}-changelog.md`, and zero reconcile drift. Surface the failures, fix them, and re-run. (CI also runs this gate in `release.yml`'s pre-deploy job, so a release that skips it locally still cannot build installers.)
 
 3. **Create git tag**
    ```bash
@@ -866,17 +926,15 @@ After all issues complete and changelog is approved, ship the release:
      --jq '.[] | select(.title=="{milestone}") | .number'
    ```
 
-6. **Archive release file**
-   - Create `.tiki/releases/archive/` if needed
-   - Set the file's `"status"` to `"shipped"` (do NOT leave it `"active"` — the desktop
-     falls back to this field for the completed badge if the location-derived `archived`
-     flag is unavailable; a stale `"active"` here is the #258 footgun)
-   - Add `completedAt` and `shipped: true` to archived file
-   - Move `.tiki/releases/{version}.json` to archive
-
-7. **Prune wave worktrees** — after the tag is pushed and state finalized, remove all per-issue worktrees created during wave dispatch:
+6. **Archive the release def** (marks it shipped and moves it to `.tiki/releases/archive/` in one call; see `<release-def>`):
    ```bash
-   for branch in $(jq -r '.completedBranches[]?' .tiki/releases/{version}.json 2>/dev/null); do
+   node .claude/tiki/scripts/state.mjs release archive {version}
+   ```
+   **Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
+
+7. **Prune wave worktrees** — after the tag is pushed and state finalized, remove all per-issue worktrees created during wave dispatch (the branch list comes from the release entry, which still exists until step 8):
+   ```bash
+   for branch in $(node .claude/tiki/scripts/state.mjs get release:{version} --field release.completedBranches | tr -d '[]",'); do
      git worktree remove --force ".git/worktrees/release-{version}-issue-${branch##*-}" 2>/dev/null || true
    done
    ```
@@ -954,7 +1012,7 @@ Report the shipped tag and links. End the cascade. The user can run `/tiki:relea
 
 ## After issue failure
 
-Pause and report the failure (which step, which issue, what verification failed). Do NOT prompt for next-action — wait for the user to read the error and decide. They can:
+Record the pause first (the literal lines under "If any single Agent in a wave fails": the failed issue at its step with `--outcome fail`, the release with `--outcome pause`), then report the failure (which step, which issue, what verification failed). Do NOT prompt for next-action — wait for the user to read the error and decide. They can:
 - Re-invoke `/tiki:release {version} --continue` after fixing
 - Manually run `/tiki:yolo {failed-issue}` to retry just that one
 - Investigate via `/tiki:get`, `/tiki:plan`, etc.

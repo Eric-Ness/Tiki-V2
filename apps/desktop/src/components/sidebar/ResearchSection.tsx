@@ -4,6 +4,7 @@ import { CollapsibleSection } from "../ui/CollapsibleSection";
 import { useProjectsStore, useDetailStore } from "../../stores";
 import { useResearchStore, type ResearchDocMeta } from "../../stores/researchStore";
 import "./ResearchSection.css";
+import { tikiPathFor } from "../../utils/tikiPath";
 
 /** Format an ISO date string into a relative or short representation. */
 function formatRelativeDate(iso: string): string {
@@ -61,7 +62,7 @@ export function ResearchSection() {
     clearError();
 
     try {
-      const tikiPath = `${activeProject.path}/.tiki`;
+      const tikiPath = tikiPathFor(activeProject);
       const loaded = await invoke<ResearchDocMeta[]>("list_research_docs", { tikiPath });
       setDocs(loaded);
     } catch (err) {

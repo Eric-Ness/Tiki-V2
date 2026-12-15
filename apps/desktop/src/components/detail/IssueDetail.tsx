@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { GitHubIssue } from "../../stores";
 import { useProjectsStore, useIssuesStore, usePullRequestsStore, useDetailStore, useTerminalStore, useLayoutStore, useTikiStateStore, EMPTY_TABS } from "../../stores";
 import { resolveWorkTerminal, terminalFocusRegistry } from "../../stores/terminalStore";
-import { deriveDisplayStatus } from "../../utils/deriveDisplayStatus";
+import { deriveExecuteProgress, deriveIssueDisplay } from "../../utils/workDisplay";
 import type { PipelineStep, WorkContext } from "../work/WorkCard";
 import { IssueComments } from "./IssueComments";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -15,6 +15,8 @@ import { Skeleton } from "../ui/Skeleton";
 import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "../../utils/duration";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./DetailPanel.css";
+import { tikiPathFor } from "../../utils/tikiPath";
+import type { PlanCriterionLike } from "../../utils/criteriaVerification";
 
 // WorkContext is the shared-derived desktop view model (#237). IssueDetail only
 // reads fields common to both union members (status / pipelineStep / phase /
@@ -33,10 +35,9 @@ interface PlanPhase {
   dependencies?: number[] | null;
 }
 
-interface PlanSuccessCriterion {
-  id: string;
-  category?: string;
-  description: string;
+interface PlanSuccessCriterion extends PlanCriterionLike {
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 interface TikiPlan {
@@ -140,6 +141,9 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   );
   const recentIssues = useTikiStateStore((state) => state.recentIssues);
   const recentReleases = useTikiStateStore((state) => state.recentReleases);
+  // Bumped by useTikiFileSync on every planChanged event for this issue (#256).
+  // A number, so the `?? 0` fallback is not a fresh reference.
+  const planNonce = useTikiStateStore((state) => state.planNonces[issue.number] ?? 0);
   const [plan, setPlan] = useState<TikiPlan | null>(null);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [showEditor, setShowEditor] = useState(false);
@@ -150,14 +154,15 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
 
   // Load plan data for phase duration display + the live success-criteria
   // checklist. We load for BOTH in-flight and completed issues: the plan file
-  // (`.tiki/plans/issue-N.json`) persists after the issue ships, so a closed
-  // issue still shows its final checklist. For in-flight issues, EXECUTE writes
-  // state.json per phase, which fires `stateChanged` in App.tsx → a fresh
-  // `work` object is passed in → this effect re-runs (work is in the dep array)
-  // → the plan is re-read and the checklist ticks off live. (`get_plan` returns
-  // null when no plan exists, which is harmless for unplanned issues.)
+  // (`.tiki/plans/issue-N.json`) persists after the issue ships (archive
+  // fallback), so a closed issue still shows its final checklist. Reloads are
+  // keyed on the per-issue plan nonce (#310): EXECUTE and plan.mjs write the
+  // plan file without necessarily touching state.json, and keying on the
+  // `work` object (the old trigger) left the checklist stale after plan-only
+  // writes. `hasWork` still reloads when tracking starts or stops.
+  const hasWork = !!work;
   useEffect(() => {
-    const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;
+    const tikiPath = tikiPathFor(activeProject);
     setLoadingPlan(true);
     invoke<TikiPlan | null>("get_plan", { issueNumber: issue.number, tikiPath })
       .then((data) => {
@@ -168,7 +173,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
         setPlan(null);
         setLoadingPlan(false);
       });
-  }, [issue.number, work, activeProject?.path]);
+  }, [issue.number, planNonce, hasWork, activeProject?.path]);
 
   // Convert TikiPlan (loose IPC shape) → EditorPlan (strict shape used by
   // PhaseSummaries and PlanEditor). Memoized so PhaseSummaries doesn't
@@ -180,6 +185,9 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
       issue: plan.issue ?? { number: issue.number, title: issue.title },
       createdAt: plan.createdAt ?? new Date().toISOString(),
       successCriteria: (plan.successCriteria ?? []).map((sc) => ({
+        // Keep #314 fields (kind, check, evidence, redEvidence, verified) so
+        // the checklist can show evidence and a PlanEditor save keeps them.
+        ...sc,
         id: sc.id,
         category: sc.category ?? "",
         description: sc.description,
@@ -231,20 +239,20 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   // anomaly indicator all flow from this one selector so every surface agrees.
   const display = useMemo(
     () =>
-      deriveDisplayStatus({
+      deriveIssueDisplay({
         number: issue.number,
-        work: work
-          ? {
-              status: work.status,
-              pipelineStep: work.pipelineStep,
-              parentRelease: (work as { parentRelease?: string }).parentRelease,
-            }
-          : null,
-        githubState: { state: issue.state.toLowerCase() === "closed" ? "closed" : "open" },
+        work: work ?? null,
+        githubIssueState: issue.state,
         history: { recentIssues, recentReleases },
         stale: stale ?? false,
       }),
     [issue.number, issue.state, work, recentIssues, recentReleases, stale]
+  );
+
+  // Phase N/M from the plan file (#246), state pointer only without a plan.
+  const progress = useMemo(
+    () => (work ? deriveExecuteProgress(plan?.phases ?? null, work.phase ?? null) : null),
+    [work, plan]
   );
 
   const badgeClass = display.badge === "Closed" ? stateBadgeStyles.closed : stateBadgeStyles.open;
@@ -330,7 +338,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
             Jump to terminal
           </button>
         )}
-        {plan !== null && work?.status !== "executing" && (
+        {plan !== null && display.label !== "Executing" && (
           <button
             className="detail-action-btn"
             onClick={() => setShowEditor(true)}
@@ -432,17 +440,19 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
           <h3 className="detail-section-title">Pipeline Progress</h3>
           <PipelineTimeline
             currentStep={work.pipelineStep as PipelineStep | undefined}
-            workStatus={work.status}
+            // Derived label (lower-cased): the timeline only checks it for
+            // "completed"/"failed" to stop its elapsed clock.
+            workStatus={display.label.toLowerCase()}
             createdAt={work.createdAt}
             lastActivity={work.lastActivity}
             pipelineState={display.pipelineState}
           />
-          {work.phase && work.phase.current && work.phase.total && (
+          {progress && (
             <div className="detail-workflow-phase">
               <div className="detail-workflow-phase-header">
                 <span className="detail-workflow-label">Phase Progress</span>
                 <span className="detail-workflow-phase-count">
-                  {work.phase.current} / {work.phase.total}
+                  {progress.done} / {progress.total} done
                   {plan && plan.phases.length > 0 && (() => {
                     const total = calculateTotalDuration(plan.phases);
                     return total > 0 ? (
@@ -454,7 +464,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
               <div className="detail-workflow-phase-bar">
                 <div
                   className="detail-workflow-phase-fill"
-                  style={{ width: `${(work.phase.current / work.phase.total) * 100}%` }}
+                  style={{ width: `${(progress.done / progress.total) * 100}%` }}
                 />
               </div>
               {loadingPlan && work !== null && (

@@ -280,6 +280,8 @@
 .work-action-btn { font-size: 10px; padding: 2px 6px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.08); color: var(--text-secondary, #858585); cursor: pointer; }
 .work-action-btn:hover { background: rgba(255,255,255,0.15); color: var(--text-primary, #cccccc); }
 .work-action-btn--danger:hover { background: rgba(239,68,68,0.2); color: #f87171; border-color: rgba(239,68,68,0.3); }
+.work-action-btn:not(.work-action-btn--primary):disabled { opacity: 0.4; cursor: not-allowed; }
+.work-action-btn:not(.work-action-btn--primary):disabled:hover { background: rgba(255,255,255,0.08); color: var(--text-secondary, #858585); }
 
 /* E7 — primary "Resume / Send to terminal" action button. Accent fill so it
    reads as the recommended next step in the row. Hover bumps to the
@@ -302,3 +304,25 @@
 .work-progress-confirm-remove { margin-top: 8px; font-size: 11px; color: var(--text-secondary, #858585); display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
 .work-progress-confirm-remove button { font-size: 10px; padding: 2px 6px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.08); color: var(--text-secondary, #858585); cursor: pointer; }
 .work-progress-confirm-remove button:hover { background: rgba(255,255,255,0.15); color: var(--text-primary, #cccccc); }
+
+/* #310 — display anomaly (e.g. closed on GitHub while in flight) + Fix */
+.work-progress-anomaly {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--status-paused-warn, #f59e0b);
+}
+
+.work-progress-anomaly-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-progress-anomaly-fix {
+  flex-shrink: 0;
+}

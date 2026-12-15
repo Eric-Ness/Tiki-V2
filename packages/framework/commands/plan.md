@@ -26,8 +26,10 @@ Break a GitHub issue into a sequence of executable phases. Each phase should be 
     - Which success criteria it addresses
     - Dependencies on other phases (if any)
   </step>
+  <step>Give every success criterion a `kind`, and every `auto` criterion a `check: { command, expect }` (see `<executable-criteria>`). AUDIT fails a plan whose auto criterion has no check.</step>
+  <step>Make the first phase the test-first phase (`testFirst: true`) that writes the failing checks (see `<test-first>`), unless no criterion is `auto`</step>
   <step>Build a coverage matrix ensuring all success criteria are addressed</step>
-  <step>Write the plan to `.tiki/plans/issue-{number}.json`</step>
+  <step>Save the plan with `plan.mjs write` (see `<plan-file-write>`). Never create the plan file with the Write tool: from a release-wave worktree a relative path misses the main repo's `.tiki`.</step>
   <step>Present the plan summary and ask for approval</step>
 </instructions>
 
@@ -63,7 +65,8 @@ If no relevant docs are found, proceed without a Research Context block (do not 
 - Tests should pass after each phase (if applicable)
 
 **Phase Ordering:**
-- Foundation first: types, interfaces, schemas
+- Test-first: phase 1 writes the failing checks (`<test-first>`)
+- Foundation next: types, interfaces, schemas
 - Core logic second: main functionality
 - Integration third: connecting pieces
 - Polish last: error handling, edge cases, docs
@@ -73,6 +76,36 @@ If no relevant docs are found, proceed without a Research Context block (do not 
 - Prefer automated verification (tests, type checks, builds)
 - Manual verification only when necessary
 </planning-principles>
+
+<executable-criteria>
+## Executable success criteria (#314)
+
+A criterion is proven by running a check, never by a phase reporting it finished. Carry REVIEW's criteria into the plan with these fields:
+
+- `kind: "auto"` + `check: { "command": "...", "expect": "..." }`. The check passes when `command` exits 0 AND its combined stdout+stderr contains `expect` (a plain substring, or a `/regex/flags` literal such as `/Tests\s+3 passed/`). Optional `timeoutSeconds` (default 120). The command runs from the repository root in a shell (Git Bash on Windows), so write bash syntax and keep it read-only: tests, greps, builds.
+- `kind: "manual"` only for what no script can decide (visual, wording, judgment). SHIP asks the user to confirm it.
+
+Rules that scripts enforce:
+- AUDIT (`plan.mjs audit-check`, and the `AUDIT --outcome ok` step call) fails a plan with an `auto` criterion without `check.command` and `check.expect`, or whose `expect` regex does not compile.
+- `plan.mjs red-check` runs every check BEFORE implementation; each must fail then (a check that already passes proves nothing).
+- `plan.mjs verify-criteria --run` runs them after implementation and is the only thing that marks an auto criterion verified.
+- SHIP refuses unless every auto criterion has passing evidence newer than its red run.
+
+A criterion without `kind` is a legacy (pre-#314) criterion: it still loads, counts as manual, and AUDIT warns about it.
+</executable-criteria>
+
+<test-first>
+## Phase 0: write failing checks
+
+When any criterion is `auto`, the plan starts with the test-first phase. It is called "phase 0" by convention but numbered `1`, because phase numbers start at 1:
+
+- `"testFirst": true`, title "Write failing checks".
+- It writes ONLY the tests (or fixtures) that the auto checks run, and lists exactly those files in `files`. No implementation.
+- `addressesCriteria` is empty: writing a test does not satisfy a criterion. Later phases implement the change and address the criteria.
+- Its verification: "each auto check fails on the current code" (EXECUTE proves it with `plan.mjs red-check`).
+
+After red-check, the test-first phase's `files` become the plan's `lockedFiles`: while the issue is at EXECUTE, a `PreToolUse` hook blocks Edit/Write to them, so no later phase or auto-heal can change the answer key to make it pass. Under `workflow.verification.tdd: "off"` in `.tiki/config.json` (docs-only or config-only projects) the phase and red-check are skipped.
+</test-first>
 
 <phase-template>
 For each phase, capture:
@@ -131,7 +164,7 @@ For each phase, capture:
 
 ---
 
-*Plan written to `.tiki/plans/issue-{number}.json`*
+*Plan saved by `plan.mjs write` (path printed in its output)*
 </output>
 
 <research-capture>
@@ -161,18 +194,13 @@ Rules:
 </research-capture>
 
 <early-state-update>
-**FIRST — append the intent journal line (#272), before the transition below and before designing any phases.** The journal is the drop-proof record: even if the transition is dropped, the reconciler advances the entry to PLAN from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before designing any phases.** `state.mjs step` is the single state boundary for PLAN: it appends the intent journal line and moves the `issue:{number}` entry to `planning` / `PLAN` (creating it if missing) in one locked write, then prints a `TIKI-STATE:` line. Emit it unconditionally regardless of how this command was invoked. Re-planning an issue that is already executing is legal (rework back-edge, #305); re-running is a safe no-op.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step PLAN
+node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
 ```
 
-**REQUIRED — run this next, before designing any phases.** Set the `issue:{number}` entry to `status: "planning"`, `pipelineStep: "PLAN"` so the desktop pipeline advances to PLAN immediately. Emit it unconditionally as the first action regardless of how this command was invoked; it is a safe no-op if already recorded (shim; see `yolo.md` for the legacy direct-write shape):
-
-```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step PLAN --issue-number {number} --issue-title "{title}"
-```
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </early-state-update>
 
 <plan-file-format>
@@ -190,13 +218,34 @@ node .claude/tiki/scripts/state.mjs transition issue:{number} \
   "successCriteria": [
     {
       "id": "SC1",
-      "category": "functionality",
-      "description": "What must be true for success"
+      "category": "functional",
+      "description": "What must be true for success",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop vitest run src/utils/__tests__/widget.test.ts",
+        "expect": "/Tests\\s+\\d+ passed/"
+      }
+    },
+    {
+      "id": "SC2",
+      "category": "functional",
+      "description": "The widget looks right in the sidebar",
+      "kind": "manual"
     }
   ],
   "phases": [
     {
       "number": 1,
+      "title": "Write failing checks",
+      "status": "pending",
+      "testFirst": true,
+      "content": "Write the widget test that SC1's check runs. No implementation.",
+      "verification": ["Each auto check fails on the current code (plan.mjs red-check)"],
+      "addressesCriteria": [],
+      "files": ["apps/desktop/src/utils/__tests__/widget.test.ts"]
+    },
+    {
+      "number": 2,
       "title": "Phase title",
       "status": "pending",
       "content": "Detailed instructions for this phase...",
@@ -204,12 +253,14 @@ node .claude/tiki/scripts/state.mjs transition issue:{number} \
         "Specific check 1",
         "Specific check 2"
       ],
-      "addressesCriteria": ["SC1"],
-      "files": ["path/to/file.ts"]
+      "addressesCriteria": ["SC1", "SC2"],
+      "files": ["path/to/file.ts"],
+      "dependencies": [1]
     }
   ],
   "coverageMatrix": {
-    "SC1": [1, 2]
+    "SC1": [2],
+    "SC2": [2]
   }
 }
 ```
@@ -221,30 +272,55 @@ node .claude/tiki/scripts/state.mjs transition issue:{number} \
 - Use `content` for phase body (NOT `description`)
 - Use `verification` as an **array of strings** (NOT a single string)
 - Use `addressesCriteria` (NOT `addresses_criteria`)
+- `category` is one of `functional`, `testing`, `performance`, `security`, `documentation`, `other`
+- `kind` is `auto` or `manual`; an `auto` criterion MUST have `check.command` and `check.expect` (see `<executable-criteria>`)
+- `testFirst: true` marks the phase-0 test-writing phase; never put `evidence`, `redEvidence`, `verified` or `lockedFiles` in a new plan (scripts write them)
 </plan-file-format>
 
-<state-management>
-After writing the plan, set phase progress (`current: 1`, `total: N`, `status: "pending"`). Keep work `status: "planning"` until audit passes.
+<plan-file-write>
+Pipe the plan JSON into `plan.mjs write`. It resolves the MAIN repo's `.tiki` (also from a linked worktree), checks that `issue.number` matches, validates the whole plan against `plan.schema.json`, fills `createdAt` when absent, and writes the file atomically. A schema error exits 1 and writes nothing: fix the JSON and run it again.
 
 ```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step PLAN --phase-current 1 --phase-total {total} --phase-status pending
+node .claude/tiki/scripts/plan.mjs write {number} --json - <<'PLAN_JSON'
+{ ...the plan object... }
+PLAN_JSON
 ```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command until the plan validates.
+</plan-file-write>
+
+<state-management>
+After writing the plan file, close the step with its phase progress (`current: 1`, `total: N`, `status: "pending"`). Work stays `planning` until AUDIT; AUDIT marks the plan audited.
+
+```bash
+node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome ok \
+  --phase-current 1 --phase-total {total} --phase-status pending
+```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:plan 42
     ```
   </error>
   <error type="not-found">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome fail --reason "issue not found on GitHub"
+    ```
+
     Issue #{number} not found on GitHub. Please check:
     - The issue number is correct
     - You have access to this repository
   </error>
   <error type="no-requirements">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome pause --reason "requirements unclear"
+    ```
+
     Cannot create a plan without clear requirements. Please either:
     - Add more detail to the GitHub issue
     - Run `/tiki:review {number}` to analyze the issue first

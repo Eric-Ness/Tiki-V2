@@ -1,5 +1,11 @@
 # Architecture Review — June 2026
 
+> **Follow-up (2026-12-15):** the epics filed from this review (#269, #273, #277) shipped, but
+> the December audit found the state-sync class still partly open. Corrections to this
+> document (watcher death and missed-event recovery were never addressed; the journal was
+> built as prose; Tier-2 items 13 and 17 were not built) are in
+> [REVIEW-2026-12.md](REVIEW-2026-12.md) §6. Current work: epic #315.
+
 > Produced 2026-06-12 from a full-codebase deep dive (docs, state system, Rust backend,
 > React frontend, framework commands) plus an archaeology pass over ~63 bug-relevant
 > GitHub issues. This document is the persistent record of the diagnosis and the
