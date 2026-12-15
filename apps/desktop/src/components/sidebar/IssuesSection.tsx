@@ -6,6 +6,9 @@ import { Skeleton } from "../ui/Skeleton";
 import { IssueCard } from "./IssueCard";
 import { useIssuesStore, useDetailStore, useProjectsStore, useTikiStateStore, useTerminalStore, useLayoutStore, useSettingsStore, filterIssuesBySearch, type GitHubIssue, type IssueFilter } from "../../stores";
 import { terminalFocusRegistry } from "../../stores/terminalStore";
+import { useActiveWorkSources, useActiveWorkSourcesStore } from "../../hooks/useActiveWorkSources";
+import { deriveIssueListBadge } from "../../utils/workDisplay";
+import type { WorkProgress } from "./IssueCard";
 import "./IssuesSection.css";
 
 export function IssuesSection() {
@@ -35,6 +38,11 @@ export function IssuesSection() {
     state.projects.find((p) => p.id === state.activeProjectId)
   );
   const activeWork = useTikiStateStore((state) => state.activeWork);
+  const recentIssues = useTikiStateStore((state) => state.recentIssues);
+  const recentReleases = useTikiStateStore((state) => state.recentReleases);
+  // Plan phases for tracked issues, so N/M comes from the plan file (#246).
+  useActiveWorkSources();
+  const plans = useActiveWorkSourcesStore((state) => state.plans);
 
   // Debounce search input to store
   useEffect(() => {
@@ -47,6 +55,30 @@ export function IssuesSection() {
     () => filterIssuesBySearch(issues, searchQuery),
     [issues, searchQuery]
   );
+
+  // Tracked-work view per listed issue, through the same selector as the
+  // board and the Active Work sidebar (#310).
+  const workProgressByNumber = useMemo(() => {
+    const history = { recentIssues, recentReleases };
+    const map = new Map<number, WorkProgress>();
+    for (const issue of filteredIssues) {
+      const work = activeWork[`issue:${issue.number}`];
+      if (!work || work.type !== "issue") continue;
+      const badge = deriveIssueListBadge({
+        issue,
+        work,
+        history,
+        planPhases: plans[issue.number] ?? null,
+      });
+      map.set(issue.number, {
+        label: badge.trackedLabel ?? badge.display.label,
+        anomaly: badge.display.anomaly,
+        currentPhase: badge.progress?.done,
+        totalPhases: badge.progress?.total,
+      });
+    }
+    return map;
+  }, [filteredIssues, activeWork, recentIssues, recentReleases, plans]);
 
   // Debug: track activeProject changes
   useEffect(() => {
@@ -350,13 +382,7 @@ export function IssuesSection() {
               {(() => {
                 const visibleIssueNumbers = filteredIssues.map((i) => i.number);
                 return filteredIssues.map((issue) => {
-                  const workKey = `issue:${issue.number}`;
-                  const work = activeWork[workKey];
-                  const workProgress = work && work.type === 'issue' ? {
-                    status: work.status,
-                    currentPhase: (work as { phase?: { current?: number } }).phase?.current,
-                    totalPhases: (work as { phase?: { total?: number } }).phase?.total,
-                  } : undefined;
+                  const workProgress = workProgressByNumber.get(issue.number);
                   return (
                     <IssueCard
                       key={issue.number}

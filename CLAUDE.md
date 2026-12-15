@@ -56,7 +56,7 @@ Full architecture, writers table, transition table and reconciler rules: [docs/D
 
 **Frontend (React + TypeScript):**
 - Components organized by feature: `layout/`, `sidebar/`, `terminal/`, `detail/`, `kanban/`, `dependencies/`, `releases/`, `settings/`, `recovery/`, `work/`
-- Display status is derived in `src/utils/deriveDisplayStatus.ts` (kanban + detail); the Active Work sidebar still renders raw `activeWork`
+- Display status is derived in `src/utils/deriveDisplayStatus.ts` and fed to every surface (Active Work sidebar, issue list, kanban, detail, dependency graph) by `src/utils/workDisplay.ts` (#310); components never read `work.status` themselves (guard test `displayStatusGuard.test.ts`)
 - State management via Zustand stores in `src/stores/`
 - Terminal emulation with xterm.js
 
