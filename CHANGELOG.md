@@ -26,6 +26,10 @@ Reliability work from the December 2026 review (epic #315), on branch `reliabili
 
 ### Added
 - **`state.mjs step`**, the single per-step boundary call commands use, plus dropped-step detection (#306): a `UserPromptSubmit` hook journals every `/tiki:*` call and the `Stop` hook records a finding when a command skipped its step call. Findings show in `/tiki:version` and the desktop Diagnostics panel.
+- **Independent verification** (#314, slices 2-5 of `docs/SELF-IMPROVEMENT.md`). Success criteria can be `kind: auto` with an executable `check: {command, expect}`; AUDIT rejects auto criteria without one. `plan.mjs red-check` runs the checks before implementation and records failing evidence (`workflow.verification.tdd: required|preferred|off`, default `preferred`). A `PreToolUse` hook locks the test-first files while the issue executes. `verify-criteria --run` sets `verified` only from stored passing evidence, and SHIP (`ship-check` and `ship-finalize`) refuses without it. The desktop checklist shows the evidence. Checks run plan-authored shell commands, with a timeout and an output cap.
+
+### Changed
+- Completed phases no longer mark a criterion verified (#314). Legacy criteria (no `kind`) still display with the old phase rule in the desktop, but re-running `verify-criteria` on an old active plan clears stored `verified` flags that no evidence backs.
 
 ---
 
