@@ -94,6 +94,14 @@ over live state. The desktop doctor warns when they are tracked (`trackedRuntime
 and the release-readiness gate no longer needs `state.json` (a CI checkout has none; the
 archived, audited plans are the ship evidence).
 
+> **Upgrade note.** In any other clone, the first pull or merge of the commit that
+> untracked these files *deletes* the live `state.json` and `journal.ndjson` from disk
+> (git removes a file whose deletion it merges). Restore them from the commit before:
+> `git show <old-HEAD>:.tiki/state.json > .tiki/state.json` (same for the journal). From
+> then on git ignores them. Projects that track them should run
+> `git rm --cached .tiki/state.json .tiki/journal.ndjson` in every clone first, or restore
+> the same way.
+
 ```text
 .tiki/
   state.json              activeWork (in-flight entries) + history (completed records)
