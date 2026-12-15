@@ -1,0 +1,16 @@
+{
+  "id": "release-archive-records-history",
+  "issue": "#317",
+  "description": "state.mjs release archive moves the def AND records the release in history, so an archived release is never missing from history.",
+  "fixture": "archived-release",
+  "steps": [
+    { "cli": "state.mjs", "args": ["release", "create", "v1.2.0", "--issues", "50,51"] },
+    { "cli": "state.mjs", "args": ["release", "archive", "v1.2.0"] }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [{ "path": ["history", "recentReleases", 0, "version"], "equals": "v1.2.0" }],
+    "files": ["releases/archive/v1.2.0.json"],
+    "noFiles": ["releases/v1.2.0.json"]
+  }
+}

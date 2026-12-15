@@ -32,6 +32,14 @@ Display the current Tiki framework and desktop version, and check if updates are
     node .claude/tiki/scripts/state.mjs findings --limit 10
     ```
   </step>
+  <step>Check the framework invariants: read-only rules every `.tiki/` must
+    satisfy (stale active plans or release defs, ghost changelogs, entries
+    behind their journal, criteria verified without evidence, ...). It exits 1
+    when it finds violations: that is a report, not an error, so continue:
+    ```bash
+    node .claude/tiki/scripts/invariants.mjs
+    ```
+  </step>
   <step>Check for Tiki v1 leftovers (#303): v1 command files still in
     `.claude/commands/tiki/` (`/tiki:state`, `/tiki:whats-next`, `/tiki:resume`,
     ...) and an orphaned `.tiki/state/current.json`. Nothing in v2 reads or
@@ -58,6 +66,10 @@ Display the current Tiki framework and desktop version, and check if updates are
 ### Workflow findings
 
 {Output of `state.mjs findings` verbatim: totals by kind, by command/step, newest entries. If a command shows repeated `dropped-step` findings, say which command and step it is: that is the prose to fix.}
+
+### Invariants
+
+{Output of `invariants.mjs` verbatim. For each violation, say what it means in one line and the usual fix (the reconciler heals step drift on the next turn; the desktop doctor's Fix buttons archive stale plans and defs). If it is clean, say "All invariants hold".}
 
 ### Legacy files
 

@@ -1,0 +1,17 @@
+{
+  "id": "rejected-step-does-not-advance",
+  "issue": "#306",
+  "description": "An illegal step call is refused (exit 1) and journaled as rejected; the reconciler must not use it as a journal floor.",
+  "fixture": "fresh-get",
+  "steps": [
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP", "--outcome", "ok"], "exit": 1 },
+    { "reconcile": {} }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [
+      { "path": ["activeWork", "issue:42", "pipelineStep"], "equals": "GET" },
+      { "path": ["activeWork", "issue:42", "status"], "equals": "pending" }
+    ]
+  }
+}

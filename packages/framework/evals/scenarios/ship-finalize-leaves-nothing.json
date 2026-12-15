@@ -1,0 +1,20 @@
+{
+  "id": "ship-finalize-leaves-nothing",
+  "issue": "#307",
+  "description": "ship-finalize tears the issue down in one call (history, entry removed, plan archived); a reconcile afterwards resurrects nothing.",
+  "fixture": "mid-execute",
+  "steps": [
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP"] },
+    { "cli": "state.mjs", "args": ["ship-finalize", "42", "--title", "Add drift harness widget"] },
+    { "reconcile": {} }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [
+      { "path": ["activeWork", "issue:42"], "absent": true },
+      { "path": ["history", "recentIssues", 0, "number"], "equals": 42 }
+    ],
+    "files": ["plans/archive/issue-42.json"],
+    "noFiles": ["plans/issue-42.json"]
+  }
+}

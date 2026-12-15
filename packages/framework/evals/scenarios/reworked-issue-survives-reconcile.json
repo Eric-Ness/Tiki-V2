@@ -1,0 +1,30 @@
+{
+  "id": "reworked-issue-survives-reconcile",
+  "issue": "#304",
+  "description": "An issue that shipped once and is being worked again must not be deleted by the reconciler because an older ship record exists. The round-2 plan is not audited yet the reconciler heals it to EXECUTE, so execute-needs-audit fires: expected until #321 decides the policy.",
+  "fixture": "reworked-shipped-issue",
+  "steps": [
+    {
+      "reconcile": {}
+    }
+  ],
+  "expect": {
+    "violations": [
+      "execute-needs-audit"
+    ],
+    "state": [
+      {
+        "path": [
+          "activeWork",
+          "issue:42",
+          "type"
+        ],
+        "equals": "issue"
+      }
+    ],
+    "files": [
+      "plans/issue-42.json",
+      "plans/archive/issue-42.json"
+    ]
+  }
+}

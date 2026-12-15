@@ -1,0 +1,19 @@
+{
+  "id": "ship-pause-then-ship",
+  "issue": "#305",
+  "description": "SHIP's pre-ship tests fail: the failure is recordable as paused at SHIP, and a later ship resumes from there.",
+  "fixture": "mid-execute",
+  "steps": [
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP"] },
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP", "--outcome", "pause", "--reason", "pre-ship tests failed"] },
+    { "reconcile": {} },
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP"] }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [
+      { "path": ["activeWork", "issue:42", "status"], "equals": "shipping" },
+      { "path": ["activeWork", "issue:42", "pipelineStep"], "equals": "SHIP" }
+    ]
+  }
+}

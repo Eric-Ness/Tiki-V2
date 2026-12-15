@@ -94,6 +94,7 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 - `lock-hook.mjs` - `PreToolUse` hook (`Edit|Write|MultiEdit|NotebookEdit`): blocks edits to a plan's `lockedFiles` while the issue is executing at EXECUTE (exit 2; fails open)
 - `detect-drops.mjs` - writes a `dropped-step` finding for each invocation that ended its turn without its `step` call
 - `run-hook.mjs` - lifecycle hook runner
+- `invariants.mjs` - read-only framework invariants over a `.tiki/` snapshot (the eval suite's answer key); run by `/tiki:version` and the release-readiness gate, `--record` appends findings
 - `init-project.mjs` - `/tiki:init`: seeds `.tiki/state.json` + `config.json` if absent, appends `TIKI_GITIGNORE_LINES` to `.gitignore` (mirrored by the desktop's `STARTER_GITIGNORE`, parity test), reports git/remote; registers no hooks
 - `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
 - `legacy-files.mjs` - Tiki v1 leftovers: `LEGACY_COMMAND_NAMES` (install.js and the desktop installer delete these from `.claude/commands/tiki/`), and a read-only check `/tiki:version` runs
@@ -164,6 +165,10 @@ WSL is an alternative durable fix (bypasses the Windows reparse-point check enti
 ## Verification: evidence, not reports (#314)
 
 A success criterion is `kind: "auto"` with `check: {command, expect}`, or `kind: "manual"` (no `kind` = legacy, treated as manual). `verified: true` is written only by `plan.mjs` from stored evidence: `verify-criteria --run` runs the checks (exit 0 AND `expect` matched), `verify-manual --by` records a human confirmation. Phase completion verifies nothing. TDD is a mechanism: phase 1 is the `testFirst` phase, `plan.mjs red-check` must see each check fail before implementation (`.tiki/config.json` `workflow.verification.tdd`: `required` = error, `preferred` = warning (default), `off` = skip), and the test-first files are then locked by `lock-hook.mjs`. AUDIT rejects an `auto` criterion without a check; `ship-check` and `state.mjs ship-finalize` refuse without passing evidence newer than the red run. Checks run plan-authored shell commands: see the security note in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Eval suite: a state bug needs an eval case
+
+`packages/framework/evals/` (`pnpm evals`): static guard tests, every golden fixture against the invariants in `scripts/invariants.mjs`, and `scenarios/*.json` that drive a fixture through the real scripts (reconciler in-process, desktop writes mirrored). **A state or sync bug is not closed until it has a scenario**; an unfixed one is marked `"knownFailure": "#N"` and the run fails once it passes, so the marker goes with the fix. Every invariant has a mutation test proving it can fire (`evals.test.mjs`). See [packages/framework/evals/README.md](packages/framework/evals/README.md).
 
 ## Lifecycle Hooks
 

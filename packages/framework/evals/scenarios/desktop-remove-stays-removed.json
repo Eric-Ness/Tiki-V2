@@ -1,0 +1,14 @@
+{
+  "id": "desktop-remove-stays-removed",
+  "issue": "#311",
+  "description": "Removing an in-flight issue from the desktop leaves a tombstone; the reconciler must not bootstrap it back from its plan or journal.",
+  "fixture": "mid-execute",
+  "steps": [
+    { "desktop": "remove", "workId": "issue:42" },
+    { "reconcile": {} }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [{ "path": ["activeWork", "issue:42"], "absent": true }]
+  }
+}
