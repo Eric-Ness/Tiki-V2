@@ -14,7 +14,7 @@ import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "
 import type { WorkCardView } from "../../utils/workDisplay";
 import type { PlanPhaseRecord } from "../../hooks/useActiveWorkSources";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
-import { workActionBlockReason, type WorkAction } from "./workActions";
+import { workActionBlockReasonFor, type WorkAction } from "../../utils/workActions";
 import "./WorkProgressCard.css";
 
 interface WorkProgressCardProps {
@@ -67,8 +67,8 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
 
   // Pause / Reset are checked against the canonical transition table; the
   // backend enforces the same table and refuses illegal moves (#311).
-  const pauseBlocked = workActionBlockReason(work.type, work.status, 'pause');
-  const resetBlocked = workActionBlockReason(work.type, work.status, 'reset');
+  const pauseBlocked = workActionBlockReasonFor(work, 'pause');
+  const resetBlocked = workActionBlockReasonFor(work, 'reset');
 
   async function handleAction(action: WorkAction) {
     const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;

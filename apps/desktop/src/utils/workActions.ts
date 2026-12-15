@@ -43,3 +43,14 @@ export function canApplyWorkAction(
 ): boolean {
   return workActionBlockReason(workType, status, action) === null;
 }
+
+/**
+ * Same check, given the work entry itself. Components call this so the
+ * status read stays in utils/ (the #310 one-derivation guard).
+ */
+export function workActionBlockReasonFor(
+  work: { type: 'issue' | 'release'; status: WorkStatus },
+  action: WorkAction
+): string | null {
+  return workActionBlockReason(work.type, work.status, action);
+}
