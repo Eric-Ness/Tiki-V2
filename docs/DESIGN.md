@@ -229,17 +229,22 @@ the sources; a guard test (`commands-sync`) enforces that.
 ## 6. Desktop app
 
 ```text
-.tiki/ ──notify (recursive, 100 ms trailing debounce)──▶ watcher.rs
-          ▶ emits tiki-file-changed {stateChanged | planChanged n | releaseChanged v | researchChanged f}
-          ▶ useTikiFileSync.ts re-reads the whole file via IPC (get_state / load_tiki_releases)
-          ▶ tikiStateSync.ts pushes into Zustand tikiStateStore
+.tiki/ ──notify (recursive on .tiki + non-recursive on the project root,
+         100 ms trailing debounce, 5 s heartbeat)──▶ watcher.rs
+          ▶ emits tiki-file-changed {stateChanged | planChanged n | releaseChanged v
+                                     | researchChanged f | rescan}
+          ▶ useTikiFileSync.ts re-reads via IPC (get_state / load_tiki_releases /
+            list_research_docs), each read guarded by runGuardedLoad
+          ▶ tikiStateSync.ts pushes into Zustand tikiStateStore (+ tikiSyncStatusStore)
           ▶ utils/workDisplay.ts derives every view through deriveDisplayStatus
-          ▶ sidebar (StateSection, IssuesSection), KanbanBoard, IssueDetail,
+          ▶ sidebar (TikiSyncStatus, StateSection, IssuesSection), KanbanBoard, IssueDetail,
             dependency graph render
+also: 15 s get_tiki_fingerprint poll + focus/visibility re-read ──▶ the same guarded reads
 ```
 
-- **Backend** (`apps/desktop/src-tauri/src/`): `watcher.rs` (file watching), `state.rs`
-  (serde types with lenient legacy shims), `fs_utils.rs` (`read_json_resilient`: 3 tries,
+- **Backend** (`apps/desktop/src-tauri/src/`): `watcher.rs` (file watching, fingerprint),
+  `state.rs` (serde types with lenient legacy shims), `state_load.rs` (per-entry
+  `activeWork` loader behind `get_state`), `fs_utils.rs` (`read_json_resilient`: 3 tries,
   25 ms apart; `atomic_write` with unique temp names; `with_state_lock`), `commands.rs` (IPC: state, plans, releases, doctor,
   project switching, init), `github/` (all GitHub access through `gh`), `terminal/` (PTY),
   `state_transition.rs` (typed transitions, unused by the UI), `drift_harness_tests.rs`.
@@ -267,8 +272,41 @@ the sources; a guard test (`commands-sync`) enforces that.
     the same count as the dependency graph); `activeWork.phase` is only a fallback when
     no plan exists. Plans reload on the per-issue plan nonce (`planChanged` events), in
     the sidebar, the board and `IssueDetail`.
-- **Refresh**: only file events trigger a state re-read. Window focus refreshes GitHub data,
-  not `.tiki/`. A failed reload is logged to the console and the previous data stays.
+- **Watcher** (`watcher.rs`, #309): paths are classified relative to the `.tiki` root, so
+  a project under a folder named `backups`, `releases` or `research` still gets correct
+  events. `.tiki` itself is watched from the project root, so deleting and recreating it
+  (git checkout) or renaming a new directory into place re-attaches the recursive watch
+  and emits `rescan`. Watch errors, notify rescan events, and a whole `plans/`,
+  `releases/` or `research/` folder being created, removed or renamed also emit `rescan`
+  and restart the watch. A heartbeat fingerprints `.tiki` every 5 s; if it changed with
+  no event, the watch is presumed dead (notify's Windows backend stops silently on
+  unknown errors), restarted, and `rescan` emitted. A project folder without `.tiki` is
+  accepted by `switch_project`, which always stops the old watcher first; the new one
+  waits for `.tiki` to appear.
+- **Refresh** (`useTikiFileSync.ts`, `utils/tikiResync.ts`): besides watcher events, a
+  15 s poll calls `get_tiki_fingerprint` (names, sizes and mtimes per area, plus a content
+  hash of `state.json`) and reloads only the areas that changed, so edits made while the
+  watcher is down are picked up within 15 s. Window focus and the document becoming
+  visible re-read state and releases. `rescan` re-reads state, releases and research and
+  bumps every plan nonce.
+- **Ordering and project switches** (`utils/tikiStateSync.ts`): every read takes a
+  per-channel sequence token; a response is applied only if it is still the newest for
+  its channel and for the current project. A real project switch clears activeWork,
+  history, releases, research and the sync status before the new project's read returns;
+  a `null` state (no `state.json`) also clears the board.
+- **Failures**: a failed reload keeps the last good data, sets a per-channel failure in
+  `tikiSyncStatusStore`, shows a "Stale" banner at the top of the sidebar
+  (`TikiSyncStatus`) and toasts once per failure streak. The poll retries failing channels
+  every 15 s; success clears the marker. `get_state` still errors (and opens the recovery
+  dialog) only when `state.json` isn't a JSON object or its non-`activeWork` part can't be
+  read at all.
+- **Per-entry parsing** (`state_load.rs`): `activeWork` is parsed one entry at a time. An
+  entry with an unrecognized `pipelineStep` is kept with the step dropped (and a warning);
+  any other bad entry is returned in `invalidWork` and shown as an "Unreadable" error card,
+  while the other entries render normally. A malformed `history` is dropped with a
+  warning. The enums have no `#[serde(other)]` fallback on purpose: the round-trip writers
+  (`update_work_status`, `state_transition`) would then rewrite unknown values as
+  `"unknown"`; tolerance belongs on the read path only.
 - **Doctor** (Settings → Diagnostics, manual): state validity, release location drift,
   stale active plans/defs, hook and script presence, with Fix buttons.
 
@@ -282,7 +320,8 @@ Protection layers, in the order they act:
    skipped together).
 4. The reconciler derives forward progress on every turn (cannot record failure or pause,
    cannot see GitHub closures without an archived plan, does not derive release progress).
-5. The desktop re-reads on file events (no recovery from a missed event or a dead watcher).
+5. The desktop re-reads on file events, a 15 s fingerprint poll and window focus; the
+   watcher restarts itself on errors, `.tiki` replacement and a failed heartbeat (#309).
 6. Doctor and the drift harness (manual / test-time).
 
 The structural reasons state still drifts, with evidence, are tracked in
@@ -296,8 +335,8 @@ end-to-end or notices when a report was dropped.
 |---|---|---|
 | `packages/shared` (vitest) | `pnpm test:ts` | types, `canTransition`, schema↔Rust enum parity |
 | `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, source-scan guards (commands-sync, transition coverage, plugin distribution, release readiness), drift harness |
-| `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures |
-| `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, transitions, fs utils, drift fixtures through IPC |
+| `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures, read-path recovery (`tikiReadPath.test.ts`) |
+| `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, per-entry state loading, transitions, fs utils, drift fixtures through IPC, live watcher recovery against a temp dir |
 
 Golden fixtures: `packages/shared/fixtures/tiki-workspaces/` (9 workspaces) and
 `packages/shared/fixtures/transition-mutations.json`. They assert static snapshots at three
