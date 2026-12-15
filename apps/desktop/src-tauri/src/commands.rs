@@ -1,8 +1,9 @@
 use crate::fs_utils::{self, BackupInfo};
 use crate::state::{
-    DiagnosticsReport, ReleaseCheck, StaleActivePlan, TikiPlan, TikiRelease, TikiReleaseStatus,
-    TikiState, UnverifiedCriterion, WorkContext, WorkStatus,
+    DiagnosticsReport, History, ReleaseCheck, RemovedRecord, StaleActivePlan, TikiPlan,
+    TikiRelease, TikiReleaseStatus, TikiState, UnverifiedCriterion, WorkContext, WorkStatus,
 };
+use crate::state_transition::is_legal_transition;
 use crate::watcher;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
@@ -42,8 +43,121 @@ pub struct ResearchDocMeta {
     pub created: String,
 }
 
-/// Mutate state.json for a single work entry: pause it, reset it to pending,
-/// or remove it from `activeWork`. Used by sidebar quick actions on stale items.
+/// How long a Remove tombstone is kept. Evidence older than 14 days never
+/// bootstraps anyway (reconcile-state.mjs BOOTSTRAP_RECENCY_MS), so 30 days is
+/// a safe margin. Mirrors TOMBSTONE_TTL_MS in state.mjs.
+const TOMBSTONE_TTL_DAYS: i64 = 30;
+
+/// Record that `work_id` was removed by hand at `now` (#311). The reconciler
+/// will not bootstrap the entry back from a plan or journal line older than
+/// this. One tombstone per work id (newest wins); expired ones are pruned.
+/// Mirrors `addRemovalTombstone` in state.mjs.
+pub(crate) fn add_removal_tombstone(state: &mut TikiState, work_id: &str, now: &str) {
+    let history = state.history.get_or_insert_with(|| History {
+        last_completed_issue: None,
+        last_completed_release: None,
+        recent_issues: None,
+        recent_releases: None,
+        removed: None,
+        extra: Default::default(),
+    });
+    let now_ts = chrono::DateTime::parse_from_rfc3339(now).ok();
+    let mut list = history.removed.take().unwrap_or_default();
+    list.retain(|r| {
+        if r.work_id == work_id {
+            return false;
+        }
+        match (now_ts, chrono::DateTime::parse_from_rfc3339(&r.removed_at).ok()) {
+            (Some(n), Some(t)) => (n - t).num_days() <= TOMBSTONE_TTL_DAYS,
+            _ => true,
+        }
+    });
+    list.push(RemovedRecord {
+        work_id: work_id.to_string(),
+        removed_at: now.to_string(),
+        extra: Default::default(),
+    });
+    history.removed = Some(list);
+}
+
+/// Apply a sidebar quick action to an in-memory state (#311).
+///
+/// Pause and Reset go through the canonical transition table
+/// (`state_transition::is_legal_transition`): Pause moves to `paused`, Reset to
+/// `pending`, and a move the table forbids (Pause from `completed`, Reset from
+/// `executing`, ...) is refused with an error instead of written. Release
+/// entries can only be removed. Remove drops the entry and leaves a tombstone.
+/// Every field this code does not touch is carried through unchanged, known
+/// or not (see the `extra` maps in state.rs).
+pub(crate) fn apply_work_action(
+    state: &mut TikiState,
+    work_id: &str,
+    action: &WorkAction,
+    now: &str,
+) -> Result<(), String> {
+    match action {
+        WorkAction::Remove => {
+            if state.active_work.remove(work_id).is_none() {
+                return Err(format!("work item {} not found", work_id));
+            }
+            add_removal_tombstone(state, work_id, now);
+            Ok(())
+        }
+        WorkAction::Pause | WorkAction::Reset => {
+            let entry = state
+                .active_work
+                .get_mut(work_id)
+                .ok_or_else(|| format!("work item {} not found", work_id))?;
+            let ctx = match entry {
+                WorkContext::Issue(ctx) => ctx,
+                WorkContext::Release(_) => {
+                    return Err("cannot pause or reset a release entry".to_string());
+                }
+            };
+            let target = match action {
+                WorkAction::Pause => WorkStatus::Paused,
+                _ => WorkStatus::Pending,
+            };
+            if !is_legal_transition(&ctx.status, &target) {
+                return Err(format!(
+                    "illegal transition for {}: {:?} -> {:?}",
+                    work_id, ctx.status, target
+                ));
+            }
+            ctx.status = target;
+            if matches!(action, WorkAction::Reset) {
+                // Back to the start: no phase in flight, no parallel group, no failure.
+                ctx.phase = None;
+                ctx.parallel_execution = None;
+                ctx.error = None;
+            }
+            ctx.last_activity = Some(now.to_string());
+            Ok(())
+        }
+    }
+}
+
+/// Locked read-modify-write of one work entry under `<tiki_path>/state.json.lock`.
+pub(crate) fn update_work_status_at(
+    tiki_path: &Path,
+    work_id: &str,
+    action: WorkAction,
+) -> Result<(), String> {
+    let state_file = tiki_path.join("state.json");
+    fs_utils::with_state_lock(tiki_path, || {
+        let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
+            .ok_or_else(|| "state.json not found".to_string())?;
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        apply_work_action(&mut state, work_id, &action, &now)?;
+        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        fs_utils::atomic_write(&state_file, &content)
+    })
+}
+
+/// Sidebar quick actions on a work entry: pause it, reset it to pending, or
+/// remove it from `activeWork`. This is the desktop's only state.json writer
+/// for work entries: it holds the same lock as state.mjs, checks the transition
+/// table, keeps fields it does not know, and tombstones removals (#311).
 #[tauri::command]
 pub fn update_work_status(
     work_id: String,
@@ -51,44 +165,7 @@ pub fn update_work_status(
     tiki_path: Option<String>,
 ) -> Result<(), String> {
     let path = resolve_tiki_path(tiki_path)?;
-    let state_file = path.join("state.json");
-
-    let mut state = fs_utils::read_json_resilient::<TikiState>(&state_file)?
-        .ok_or_else(|| "state.json not found".to_string())?;
-
-    match action {
-        WorkAction::Remove => {
-            state.active_work.remove(&work_id);
-        }
-        WorkAction::Pause | WorkAction::Reset => {
-            let entry = state
-                .active_work
-                .get_mut(&work_id)
-                .ok_or_else(|| "work item not found".to_string())?;
-            match entry {
-                WorkContext::Issue(ctx) => {
-                    match action {
-                        WorkAction::Pause => {
-                            ctx.status = WorkStatus::Paused;
-                        }
-                        WorkAction::Reset => {
-                            ctx.status = WorkStatus::Pending;
-                            ctx.phase = None;
-                        }
-                        WorkAction::Remove => unreachable!(),
-                    }
-                    ctx.last_activity = Some(chrono::Utc::now().to_rfc3339());
-                }
-                WorkContext::Release(_) => {
-                    return Err("cannot pause or reset a release entry".to_string());
-                }
-            }
-        }
-    }
-
-    let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs_utils::atomic_write(&state_file, &content)?;
-    Ok(())
+    update_work_status_at(&path, &work_id, action)
 }
 
 /// Compare two version strings by semver segments numerically.
@@ -3258,6 +3335,7 @@ mod ipc_serialization {
             schema_version: 2,
             active_work: active,
             history: None,
+            extra: Default::default(),
         };
         let v = serde_json::to_value(&state).unwrap();
         // schemaVersion + activeWork always present; history absent when None.
@@ -3280,6 +3358,7 @@ mod ipc_serialization {
                 url: None,
                 created_at: None,
                 updated_at: None,
+                extra: Default::default(),
             },
             status: WorkStatus::Executing,
             pipeline_step: if with_optionals {
@@ -3293,6 +3372,8 @@ mod ipc_serialization {
                     total: 3,
                     current: 2,
                     status: PhaseProgressStatus::Executing,
+                    heal_attempts: None,
+                    extra: Default::default(),
                 })
             } else {
                 None
@@ -3304,6 +3385,8 @@ mod ipc_serialization {
             yolo: None,
             commit: None,
             parent_release: None,
+            error: None,
+            extra: Default::default(),
         }
     }
 
@@ -3355,11 +3438,18 @@ mod ipc_serialization {
                 current_issue: Some(1),
                 completed_issues: vec![],
                 milestone: None,
+                current_issues: None,
+                completed_branches: None,
+                extra: Default::default(),
             },
             status: WorkStatus::Shipping,
             pipeline_step: Some(PipelineStep::Ship),
+            phase: None,
+            parallel_execution: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: None,
+            error: None,
+            extra: Default::default(),
         });
         let v = serde_json::to_value(&ctx).unwrap();
         assert_eq!(v["type"], "release");
@@ -3700,5 +3790,214 @@ mod ipc_serialization {
         let v = serde_json::to_value(&comment).unwrap();
         assert_keys_present(&v, &["id", "author", "body", "createdAt", "url"]);
         assert_keys_present(&v["author"], &["login"]);
+    }
+}
+
+/// #311: the desktop write path (Pause / Reset / Remove) is locked, checks the
+/// transition table, keeps every field, and tombstones removals.
+#[cfg(test)]
+mod work_action_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const ALL_FIELDS: &str = include_str!("../../../../packages/shared/fixtures/state-all-fields.json");
+    const NOW: &str = "2026-12-15T12:00:00.000Z";
+
+    fn temp_tiki(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tiki-work-action-{}-{}", tag, nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_state(tiki: &Path, v: &Value) {
+        std::fs::write(tiki.join("state.json"), serde_json::to_string_pretty(v).unwrap()).unwrap();
+    }
+
+    fn read_state(tiki: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(tiki.join("state.json")).unwrap()).unwrap()
+    }
+
+    /// The all-fields fixture plus a field nobody models at every level.
+    fn fixture_with_unknown_fields() -> Value {
+        let mut v: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        v["futureRootField"] = json!({ "kept": true });
+        let issue = &mut v["activeWork"]["issue:42"];
+        issue["futureEntryField"] = json!("kept");
+        issue["issue"]["futureIssueField"] = json!(1);
+        issue["phase"]["futurePhaseField"] = json!([1, 2]);
+        issue["phase"]["healAttempts"][0]["futureHealField"] = json!(null);
+        issue["parallelExecution"]["futureParallelField"] = json!("x");
+        issue["error"]["futureErrorField"] = json!("x");
+        let rel = &mut v["activeWork"]["release:v1.2.0"];
+        rel["futureReleaseEntryField"] = json!("kept");
+        rel["release"]["futureReleaseField"] = json!({ "a": 1 });
+        rel["error"]["futureErrorField"] = json!(2);
+        let h = &mut v["history"];
+        h["futureHistoryField"] = json!("kept");
+        h["recentIssues"][0]["futureRecordField"] = json!("kept");
+        h["recentReleases"][0]["futureRecordField"] = json!("kept");
+        h["lastCompletedRelease"]["futureRecordField"] = json!("kept");
+        h["removed"][0]["futureTombstoneField"] = json!("kept");
+        v
+    }
+
+    /// SC1: every schema field (and every unknown field) survives a desktop write.
+    #[test]
+    fn every_field_survives_a_desktop_pause() {
+        let tiki = temp_tiki("roundtrip");
+        let before = fixture_with_unknown_fields();
+        write_state(&tiki, &before);
+
+        update_work_status_at(&tiki, "issue:42", WorkAction::Pause).expect("pause executing");
+
+        let after = read_state(&tiki);
+        let mut expected = before.clone();
+        expected["activeWork"]["issue:42"]["status"] = json!("paused");
+        expected["activeWork"]["issue:42"]["lastActivity"] =
+            after["activeWork"]["issue:42"]["lastActivity"].clone();
+        assert_ne!(
+            after["activeWork"]["issue:42"]["lastActivity"],
+            before["activeWork"]["issue:42"]["lastActivity"],
+            "lastActivity is bumped"
+        );
+        assert_eq!(after, expected, "a desktop write must change only status + lastActivity");
+        assert!(!tiki.join("state.json.lock").exists(), "lock released");
+    }
+
+    /// The plain fixture survives deserialize → serialize unchanged.
+    #[test]
+    fn all_fields_fixture_round_trips_through_the_structs() {
+        let v: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        let state: TikiState = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), v);
+    }
+
+    fn state_with_issue(status: &str) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "activeWork": {
+                "issue:7": {
+                    "type": "issue",
+                    "issue": { "number": 7, "title": "seven" },
+                    "status": status,
+                    "phase": { "current": 1, "total": 2, "status": "executing" },
+                    "createdAt": "2026-12-01T00:00:00.000Z",
+                    "lastActivity": "2026-12-01T00:00:00.000Z"
+                }
+            }
+        })
+    }
+
+    /// SC3 (Rust side): Pause from completed is refused and nothing is written.
+    #[test]
+    fn pause_from_completed_is_refused() {
+        let tiki = temp_tiki("pause-completed");
+        let before = state_with_issue("completed");
+        write_state(&tiki, &before);
+        let raw_before = std::fs::read_to_string(tiki.join("state.json")).unwrap();
+
+        let err = update_work_status_at(&tiki, "issue:7", WorkAction::Pause).unwrap_err();
+        assert!(err.contains("illegal transition"), "{}", err);
+        assert_eq!(
+            std::fs::read_to_string(tiki.join("state.json")).unwrap(),
+            raw_before,
+            "a refused action must not touch the file"
+        );
+        assert!(!tiki.join("state.json.lock").exists(), "lock released on error");
+    }
+
+    #[test]
+    fn pause_and_reset_follow_the_transition_table() {
+        let cases = [
+            ("pending", WorkAction::Pause, true),
+            ("reviewing", WorkAction::Pause, true),
+            ("planning", WorkAction::Pause, true),
+            ("executing", WorkAction::Pause, true),
+            ("shipping", WorkAction::Pause, false),
+            ("completed", WorkAction::Pause, false),
+            ("failed", WorkAction::Pause, false),
+            ("paused", WorkAction::Reset, true),
+            ("failed", WorkAction::Reset, true),
+            ("executing", WorkAction::Reset, false),
+            ("shipping", WorkAction::Reset, false),
+            ("completed", WorkAction::Reset, false),
+        ];
+        for (status, action, legal) in cases {
+            let mut state: TikiState = serde_json::from_value(state_with_issue(status)).unwrap();
+            let label = format!("{:?} from {}", action, status);
+            let res = apply_work_action(&mut state, "issue:7", &action, NOW);
+            assert_eq!(res.is_ok(), legal, "{}: {:?}", label, res);
+        }
+    }
+
+    #[test]
+    fn reset_clears_phase_parallel_group_and_error() {
+        let mut v = state_with_issue("failed");
+        v["activeWork"]["issue:7"]["error"] = json!({ "message": "boom" });
+        v["activeWork"]["issue:7"]["parallelExecution"] =
+            json!({ "phases": [1, 2], "totalInGroup": 2, "startedAt": NOW });
+        let mut state: TikiState = serde_json::from_value(v).unwrap();
+        apply_work_action(&mut state, "issue:7", &WorkAction::Reset, NOW).unwrap();
+        let out = serde_json::to_value(&state).unwrap();
+        let e = &out["activeWork"]["issue:7"];
+        assert_eq!(e["status"], "pending");
+        assert_eq!(e["lastActivity"], NOW);
+        assert!(e.get("phase").is_none());
+        assert!(e.get("parallelExecution").is_none());
+        assert!(e.get("error").is_none());
+    }
+
+    #[test]
+    fn releases_cannot_be_paused_or_reset() {
+        let mut state: TikiState = serde_json::from_str(ALL_FIELDS).unwrap();
+        for action in [WorkAction::Pause, WorkAction::Reset] {
+            let err = apply_work_action(&mut state, "release:v1.2.0", &action, NOW).unwrap_err();
+            assert!(err.contains("release"), "{}", err);
+        }
+    }
+
+    /// SC4 (writer side): Remove leaves a tombstone the reconciler reads.
+    #[test]
+    fn remove_writes_a_tombstone() {
+        let mut state: TikiState = serde_json::from_str(ALL_FIELDS).unwrap();
+        apply_work_action(&mut state, "issue:43", &WorkAction::Remove, NOW).unwrap();
+        assert!(!state.active_work.contains_key("issue:43"));
+        let out = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            out["history"]["removed"],
+            json!([
+                { "workId": "issue:12", "removedAt": "2026-12-08T12:00:00.000Z" },
+                { "workId": "issue:43", "removedAt": NOW }
+            ])
+        );
+        // The rest of history is untouched.
+        let fixture: Value = serde_json::from_str(ALL_FIELDS).unwrap();
+        assert_eq!(out["history"]["recentIssues"], fixture["history"]["recentIssues"]);
+        // Removing a missing entry is an error, not a silent no-op.
+        assert!(apply_work_action(&mut state, "issue:43", &WorkAction::Remove, NOW).is_err());
+    }
+
+    #[test]
+    fn tombstones_dedupe_by_work_id_and_expire() {
+        let mut state: TikiState = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "activeWork": {},
+            "history": { "removed": [
+                { "workId": "issue:1", "removedAt": "2026-10-01T00:00:00.000Z" },
+                { "workId": "issue:2", "removedAt": "2026-12-10T00:00:00.000Z" }
+            ] }
+        }))
+        .unwrap();
+        add_removal_tombstone(&mut state, "issue:2", NOW);
+        let out = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            out["history"]["removed"],
+            json!([{ "workId": "issue:2", "removedAt": NOW }]),
+            "issue:1 expired (older than 30 days), issue:2 replaced by the newer tombstone"
+        );
     }
 }

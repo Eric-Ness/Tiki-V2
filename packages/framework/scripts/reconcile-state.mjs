@@ -46,6 +46,10 @@
  *                weeks-stale dropped entry is an accepted miss.
  *            (5) plan parses and plan.issue.number matches the filename —
  *                a mismatch means a corrupt/hand-mangled file, never trust it.
+ *            (6) #311: no history.removed tombstone for issue:N at or after
+ *                the plan's newest timestamp (or the journal line's ts) — an
+ *                entry the user removed by hand stays removed until newer
+ *                evidence of re-work appears. See removedAfter().
  *   2. Advance-only. Never moves an item backward; only forward when artifacts
  *      justify a later step (or more phase progress) than currently recorded.
  *      2a. AMENDMENT (#272): the advance target is MAX(artifact target,
@@ -117,6 +121,8 @@ import {
   readJournalEntries,
   journalFloor,
   pruneJournal,
+  tmpPathFor,
+  renameWithRetry,
 } from "./state.mjs";
 
 // Journal-floor → reconcile-target mapping (#272, contract amendment 2a).
@@ -170,13 +176,13 @@ function readStateSafe(tikiPath) {
   }
 }
 
-/** Atomic write (tmp + rename); returns true on success, false on failure. */
+/** Atomic write (unique tmp + rename with retry, #311); true on success. */
 function writeStateSafe(tikiPath, state) {
   const stateFile = path.join(tikiPath, "state.json");
-  const tmp = stateFile + ".tmp";
+  const tmp = tmpPathFor(stateFile);
   try {
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
-    fs.renameSync(tmp, stateFile);
+    renameWithRetry(tmp, stateFile);
     return true;
   } catch {
     try {
@@ -259,6 +265,27 @@ export function archivedPlanCovers(tikiPath, number, since) {
   const archivedMs = archivedPlanMs(tikiPath, number);
   if (Number.isNaN(archivedMs)) return true;
   return archivedMs >= sinceMs;
+}
+
+/**
+ * Removal tombstones (#311). When a user removes an entry by hand (desktop
+ * Remove, state.mjs remove), history.removed records { workId, removedAt }.
+ * Evidence older than the tombstone (a plan last touched before the removal,
+ * a journal line written before it) must not bootstrap the entry back. Newer
+ * evidence is genuine re-work and still does. A tombstone without a parseable
+ * removedAt blocks everything for that work id; unparseable evidence is
+ * treated as old.
+ */
+export function removedAfter(history, workId, evidence) {
+  const list = Array.isArray(history?.removed) ? history.removed : [];
+  const evidenceMs = toMs(evidence);
+  for (const r of list) {
+    if (!r || r.workId !== workId) continue;
+    const removedMs = toMs(r.removedAt);
+    if (Number.isNaN(removedMs) || Number.isNaN(evidenceMs)) return true;
+    if (removedMs >= evidenceMs) return true;
+  }
+  return false;
 }
 
 /**
@@ -470,6 +497,9 @@ export function findBootstrapCandidates(state, tikiPath, now, journalEntries = [
     const newest = newestPlanTimestamp(plan);
     if (newest === null || now - newest > BOOTSTRAP_RECENCY_MS) continue;
 
+    // Removed by hand after the plan was last touched (#311).
+    if (removedAfter(history, workId, newest)) continue;
+
     // Guard 5 (rest): filename/content mismatch = corrupt, never trust it.
     if (plan.issue?.number !== number) continue;
 
@@ -521,6 +551,7 @@ export function findBootstrapCandidates(state, tikiPath, now, journalEntries = [
     if (activeWork[workId]) continue;
     if (shippedSince(history, number, ts)) continue;
     if (archivedPlanCovers(tikiPath, number, ts)) continue;
+    if (removedAfter(history, workId, ts)) continue;
     // No plan-file requirement: the journal alone is the signal here. (A plan
     // file that exists but failed the #270 guards — stale/corrupt/mismatched —
     // does NOT block a fresh journal; the next pass heals phase progress from

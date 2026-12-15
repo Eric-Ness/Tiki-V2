@@ -49,6 +49,13 @@
           "items": {
             "$ref": "#/$defs/completedReleaseRecord"
           }
+        },
+        "removed": {
+          "type": "array",
+          "description": "Tombstones for activeWork entries removed by hand (desktop Remove, state.mjs remove). The reconciler never bootstraps an entry back from a plan or journal line that is older than its tombstone (#311).",
+          "items": {
+            "$ref": "#/$defs/removedRecord"
+          }
         }
       }
     }
@@ -114,7 +121,9 @@
             },
             "labelDetails": {
               "type": "array",
-              "items": { "$ref": "#/$defs/gitHubLabelInfo" },
+              "items": {
+                "$ref": "#/$defs/gitHubLabelInfo"
+              },
               "description": "Labels with full metadata"
             },
             "url": {
@@ -139,52 +148,19 @@
           "$ref": "#/$defs/pipelineStep",
           "description": "Current pipeline step (GET, REVIEW, PLAN, AUDIT, EXECUTE, SHIP)"
         },
-        "phase": {
-          "type": "object",
-          "description": "Current phase execution state",
-          "additionalProperties": false,
-          "properties": {
-            "current": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Current phase number (1-indexed)"
-            },
-            "total": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Total number of phases"
-            },
-            "status": {
-              "$ref": "#/$defs/phaseStatus"
-            }
+        "pipelineHistory": {
+          "type": "array",
+          "description": "History of pipeline step transitions with timing",
+          "items": {
+            "$ref": "#/$defs/pipelineStepRecord"
           }
         },
+        "phase": {
+          "$ref": "#/$defs/phaseProgress",
+          "description": "Current phase execution state"
+        },
         "parallelExecution": {
-          "type": "object",
-          "description": "Parallel execution group tracking — set only while multiple phases are running concurrently in separate sub-agents",
-          "additionalProperties": false,
-          "required": ["phases", "totalInGroup", "startedAt"],
-          "properties": {
-            "phases": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 1 },
-              "description": "Phase numbers currently running in parallel"
-            },
-            "completedInGroup": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 1 },
-              "description": "Phase numbers in this group that have already completed"
-            },
-            "totalInGroup": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Total phases in this parallel group (for progress display)"
-            },
-            "startedAt": {
-              "$ref": "#/$defs/timestamp",
-              "description": "ISO 8601 timestamp when the group started"
-            }
-          }
+          "$ref": "#/$defs/parallelExecution"
         },
         "createdAt": {
           "$ref": "#/$defs/timestamp"
@@ -271,6 +247,19 @@
             "milestone": {
               "type": "string",
               "description": "GitHub milestone name (if different from version)"
+            },
+            "currentIssues": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "description": "Issues in the wave currently running (state.mjs release-wave --current, replaced wholesale)"
+            },
+            "completedBranches": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Branches already merged by the release cascade, in completion order (state.mjs release-wave --completed-branch)"
             }
           }
         },
@@ -282,45 +271,12 @@
           "description": "Current pipeline step (GET, REVIEW, PLAN, AUDIT, EXECUTE, SHIP)"
         },
         "phase": {
-          "type": "object",
-          "description": "Current phase of current issue",
-          "additionalProperties": false,
-          "properties": {
-            "current": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "total": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "status": {
-              "$ref": "#/$defs/phaseStatus"
-            }
-          }
+          "$ref": "#/$defs/phaseProgress",
+          "description": "Current phase of current issue"
         },
         "parallelExecution": {
-          "type": "object",
-          "description": "Parallel execution group tracking for the current issue — set only while multiple phases are running concurrently",
-          "additionalProperties": false,
-          "required": ["phases", "totalInGroup", "startedAt"],
-          "properties": {
-            "phases": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 1 }
-            },
-            "completedInGroup": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 1 }
-            },
-            "totalInGroup": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "startedAt": {
-              "$ref": "#/$defs/timestamp"
-            }
-          }
+          "$ref": "#/$defs/parallelExecution",
+          "description": "Parallel execution group tracking for the current issue — set only while multiple phases are running concurrently"
         },
         "createdAt": {
           "$ref": "#/$defs/timestamp"
@@ -350,6 +306,126 @@
         }
       }
     },
+    "phaseProgress": {
+      "type": "object",
+      "description": "Current phase execution state",
+      "additionalProperties": false,
+      "properties": {
+        "current": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Current phase number (1-indexed)"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Total number of phases"
+        },
+        "status": {
+          "$ref": "#/$defs/phaseStatus"
+        },
+        "healAttempts": {
+          "type": "array",
+          "description": "Auto-heal attempts recorded for the current phase (state.mjs heal-attempt, #275)",
+          "items": {
+            "$ref": "#/$defs/healAttempt"
+          }
+        }
+      }
+    },
+    "parallelExecution": {
+      "type": "object",
+      "description": "Parallel execution group tracking — set only while multiple phases are running concurrently in separate sub-agents",
+      "additionalProperties": false,
+      "required": ["phases", "totalInGroup", "startedAt"],
+      "properties": {
+        "phases": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Phase numbers currently running in parallel"
+        },
+        "completedInGroup": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Phase numbers in this group that have already completed"
+        },
+        "totalInGroup": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Total phases in this parallel group (for progress display)"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/timestamp",
+          "description": "ISO 8601 timestamp when the group started"
+        }
+      }
+    },
+    "healAttempt": {
+      "type": "object",
+      "description": "One auto-heal attempt (state.mjs heal-attempt)",
+      "required": ["ts", "category", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "ts": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["build-error", "type-error", "test-failure", "lint-error", "other"]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["success", "failure"]
+        },
+        "message": {
+          "type": "string"
+        },
+        "strategy": {
+          "type": "string"
+        },
+        "nextStep": {
+          "type": "string"
+        }
+      }
+    },
+    "pipelineStepRecord": {
+      "type": "object",
+      "description": "Record of a pipeline step with timing",
+      "required": ["step", "startedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "$ref": "#/$defs/pipelineStep"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "completedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "removedRecord": {
+      "type": "object",
+      "description": "Tombstone for a removed activeWork entry (#311)",
+      "required": ["workId", "removedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "workId": {
+          "type": "string",
+          "pattern": "^(issue:\\d+|release:.+)$"
+        },
+        "removedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
     "completedIssueRecord": {
       "type": "object",
       "required": ["number", "completedAt"],
@@ -364,6 +440,10 @@
         },
         "completedAt": {
           "$ref": "#/$defs/timestamp"
+        },
+        "parentRelease": {
+          "type": "string",
+          "description": "Release the issue shipped in, when it was part of one (written by the reconciler)"
         }
       }
     },
@@ -377,9 +457,7 @@
         },
         "issues": {
           "type": "array",
-          "items": {
-            "type": "integer"
-          }
+          "items": { "type": "integer" }
         },
         "completedAt": {
           "$ref": "#/$defs/timestamp"
@@ -387,6 +465,10 @@
         "tag": {
           "type": "string",
           "description": "Git tag for the release"
+        },
+        "note": {
+          "type": "string",
+          "description": "Free-form note about the release"
         }
       }
     },

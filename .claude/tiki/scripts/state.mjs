@@ -20,8 +20,9 @@
  *     dot-path (scalars print raw, objects/arrays as JSON).
  *
  *   remove <work-id>
- *     Delete activeWork[workId]. Used by ship.md when finalizing a
- *     standalone issue.
+ *     Delete activeWork[workId] and leave a history.removed tombstone so
+ *     the reconciler does not bootstrap it back from older evidence (#311).
+ *     Used by ship.md when finalizing a standalone issue.
  *
  *   append-history issue --number N --title "..." [--completed-at ISO]
  *   append-history release --version V [--issues "1,2,3"] [--tag T] [--completed-at ISO]
@@ -168,8 +169,7 @@ const VALID_STEPS = ["GET", "REVIEW", "PLAN", "AUDIT", "EXECUTE", "SHIP"];
 // schema: config.schema.json $defs.autoHealConfig.properties.categories.items.enum
 const VALID_HEAL_CATEGORY = ["build-error", "type-error", "test-failure", "lint-error", "other"];
 
-// Heal outcome — not a schema enum (HealAttempt records are schema-loose), but
-// pinned here so the heal-attempt subcommand validates it.
+// schema: state.schema.json $defs.healAttempt.properties.outcome.enum (#311)
 const VALID_HEAL_OUTCOME = ["success", "failure"];
 
 // Set-wrapped lookups (membership checks below use these; the arrays above are
@@ -338,16 +338,60 @@ function readState(tikiPath) {
   }
 }
 
-function writeStateAtomic(tikiPath, state) {
+// ---------------------------------------------------------------------------
+// Temp names and rename retry (#311).
+//
+// Every writer used to share `state.json.tmp`, so two writers could truncate
+// each other's half-written temp file. tmpPathFor() gives each write its own
+// name (pid + time + counter, still ending in .tmp so the desktop watcher
+// ignores it and its startup sweep removes leftovers).
+//
+// On Windows a rename onto a file that a reader (the desktop watcher) has open
+// fails with EPERM/EBUSY/EACCES for a few milliseconds. renameWithRetry() backs
+// off and retries those instead of failing the whole transition.
+// ---------------------------------------------------------------------------
+
+let TMP_COUNTER = 0;
+
+function tmpPathFor(file) {
+  TMP_COUNTER += 1;
+  return `${file}.${process.pid}.${Date.now().toString(36)}.${TMP_COUNTER}.tmp`;
+}
+
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_BACKOFF_MS = [10, 20, 40, 80, 160, 320, 640];
+
+/**
+ * fs.renameSync with backoff on the transient Windows errors above. Other
+ * errors, and the last retryable one, are thrown. `opts.renameSync` and
+ * `opts.sleep` are injectable for tests.
+ */
+function renameWithRetry(from, to, opts = {}) {
+  const rename = opts.renameSync ?? fs.renameSync;
+  const sleep = opts.sleep ?? sleepSync;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(from, to);
+      return attempt;
+    } catch (e) {
+      if (!RETRYABLE_RENAME_CODES.has(e?.code) || attempt >= RENAME_BACKOFF_MS.length) {
+        throw e;
+      }
+      sleep(RENAME_BACKOFF_MS[attempt]);
+    }
+  }
+}
+
+function writeStateAtomic(tikiPath, state, opts = {}) {
   if (!fs.existsSync(tikiPath)) {
     fs.mkdirSync(tikiPath, { recursive: true });
   }
   const stateFile = path.join(tikiPath, "state.json");
-  const tmp = stateFile + ".tmp";
+  const tmp = tmpPathFor(stateFile);
   const json = JSON.stringify(state, null, 2);
   try {
     fs.writeFileSync(tmp, json, "utf-8");
-    fs.renameSync(tmp, stateFile);
+    renameWithRetry(tmp, stateFile, opts);
   } catch (e) {
     // Best-effort cleanup of the temp file.
     try {
@@ -377,6 +421,11 @@ function writeStateAtomic(tikiPath, state) {
 
 let HELD_LOCK = null;
 
+/** Synchronous sleep with zero deps (no busy-spin). */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function releaseHeldLock() {
   if (!HELD_LOCK) return;
   const { fd, path: lockPath } = HELD_LOCK;
@@ -397,10 +446,6 @@ function releaseHeldLock() {
 // transition inside the lock never leaves the lockfile behind.
 process.on("exit", releaseHeldLock);
 
-/** Synchronous sleep with zero deps (no busy-spin). */
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
 
 /**
  * Run `fn` while holding an exclusive lock on `<tikiPath>/state.json.lock`.
@@ -743,6 +788,32 @@ function handleGet(args) {
 // Subcommand: remove
 // ---------------------------------------------------------------------------
 
+// Tombstones outlive the 14-day bootstrap window with margin. Mirrors
+// TOMBSTONE_TTL_DAYS in apps/desktop/src-tauri/src/commands.rs.
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Record in history.removed that `workId` was removed at `nowIso` (#311). The
+ * reconciler will not bootstrap the entry back from a plan or journal line
+ * older than this. One tombstone per work id (newest wins); tombstones older
+ * than TOMBSTONE_TTL_MS are dropped. Mirrors add_removal_tombstone in
+ * commands.rs (the desktop Remove action).
+ */
+function addRemovalTombstone(state, workId, nowIso) {
+  state.history = state.history || {};
+  const nowMs = Date.parse(nowIso);
+  const prev = Array.isArray(state.history.removed) ? state.history.removed : [];
+  const kept = prev.filter((r) => {
+    if (!r || r.workId === workId) return false;
+    const t = Date.parse(r.removedAt);
+    if (Number.isNaN(t) || Number.isNaN(nowMs)) return true;
+    return nowMs - t <= TOMBSTONE_TTL_MS;
+  });
+  kept.push({ workId, removedAt: nowIso });
+  state.history.removed = kept;
+  return state;
+}
+
 function handleRemove(args) {
   const workId = args._[1];
   if (!workId) {
@@ -762,6 +833,7 @@ function handleRemove(args) {
       die(1, `no active work for '${workId}'`);
     }
     delete state.activeWork[workId];
+    addRemovalTombstone(state, workId, new Date().toISOString());
     if (!dryRun) {
       writeStateAtomic(tikiPath, state);
     }
@@ -1064,10 +1136,10 @@ function pruneJournal(tikiPath, state) {
     return 0;
   }
 
-  const tmp = journalFile + ".tmp";
+  const tmp = tmpPathFor(journalFile);
   try {
     fs.writeFileSync(tmp, kept.length > 0 ? kept.join("\n") + "\n" : "", "utf-8");
-    fs.renameSync(tmp, journalFile);
+    renameWithRetry(tmp, journalFile);
   } catch {
     try {
       fs.unlinkSync(tmp);
@@ -1639,6 +1711,9 @@ export {
   resolveTikiPath,
   readState,
   writeStateAtomic,
+  tmpPathFor,
+  renameWithRetry,
+  addRemovalTombstone,
   withStateLock,
   applyTransition,
   isLegalTransition,
