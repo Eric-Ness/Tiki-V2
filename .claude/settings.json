@@ -3,12 +3,22 @@
     "understand-anything@understand-anything": true
   },
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/tiki/scripts/prompt-hook.mjs"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "node .claude/tiki/scripts/reconcile-state.mjs --quiet"
+            "command": "node .claude/tiki/scripts/reconcile-state.mjs --quiet --detect-drops"
           }
         ]
       }

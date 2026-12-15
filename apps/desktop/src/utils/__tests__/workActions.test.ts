@@ -22,8 +22,10 @@ describe('sidebar quick actions follow the transition table (#311)', () => {
     );
   });
 
-  it('Reset is refused while executing or shipping, allowed from paused/failed', () => {
-    expect(canApplyWorkAction('issue', 'executing', 'reset')).toBe(false);
+  it('Reset is refused while shipping, allowed from executing/paused/failed', () => {
+    // executing -> pending is legal since #305 (user decision: a stale
+    // executing item can be reset directly, no Pause first).
+    expect(canApplyWorkAction('issue', 'executing', 'reset')).toBe(true);
     expect(canApplyWorkAction('issue', 'shipping', 'reset')).toBe(false);
     expect(canApplyWorkAction('issue', 'completed', 'reset')).toBe(false);
     expect(canApplyWorkAction('issue', 'paused', 'reset')).toBe(true);

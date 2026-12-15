@@ -2,8 +2,12 @@ import { describe, it, expect } from 'vitest';
 import type { WorkStatus } from '../types/state.js';
 import {
   VALID_TRANSITIONS,
+  REOPEN_FROM,
+  STEP_STATUSES,
   canTransition,
   assertTransition,
+  requiresReopen,
+  stepAllowsStatus,
 } from '../types/transitions.js';
 
 const ALL_STATUSES: WorkStatus[] = [
@@ -25,8 +29,9 @@ describe('canTransition — every legal pair from VALID_TRANSITIONS returns true
     }
   }
 
-  it.each(legalPairs)('canTransition(%s, %s) === true', (from, to) => {
-    expect(canTransition(from, to)).toBe(true);
+  // Reopen edges (out of `completed`) need the explicit flag (#305).
+  it.each(legalPairs)('canTransition(%s, %s, { reopen: true }) === true', (from, to) => {
+    expect(canTransition(from, to, { reopen: true })).toBe(true);
   });
 });
 
@@ -41,11 +46,11 @@ describe('canTransition — every same-status pair returns true (idempotent)', (
 
 describe('canTransition — representative illegal pairs return false', () => {
   const illegalPairs: Array<[WorkStatus, WorkStatus]> = [
-    ['failed', 'shipping'], // the headline removed pair
     ['completed', 'executing'], // terminal escape
-    ['completed', 'pending'], // terminal escape
+    ['completed', 'pending'], // reopen without the explicit flag
     ['shipping', 'pending'], // illegal reset
     ['shipping', 'reviewing'], // illegal reset
+    ['pending', 'shipping'], // skips the pipeline
   ];
 
   it.each(illegalPairs)('canTransition(%s, %s) === false', (from, to) => {
@@ -54,10 +59,9 @@ describe('canTransition — representative illegal pairs return false', () => {
 });
 
 describe('assertTransition — throws on illegal pair with both statuses in message', () => {
-  it('throws on failed → shipping (the removed pair)', () => {
-    expect(() => assertTransition('failed', 'shipping')).toThrow();
-    expect(() => assertTransition('failed', 'shipping')).toThrow(/failed/);
-    expect(() => assertTransition('failed', 'shipping')).toThrow(/shipping/);
+  it('throws on completed → pending without reopen (terminal unless reopened)', () => {
+    expect(() => assertTransition('completed', 'pending')).toThrow(/completed/);
+    expect(() => assertTransition('completed', 'pending')).toThrow(/pending/);
   });
 
   it('throws on completed → executing (terminal escape)', () => {
@@ -86,5 +90,49 @@ describe('assertTransition — does NOT throw on legal pair or same-status', () 
 
   it('does not throw on failed → executing (retry path)', () => {
     expect(() => assertTransition('failed', 'executing')).not.toThrow();
+  });
+});
+
+describe('#305 table extensions', () => {
+  it.each([
+    ['shipping', 'paused'],
+    ['failed', 'shipping'],
+    ['failed', 'completed'],
+    ['executing', 'planning'],
+    ['executing', 'reviewing'],
+    ['executing', 'pending'],
+    ['planning', 'reviewing'],
+  ] as Array<[WorkStatus, WorkStatus]>)('%s → %s is legal without reopen', (from, to) => {
+    expect(canTransition(from, to)).toBe(true);
+    expect(requiresReopen(from, to)).toBe(false);
+  });
+
+  it('completed → pending is the only reopen edge and needs the flag', () => {
+    expect([...REOPEN_FROM]).toEqual(['completed']);
+    expect([...VALID_TRANSITIONS.completed]).toEqual(['pending']);
+    expect(requiresReopen('completed', 'pending')).toBe(true);
+    expect(canTransition('completed', 'pending')).toBe(false);
+    expect(canTransition('completed', 'pending', { reopen: true })).toBe(true);
+    expect(canTransition('completed', 'executing', { reopen: true })).toBe(false);
+  });
+});
+
+describe('#305 step/status validation', () => {
+  it('every step accepts paused and failed', () => {
+    for (const step of Object.keys(STEP_STATUSES) as Array<keyof typeof STEP_STATUSES>) {
+      expect(stepAllowsStatus(step, 'paused')).toBe(true);
+      expect(stepAllowsStatus(step, 'failed')).toBe(true);
+    }
+  });
+
+  it('AUDIT is recorded with planning, never executing (the old audit-PASS contradiction)', () => {
+    expect(stepAllowsStatus('AUDIT', 'planning')).toBe(true);
+    expect(stepAllowsStatus('AUDIT', 'executing')).toBe(false);
+  });
+
+  it('SHIP accepts shipping and completed; GET accepts only pending', () => {
+    expect(stepAllowsStatus('SHIP', 'shipping')).toBe(true);
+    expect(stepAllowsStatus('SHIP', 'completed')).toBe(true);
+    expect(stepAllowsStatus('GET', 'executing')).toBe(false);
   });
 });

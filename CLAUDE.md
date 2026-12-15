@@ -42,7 +42,8 @@ pnpm lint                 # ESLint
 
 All state lives in `.tiki/` directory:
 - `.tiki/state.json` - Central state file: `activeWork` (keyed by ID: `issue:42`, `release:v1.2`) + `history`. **Tracked in git in this repo**, so checkouts/merges can roll it back.
-- `.tiki/journal.ndjson` - Intent log (one line per command start); read by the reconciler
+- `.tiki/journal.ndjson` - Intent log: one line per `state.mjs step` call, plus `invoked` lines from the `UserPromptSubmit` hook; read by the reconciler and the drop detector
+- `.tiki/insights/findings.ndjson` - `dropped-step` / `step-rejected` findings (#306); shown by `/tiki:version` via `state.mjs findings`
 - `.tiki/plans/issue-N.json` - Phase definitions per issue; shipped plans move to `plans/archive/`
 - `.tiki/releases/v1.1.json` - Release groupings; shipped defs move to `releases/archive/` ("location is truth")
 - `.tiki/config.json` - Test, auto-heal and parallel-execution settings
@@ -85,9 +86,11 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 
 ### Framework Scripts (`packages/framework/scripts/`, Node built-ins only)
 
-- `state.mjs` - state.json shim: `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`
+- `state.mjs` - state.json shim: `step` (the one call commands use per step boundary: journal + transition + plan fields, prints `TIKI-STATE:`), `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings`
 - `plan.mjs` - plan-file field updates: `phase`, `verify-criteria`, `audited`
-- `reconcile-state.mjs` - derives state from artifacts; runs automatically on `Stop`/`SubagentStop` hooks (`--print` for a dry snapshot)
+- `reconcile-state.mjs` - derives state from artifacts; runs automatically on `Stop`/`SubagentStop` hooks (`--print` for a dry snapshot); on `Stop` it first runs dropped-step detection (`--detect-drops` → `detect-drops.mjs`)
+- `prompt-hook.mjs` - `UserPromptSubmit` hook: journals every `/tiki:<cmd> <N>` invocation (silent, always exit 0)
+- `detect-drops.mjs` - writes a `dropped-step` finding for each invocation that ended its turn without its `step` call
 - `run-hook.mjs` - lifecycle hook runner
 - `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
 - `mark-audited.mjs` - legacy (folded into `plan.mjs audited`)
@@ -114,17 +117,19 @@ The framework has **two** mirrored implementations of the state-transition contr
 - `packages/framework/scripts/state.mjs` — bash-callable Node CLI used by framework commands (the real writer)
 - `apps/desktop/src-tauri/src/state_transition.rs` — typed Rust IPC. **No frontend code calls it today**; it is kept in parity by tests only. The desktop's actual writer is `update_work_status` in `commands.rs` (Pause/Reset/Remove). Since #311 it takes the same `state.json.lock` as `state.mjs`, checks Pause/Reset against the transition table (`is_legal_transition`), keeps unknown fields (`#[serde(flatten)] extra` on the state structs), and Remove writes a `history.removed` tombstone that the reconciler's bootstrap honours.
 
-Framework commands (`.claude/commands/tiki/*.md`) must mutate `state.json` via the shim, not raw JSON writes:
+Framework commands (`.claude/commands/tiki/*.md`) must mutate pipeline state via **one `step` call per step boundary** (#306), never raw JSON writes and never `transition`/`journal` directly (guard test):
 
 ```bash
-node packages/framework/scripts/state.mjs transition issue:42 \
-  --to-status executing --to-step EXECUTE \
+node .claude/tiki/scripts/state.mjs step issue:42 EXECUTE \
   --phase-current 2 --phase-total 5 --phase-status executing
+node .claude/tiki/scripts/state.mjs step issue:42 SHIP --outcome pause --reason "pre-ship tests failed"
 ```
 
-The canonical transition table lives at `packages/shared/src/types/transitions.ts` and both implementations mirror it. The shim validates transitions (rejects illegal pairs with exit 1), preserves `parentRelease`, and atomically writes via temp-file + rename. The old direct-JSON exceptions were replaced by `remove`, `append-history` and `parallel` (#275). Remaining raw writes by the model: plan files are created with the Write tool and archived with `mv`; release defs are written by prose in `release.md`.
+`step` journals and transitions under one lock (AUDIT `--outcome ok` also marks the plan audited), prints a `TIKI-STATE:` line, and on an illegal move exits 1 with a STOP instruction plus a `step-rejected` finding. Outcomes: start (default) → the step's status, ok → same except SHIP → `completed`, fail → `failed`, pause → `paused`.
 
-**The shim only protects calls that happen.** Every transition is a bash line in command prose that Claude may skip; no command file contains a literal `--to-status failed` or `paused`, and none says what to do when the shim exits 1. The `Stop`-hook reconciler heals forward progress only. Read [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) before changing state handling.
+The canonical transition table lives at `packages/shared/src/types/transitions.ts` and both implementations mirror it (with `STEP_STATUSES`, the step/status table, and `REOPEN_FROM`: leaving `completed` needs `--reopen`). #305 added `shipping → paused`, `failed → shipping|completed`, `executing|planning → planning|reviewing`, `executing → pending` (desktop Reset; `shipping → pending` stays refused) and the explicit reopen. The shim validates transitions and the step/status pair (rejects illegal pairs with exit 1), preserves `parentRelease`, and atomically writes via temp-file + rename. The old direct-JSON exceptions were replaced by `remove`, `append-history` and `parallel` (#275). Remaining raw writes by the model: plan files are created with the Write tool and archived with `mv`; release defs are written by prose in `release.md`.
+
+**The shim only protects calls that happen.** Every step call is still a bash line in command prose that Claude may skip. Since #305/#306: every shim block is followed by a stop rule, every `<error>` branch has a literal `step … --outcome fail|pause` line (or `state="none"`), and a skipped call is no longer silent: the `UserPromptSubmit` hook journals each `/tiki:*` invocation and the `Stop` hook writes a `dropped-step` finding before the reconciler heals forward progress. Read [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) before changing state handling.
 
 ## Known Environment Gotchas
 

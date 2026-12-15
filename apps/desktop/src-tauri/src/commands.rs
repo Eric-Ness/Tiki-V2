@@ -3,7 +3,7 @@ use crate::state::{
     DiagnosticsReport, History, ReleaseCheck, RemovedRecord, StaleActivePlan, TikiPlan,
     TikiRelease, TikiReleaseStatus, TikiState, UnverifiedCriterion, WorkContext, WorkStatus,
 };
-use crate::state_transition::is_legal_transition;
+use crate::state_transition::is_legal_transition_with;
 use crate::state_load::{parse_state_value, LoadedState};
 use crate::watcher;
 use include_dir::{include_dir, Dir};
@@ -85,8 +85,9 @@ pub(crate) fn add_removal_tombstone(state: &mut TikiState, work_id: &str, now: &
 ///
 /// Pause and Reset go through the canonical transition table
 /// (`state_transition::is_legal_transition`): Pause moves to `paused`, Reset to
-/// `pending`, and a move the table forbids (Pause from `completed`, Reset from
-/// `executing`, ...) is refused with an error instead of written. Release
+/// `pending` (and the step back to GET, the only step `pending` is legal at),
+/// and a move the table forbids (Pause from `completed`, Reset from
+/// `shipping`, ...) is refused with an error instead of written. Release
 /// entries can only be removed. Remove drops the entry and leaves a tombstone.
 /// Every field this code does not touch is carried through unchanged, known
 /// or not (see the `extra` maps in state.rs).
@@ -119,7 +120,9 @@ pub(crate) fn apply_work_action(
                 WorkAction::Pause => WorkStatus::Paused,
                 _ => WorkStatus::Pending,
             };
-            if !is_legal_transition(&ctx.status, &target) {
+            // Never reopen: a completed entry stays completed from the sidebar
+            // (reopen is an explicit framework action, #305).
+            if !is_legal_transition_with(&ctx.status, &target, false) {
                 return Err(format!(
                     "illegal transition for {}: {:?} -> {:?}",
                     work_id, ctx.status, target
@@ -127,7 +130,9 @@ pub(crate) fn apply_work_action(
             }
             ctx.status = target;
             if matches!(action, WorkAction::Reset) {
-                // Back to the start: no phase in flight, no parallel group, no failure.
+                // Back to the start: step GET (step/status table, #305), no phase
+                // in flight, no parallel group, no failure.
+                ctx.pipeline_step = Some(crate::state::PipelineStep::Get);
                 ctx.phase = None;
                 ctx.parallel_execution = None;
                 ctx.error = None;
@@ -3929,12 +3934,12 @@ mod work_action_tests {
             ("reviewing", WorkAction::Pause, true),
             ("planning", WorkAction::Pause, true),
             ("executing", WorkAction::Pause, true),
-            ("shipping", WorkAction::Pause, false),
+            ("shipping", WorkAction::Pause, true), // #305: ship can pause
             ("completed", WorkAction::Pause, false),
             ("failed", WorkAction::Pause, false),
             ("paused", WorkAction::Reset, true),
             ("failed", WorkAction::Reset, true),
-            ("executing", WorkAction::Reset, false),
+            ("executing", WorkAction::Reset, true),
             ("shipping", WorkAction::Reset, false),
             ("completed", WorkAction::Reset, false),
         ];
@@ -3944,6 +3949,20 @@ mod work_action_tests {
             let res = apply_work_action(&mut state, "issue:7", &action, NOW);
             assert_eq!(res.is_ok(), legal, "{}: {:?}", label, res);
         }
+    }
+
+    /// User decision (#305): a stale executing item resets directly, and the
+    /// result is a valid step/status pair the shim will accept afterwards.
+    #[test]
+    fn reset_from_executing_lands_on_get_pending() {
+        let mut v = state_with_issue("executing");
+        v["activeWork"]["issue:7"]["pipelineStep"] = json!("EXECUTE");
+        let mut state: TikiState = serde_json::from_value(v).unwrap();
+        apply_work_action(&mut state, "issue:7", &WorkAction::Reset, NOW).unwrap();
+        let WorkContext::Issue(ctx) = &state.active_work["issue:7"] else { panic!("issue") };
+        assert_eq!(ctx.status, WorkStatus::Pending);
+        let step = ctx.pipeline_step.clone().expect("step set");
+        assert!(crate::state_transition::step_allows_status(&step, &ctx.status));
     }
 
     #[test]
@@ -3957,6 +3976,7 @@ mod work_action_tests {
         let out = serde_json::to_value(&state).unwrap();
         let e = &out["activeWork"]["issue:7"];
         assert_eq!(e["status"], "pending");
+        assert_eq!(e["pipelineStep"], "GET");
         assert_eq!(e["lastActivity"], NOW);
         assert!(e.get("phase").is_none());
         assert!(e.get("parallelExecution").is_none());

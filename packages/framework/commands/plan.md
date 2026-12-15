@@ -161,18 +161,13 @@ Rules:
 </research-capture>
 
 <early-state-update>
-**FIRST — append the intent journal line (#272), before the transition below and before designing any phases.** The journal is the drop-proof record: even if the transition is dropped, the reconciler advances the entry to PLAN from this line. It never exits non-zero.
+**REQUIRED — one step call as the FIRST action, before designing any phases.** `state.mjs step` is the single state boundary for PLAN: it appends the intent journal line and moves the `issue:{number}` entry to `planning` / `PLAN` (creating it if missing) in one locked write, then prints a `TIKI-STATE:` line. Emit it unconditionally regardless of how this command was invoked. Re-planning an issue that is already executing is legal (rework back-edge, #305); re-running is a safe no-op.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step PLAN
+node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --title "{title}"
 ```
 
-**REQUIRED — run this next, before designing any phases.** Set the `issue:{number}` entry to `status: "planning"`, `pipelineStep: "PLAN"` so the desktop pipeline advances to PLAN immediately. Emit it unconditionally as the first action regardless of how this command was invoked; it is a safe no-op if already recorded (shim; see `yolo.md` for the legacy direct-write shape):
-
-```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step PLAN --issue-number {number} --issue-title "{title}"
-```
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </early-state-update>
 
 <plan-file-format>
@@ -224,27 +219,37 @@ node .claude/tiki/scripts/state.mjs transition issue:{number} \
 </plan-file-format>
 
 <state-management>
-After writing the plan, set phase progress (`current: 1`, `total: N`, `status: "pending"`). Keep work `status: "planning"` until audit passes.
+After writing the plan file, close the step with its phase progress (`current: 1`, `total: N`, `status: "pending"`). Work stays `planning` until AUDIT; AUDIT marks the plan audited.
 
 ```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status planning --to-step PLAN --phase-current 1 --phase-total {total} --phase-status pending
+node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome ok \
+  --phase-current 1 --phase-total {total} --phase-status pending
 ```
+
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:plan 42
     ```
   </error>
   <error type="not-found">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome fail --reason "issue not found on GitHub"
+    ```
+
     Issue #{number} not found on GitHub. Please check:
     - The issue number is correct
     - You have access to this repository
   </error>
   <error type="no-requirements">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} PLAN --outcome pause --reason "requirements unclear"
+    ```
+
     Cannot create a plan without clear requirements. Please either:
     - Add more detail to the GitHub issue
     - Run `/tiki:review {number}` to analyze the issue first

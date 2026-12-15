@@ -8,7 +8,8 @@
  *   .claude/commands/tiki/*.md   ← slash commands
  *   .claude/tiki/scripts/*.mjs   ← state.mjs / reconcile-state.mjs / etc.
  *                                  (command bodies + the hook reference this path)
- *   .claude/settings.json        ← Stop/SubagentStop hook running the reconciler
+ *   .claude/settings.json        ← UserPromptSubmit invocation journal + Stop/SubagentStop
+ *                                  reconciler hooks (Stop also detects dropped steps, #306)
  *
  * This is the "desktop / dogfood copy-install" channel. The other channel is the
  * Claude Code plugin (packages/framework/.claude-plugin + hooks/hooks.json), which
@@ -31,16 +32,24 @@ const TIKI_DIR = join(process.cwd(), '.tiki');
 const VERSION_FILE = join(TIKI_DIR, '.framework-version');
 const PLUGIN_JSON = join(__dirname, '.claude-plugin', 'plugin.json');
 
-// The reconciler hook command. Project-relative so it resolves from the project
-// root in any installed project (the desktop launches its terminal there).
+// Hook commands. Project-relative so they resolve from the project root in any
+// installed project (the desktop launches its terminal there). Stop also runs
+// dropped-step detection (#306); SubagentStop must not (it ends mid-turn).
 const RECONCILE_CMD = 'node .claude/tiki/scripts/reconcile-state.mjs --quiet';
-const HOOK_EVENTS = ['Stop', 'SubagentStop'];
+const PROMPT_HOOK_CMD = 'node .claude/tiki/scripts/prompt-hook.mjs';
+const HOOK_COMMANDS = {
+  UserPromptSubmit: { cmd: PROMPT_HOOK_CMD, marker: 'prompt-hook.mjs' },
+  Stop: { cmd: `${RECONCILE_CMD} --detect-drops`, marker: 'reconcile-state.mjs' },
+  SubagentStop: { cmd: RECONCILE_CMD, marker: 'reconcile-state.mjs' },
+};
 
 /**
- * Ensure the reconciler Stop/SubagentStop hooks exist in settings.json without
- * clobbering other settings or other hooks. Idempotent AND migration-aware: any
- * prior hook entry whose command mentions reconcile-state.mjs (e.g. an older
- * path) is removed before the canonical entry is re-added.
+ * Ensure the Tiki hooks (UserPromptSubmit invocation journal, Stop drop
+ * detection + reconciler, SubagentStop reconciler) exist in settings.json
+ * without clobbering other settings or other hooks. Idempotent AND
+ * migration-aware: any prior hook entry whose command mentions the same script
+ * (e.g. an older path or flag set) is removed before the canonical entry is
+ * re-added.
  */
 function ensureReconcilerHook() {
   let settings = {};
@@ -54,15 +63,15 @@ function ensureReconcilerHook() {
   if (typeof settings !== 'object' || settings === null) settings = {};
   settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
 
-  for (const event of HOOK_EVENTS) {
+  for (const [event, { cmd, marker }] of Object.entries(HOOK_COMMANDS)) {
     const groups = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
     const cleaned = groups.filter((group) => {
       const inner = group && Array.isArray(group.hooks) ? group.hooks : [];
       return !inner.some(
-        (h) => h && typeof h.command === 'string' && h.command.includes('reconcile-state.mjs'),
+        (h) => h && typeof h.command === 'string' && h.command.includes(marker),
       );
     });
-    cleaned.push({ hooks: [{ type: 'command', command: RECONCILE_CMD }] });
+    cleaned.push({ hooks: [{ type: 'command', command: cmd }] });
     settings.hooks[event] = cleaned;
   }
 
@@ -93,7 +102,7 @@ function install() {
   // Register the reconciler hook (the enforcement that keeps pipeline state
   // correct even when an imperative transition is dropped — epic #244).
   ensureReconcilerHook();
-  console.log(`  Registered reconciler hook (Stop + SubagentStop) in ${SETTINGS_FILE}`);
+  console.log(`  Registered Tiki hooks (UserPromptSubmit + Stop + SubagentStop) in ${SETTINGS_FILE}`);
 
   // Stamp the installed framework version so consumers (desktop app,
   // /tiki:version) can detect when commands are out of date.

@@ -23,25 +23,22 @@ Fetch a GitHub issue and display it in a readable format. This is typically the 
 </instructions>
 
 <state-management>
-**FIRST — append the intent journal line (#272), before the transition below.** The journal is the drop-proof record of what step ran: even if every later state write is forgotten, the reconciler reconstructs the entry from this one line. It never exits non-zero, so it can never break the command. `--title` feeds journal-qualified bootstrap (a pre-plan entry gets a real title).
+**REQUIRED — one step call, right after fetching the issue (you now have the title), before displaying anything.** `state.mjs step` is the single state boundary for this command: it appends the intent journal line, creates or refreshes the `issue:{number}` entry (`pending` / `GET`) and prints a `TIKI-STATE:` line. Skip it and the issue never appears in the pipeline. Re-running on an issue that is already tracked leaves its status alone (it only refreshes the title). Canonical shape and parent-release detection: see `yolo.md` `<state-management>`.
 
 ```bash
-node .claude/tiki/scripts/state.mjs journal issue:{number} --step GET --title "{title}"
+node .claude/tiki/scripts/state.mjs step issue:{number} GET --title "{title}"
 ```
 
-**REQUIRED — run this immediately after fetching the issue (you now have the title), before displaying anything.** This creates the `issue:{number}` entry the desktop app tracks; skip it and the issue never appears in the pipeline. Re-running is a safe no-op. Canonical shape and parent-release detection: see `yolo.md` `<state-management>`.
+**Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command. (A completed issue is only restarted when the user asks for it: re-run the same line with `--reopen`.)
 
-```bash
-node .claude/tiki/scripts/state.mjs transition issue:{number} \
-  --to-status pending --to-step GET --issue-number {number} --issue-title "{title}"
-```
-
-The transition stores `number`/`title` only. Enrich the entry with the richer GitHub metadata the desktop issue panel needs (`body`, `labels`, `labelDetails`, `state`, `url`, `createdAt`, `updatedAt`) by piping the `gh issue view` JSON straight into the `enrich` shim — it allowlists those keys and rejects anything else, so a typo can't write garbage:
+The step call stores `number`/`title` only. Enrich the entry with the richer GitHub metadata the desktop issue panel needs (`body`, `labels`, `labelDetails`, `state`, `url`, `createdAt`, `updatedAt`) by piping the `gh issue view` JSON straight into the `enrich` shim — it allowlists those keys and rejects anything else, so a typo can't write garbage:
 
 ```bash
 gh issue view {number} --json number,title,body,state,labels,url,createdAt,updatedAt \
   | node .claude/tiki/scripts/state.mjs enrich issue:{number} --json -
 ```
+
+**Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
 </state-management>
 
 <output>
@@ -65,25 +62,34 @@ gh issue view {number} --json number,title,body,state,labels,url,createdAt,updat
 </output>
 
 <errors>
-  <error type="no-argument">
+  <error type="no-argument" state="none">
     No issue number provided. Please specify an issue number:
     ```
     /tiki:get 42
     ```
   </error>
   <error type="not-found">
+    Record the failed fetch (with no entry yet this only writes the journal):
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} GET --outcome fail --reason "issue not found"
+    ```
+
     Issue #{number} not found. Please check:
     - The issue number is correct
     - You have access to this repository
     - The repository has GitHub Issues enabled
   </error>
   <error type="no-gh-cli">
+    ```bash
+    node .claude/tiki/scripts/state.mjs step issue:{number} GET --outcome pause --reason "gh CLI missing or not authenticated"
+    ```
+
     GitHub CLI not found or not authenticated. Please run:
     ```bash
     gh auth login
     ```
   </error>
-  <error type="no-repo">
+  <error type="no-repo" state="none">
     Not in a git repository or no remote configured. Please run this command from within a git repository that has a GitHub remote.
   </error>
 </errors>
