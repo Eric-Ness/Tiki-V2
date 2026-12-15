@@ -1010,11 +1010,18 @@ function pruneJournal(tikiPath, state) {
   }
 
   const history = (state && state.history) || {};
-  const shippedIssues = new Set(
-    (Array.isArray(history.recentIssues) ? history.recentIssues : [])
-      .filter((r) => r && r.number !== undefined)
-      .map((r) => String(r.number))
-  );
+  // number -> newest completedAt (ms; NaN when the record has none). A journal
+  // line newer than its issue's ship belongs to a later round of work on the
+  // same issue (#304) and must survive pruning.
+  const shippedIssues = new Map();
+  for (const r of Array.isArray(history.recentIssues) ? history.recentIssues : []) {
+    if (!r || r.number === undefined) continue;
+    const key = String(r.number);
+    const done = Date.parse(r.completedAt);
+    const prev = shippedIssues.get(key);
+    if (prev === undefined) shippedIssues.set(key, done);
+    else if (!Number.isNaN(done) && (Number.isNaN(prev) || done > prev)) shippedIssues.set(key, done);
+  }
   const shippedReleases = new Set(
     (Array.isArray(history.recentReleases) ? history.recentReleases : [])
       .filter((r) => r && r.version !== undefined)
@@ -1035,7 +1042,12 @@ function pruneJournal(tikiPath, state) {
     let prunable = false;
     if (typeof workId === "string") {
       if (workId.startsWith("issue:")) {
-        prunable = shippedIssues.has(workId.slice("issue:".length));
+        const key = workId.slice("issue:".length);
+        if (shippedIssues.has(key)) {
+          const done = shippedIssues.get(key);
+          const ts = Date.parse(entry.ts);
+          prunable = Number.isNaN(done) || Number.isNaN(ts) || ts <= done;
+        }
       } else if (workId.startsWith("release:")) {
         prunable = shippedReleases.has(workId.slice("release:".length));
       }

@@ -33,9 +33,10 @@ use crate::commands::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const FIXTURE_NAMES: [&str; 9] = [
+const FIXTURE_NAMES: [&str; 10] = [
     "fresh-get",
     "mid-execute",
+    "reworked-shipped-issue",
     "shipped-standalone",
     "shipped-release-child",
     "archived-release",

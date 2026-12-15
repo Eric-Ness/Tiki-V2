@@ -198,18 +198,67 @@ function readPlanSafe(tikiPath, number) {
   }
 }
 
-function inHistory(history, number) {
+/** On-disk ship signal (#271 / contract 4a, also bootstrap guard 3). */
+function hasArchivedPlan(tikiPath, number) {
+  return fs.existsSync(path.join(tikiPath, "plans", "archive", `issue-${number}.json`));
+}
+
+// ---------------------------------------------------------------------------
+// Re-worked issues (#304). An issue number can be shipped and later worked on
+// again (reopened bug, follow-up). "In history" / "has an archived plan" only
+// prove that THIS piece of work is done when the ship is not older than the
+// work. Without a timestamp on either side the legacy rule holds (in history
+// => done), so old state files behave exactly as before.
+// ---------------------------------------------------------------------------
+
+function toMs(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== "string") return NaN;
+  return Date.parse(value);
+}
+
+/**
+ * True when history holds a ship record for `number` that is at least as new
+ * as `since` (ISO string or epoch ms). A record without a parseable
+ * completedAt, or an unparseable `since`, counts as shipped (legacy rule).
+ */
+export function shippedSince(history, number, since) {
   if (!history) return false;
   const recent = Array.isArray(history.recentIssues) ? history.recentIssues : [];
+  const sinceMs = toMs(since);
   for (const r of recent) {
-    if (r && r.number === number) return true;
+    if (!r || r.number !== number) continue;
+    if (Number.isNaN(sinceMs)) return true;
+    const doneMs = toMs(r.completedAt);
+    if (Number.isNaN(doneMs) || doneMs >= sinceMs) return true;
   }
   return false;
 }
 
-/** On-disk ship signal (#271 / contract 4a, also bootstrap guard 3). */
-function hasArchivedPlan(tikiPath, number) {
-  return fs.existsSync(path.join(tikiPath, "plans", "archive", `issue-${number}.json`));
+/** Newest timestamp in the archived plan for `number` (ms), NaN if unknown. */
+function archivedPlanMs(tikiPath, number) {
+  try {
+    const raw = fs.readFileSync(path.join(tikiPath, "plans", "archive", `issue-${number}.json`), "utf-8");
+    const t = newestPlanTimestamp(JSON.parse(raw));
+    return t === null ? NaN : t;
+  } catch {
+    return NaN;
+  }
+}
+
+/**
+ * True when an archived plan exists and still describes the current work, i.e.
+ * it is not older than `since`. An archived plan older than the work is a
+ * previous round, not a ship signal for this one. Unknown timestamps keep the
+ * legacy rule (archived => shipped).
+ */
+export function archivedPlanCovers(tikiPath, number, since) {
+  if (!hasArchivedPlan(tikiPath, number)) return false;
+  const sinceMs = toMs(since);
+  if (Number.isNaN(sinceMs)) return true;
+  const archivedMs = archivedPlanMs(tikiPath, number);
+  if (Number.isNaN(archivedMs)) return true;
+  return archivedMs >= sinceMs;
 }
 
 /**
@@ -402,14 +451,19 @@ export function findBootstrapCandidates(state, tikiPath, now, journalEntries = [
 
     // Guard 1: never clobber an entry that already exists.
     if (activeWork[workId]) continue;
-    // Guard 2: already shipped per history.
-    if (inHistory(history, number)) continue;
-    // Guard 3: archived copy = shipped, even where history predates the record.
-    if (hasArchivedPlan(tikiPath, number)) continue;
 
-    // Guard 5 (parse) is needed before guard 4 can read timestamps.
+    // Guard 5 (parse) is needed before guards 2-4 can read timestamps.
     const plan = readPlanSafe(tikiPath, number);
     if (!plan) continue; // missing or corrupt JSON
+
+    // Guards 2-3 are relative to this plan's age (#304): a ship recorded after
+    // the plan was written makes the plan a stale leftover; a ship that
+    // predates it means the issue is being worked on again.
+    const planBorn = plan.createdAt ?? plan.updatedAt;
+    // Guard 2: already shipped per history.
+    if (shippedSince(history, number, planBorn)) continue;
+    // Guard 3: archived copy = shipped, even where history predates the record.
+    if (archivedPlanCovers(tikiPath, number, planBorn)) continue;
 
     // Guard 4: recency from plan JSON timestamps ONLY (never file mtime —
     // git clone/checkout resets mtime and would flood a fresh clone).
@@ -462,10 +516,11 @@ export function findBootstrapCandidates(state, tikiPath, now, journalEntries = [
     }
 
     const number = Number(workId.slice("issue:".length));
-    // Guards 1-3 from #270 still apply to journal-qualified candidates.
+    // Guards 1-3 from #270 still apply to journal-qualified candidates,
+    // relative to the journal line's age (#304).
     if (activeWork[workId]) continue;
-    if (inHistory(history, number)) continue;
-    if (hasArchivedPlan(tikiPath, number)) continue;
+    if (shippedSince(history, number, ts)) continue;
+    if (archivedPlanCovers(tikiPath, number, ts)) continue;
     // No plan-file requirement: the journal alone is the signal here. (A plan
     // file that exists but failed the #270 guards — stale/corrupt/mismatched —
     // does NOT block a fresh journal; the next pass heals phase progress from
@@ -607,12 +662,12 @@ export function buildReport(state, tikiPath, { fetchIssueState = null } = {}) {
 
     if (FROZEN_STATUSES.has(recordedStatus)) {
       note = `frozen (${recordedStatus})`;
-    } else if (typeof number === "number" && inHistory(history, number)) {
+    } else if (typeof number === "number" && shippedSince(history, number, entry.createdAt)) {
       derivedStatus = entry.parentRelease ? "completed" : "(shipped → remove)";
       derivedStep = "SHIP";
       derivedPhase = null;
       note = "in history";
-    } else if (typeof number === "number" && hasArchivedPlan(tikiPath, number)) {
+    } else if (typeof number === "number" && archivedPlanCovers(tikiPath, number, entry.createdAt)) {
       // Ship-shaped (#271): the fetcher is only consulted HERE (gh budget rule).
       let ghState = null;
       if (typeof fetchIssueState === "function") {
@@ -750,7 +805,9 @@ function reconcileEntry(state, workId, entry, history, tikiPath, fetchIssueState
   if (FROZEN_STATUSES.has(status)) return null; // never fight failed/paused/completed
 
   // --- Completion via history (the authoritative done-signal) ---------------
-  if (inHistory(history, number)) {
+  // Only a ship at least as new as this entry counts (#304): an entry created
+  // after its issue's history record is that issue being worked on again.
+  if (shippedSince(history, number, entry.createdAt)) {
     if (entry.parentRelease) {
       // Release child: should end as completed; the release teardown keeps it.
       if (status !== "completed" && isLegalTransition(status, "completed")) {
@@ -779,7 +836,7 @@ function reconcileEntry(state, workId, entry, history, tikiPath, fetchIssueState
   // gh confirms the issue actually closed (the archive alone can linger past a
   // reopen). BUDGET RULE: the fetcher only runs PAST the archive check, so a
   // normal in-flight pass makes zero gh calls.
-  if (hasArchivedPlan(tikiPath, number)) {
+  if (archivedPlanCovers(tikiPath, number, entry.createdAt)) {
     let ghState = null;
     try {
       ghState = typeof fetchIssueState === "function" ? fetchIssueState(number) : null;

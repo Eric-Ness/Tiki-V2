@@ -54,6 +54,7 @@ const FIXTURES = path.join(__dirname, "..", "..", "shared", "fixtures", "tiki-wo
 const FIXTURE_NAMES = [
   "fresh-get",
   "mid-execute",
+  "reworked-shipped-issue",
   "shipped-standalone",
   "shipped-release-child",
   "archived-release",
@@ -383,11 +384,15 @@ test("pipeline drive: real shim reproduces the stage fixtures step by step", () 
 });
 
 // ---------------------------------------------------------------------------
-// 3. Reconciler heal (drift-dropped-transition).
+// 3. Reconciler heal (every fixture with an expected.reconcile block).
 // ---------------------------------------------------------------------------
 
-test("reconciler heals a dropped EXECUTE transition to the journal/artifact target", () => {
-  const name = "drift-dropped-transition";
+// Every fixture that carries an expected.reconcile block is healed here:
+// drift-dropped-transition (dropped EXECUTE transition) and
+// reworked-shipped-issue (#304: a newer entry must outrank an older history
+// record instead of being deleted).
+for (const name of FIXTURE_NAMES.filter((n) => fixtureExpected(n).reconcile)) {
+test(`reconciler heals ${name} to the journal/artifact target`, () => {
   const expected = fixtureExpected(name);
   const tiki = copyFixture(name);
 
@@ -406,6 +411,7 @@ test("reconciler heals a dropped EXECUTE transition to the journal/artifact targ
     "healed phase must come from the plan artifact"
   );
 });
+}
 
 // ---------------------------------------------------------------------------
 // 4. Migration heal (the artifact-drift fixtures).

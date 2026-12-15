@@ -1,0 +1,43 @@
+{
+  "description": "Re-worked issue (#304): #42 shipped in January (history record + archived round-1 plan), was reopened and is being worked again in March (new activeWork entry created after the ship, new active plan). The EXECUTE transition was dropped, so state says REVIEW. The newer entry must outrank the older history record at every layer: the reconciler heals it forward instead of deleting it, the kanban places it in its in-flight column instead of hiding it as completed, and the doctor does not flag the round-2 plan as stale.",
+  "state": {
+    "activeWork": {
+      "issue:42": { "status": "reviewing", "pipelineStep": "REVIEW", "phase": null }
+    },
+    "historyIssuesInclude": [42],
+    "journalFloor": {}
+  },
+  "issues": {
+    "42": {
+      "githubState": { "state": "open" },
+      "display": {
+        "column": "review",
+        "label": "Reviewing",
+        "pipelineState": "active",
+        "badge": "Open"
+      },
+      "kanban": { "toExecute": "dispatch-execute", "toShipping": "toast" },
+      "planLocation": "active",
+      "planPhaseStatuses": ["executing", "pending"],
+      "phaseProgress": { "current": 0, "total": 2 },
+      "criteria": { "verifiedIds": [], "unverifiedIds": ["SC1"] }
+    }
+  },
+  "releases": [],
+  "doctor": {
+    "stateValid": true,
+    "activeWorkCount": 1,
+    "releaseChecks": [],
+    "recentReleasesMissingJson": [],
+    "staleActivePlans": [],
+    "unverifiedShippedCriteria": [],
+    "summary": { "status": "healthy", "actions": [] }
+  },
+  "reconcile": {
+    "workId": "issue:42",
+    "healedStatus": "executing",
+    "healedStep": "EXECUTE",
+    "healedPhase": { "current": 1, "total": 2, "status": "executing" },
+    "healedDisplayColumn": "execute"
+  }
+}

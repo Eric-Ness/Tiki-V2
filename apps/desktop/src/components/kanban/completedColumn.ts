@@ -103,3 +103,35 @@ export function buildCompletedCards(
     )
     .slice(0, cap);
 }
+
+/**
+ * Issue numbers with an in-flight `activeWork` entry (any status except
+ * `completed`). These outrank history (#55, #304): an issue shipped once and
+ * now being worked on again belongs in its in-flight column, not hidden as
+ * completed, even though its number is still in `history.recentIssues`.
+ */
+export function collectInFlightIssueNumbers(
+  activeWork: Readonly<Record<string, { type?: string; status?: string; issue?: { number?: number } }>> | null | undefined,
+): Set<number> {
+  const set = new Set<number>();
+  if (!activeWork) return set;
+  for (const [key, work] of Object.entries(activeWork)) {
+    if (!work || work.type !== 'issue' || work.status === 'completed') continue;
+    const num = work.issue?.number ?? Number(key.replace('issue:', ''));
+    if (Number.isFinite(num)) set.add(num);
+  }
+  return set;
+}
+
+/**
+ * Completed issue numbers that are NOT being worked on again: the set the
+ * board hides from its in-flight columns and shows in Completed (#304).
+ */
+export function collectHistoryOnlyIssueNumbers(
+  completed: ReadonlySet<number>,
+  inFlight: ReadonlySet<number>,
+): Set<number> {
+  const set = new Set<number>();
+  for (const num of completed) if (!inFlight.has(num)) set.add(num);
+  return set;
+}

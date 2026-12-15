@@ -19,7 +19,12 @@ import { KanbanColumn } from './KanbanColumn';
 import { KanbanCard, type WorkItem } from './KanbanCard';
 import { KanbanFilters } from './KanbanFilters';
 import { getExecuteCommand } from './executeCommand';
-import { collectCompletedIssueNumbers, buildCompletedCards } from './completedColumn';
+import {
+  collectCompletedIssueNumbers,
+  collectHistoryOnlyIssueNumbers,
+  collectInFlightIssueNumbers,
+  buildCompletedCards,
+} from './completedColumn';
 import { classifyKanbanMove, type ColumnId } from './kanbanMoves';
 import { useToastStore } from '../../stores/toastStore';
 import { deriveDisplayStatus, type DisplayColumn } from '../../utils/deriveDisplayStatus';
@@ -336,15 +341,21 @@ export function KanbanBoard() {
   // columns). Uncapped union of recentIssues + every recentReleases[].issues[]
   // so release-shipped children are excluded from non-completed columns too
   // (issue #219).
+  // An in-flight activeWork entry outranks history (#55, #304): a shipped issue
+  // that is being worked on again stays in its in-flight column.
   const completedIssueNumbers = useMemo(() => {
-    return collectCompletedIssueNumbers(recentIssues, recentReleases);
-  }, [recentIssues, recentReleases]);
+    return collectHistoryOnlyIssueNumbers(
+      collectCompletedIssueNumbers(recentIssues, recentReleases),
+      collectInFlightIssueNumbers(activeWork),
+    );
+  }, [recentIssues, recentReleases, activeWork]);
 
   // Synthesized cards for the Completed column: union of recentIssues +
   // release children, deduped (recentIssues win), sorted desc, capped at 50.
   const completedCards = useMemo(() => {
-    return buildCompletedCards(recentIssues, recentReleases, 50);
-  }, [recentIssues, recentReleases]);
+    const inFlight = collectInFlightIssueNumbers(activeWork);
+    return buildCompletedCards(recentIssues, recentReleases, 50).filter((c) => !inFlight.has(c.number));
+  }, [recentIssues, recentReleases, activeWork]);
 
   // Organize issues into columns based on Tiki work status
   const columns: ColumnData[] = useMemo(() => {
@@ -361,8 +372,9 @@ export function KanbanBoard() {
       const colIssues = filteredIssues.filter((issue) => {
         // Belt-and-suspenders exclusion: anything in the release-children union
         // stays out of non-completed columns even if it's somehow absent from
-        // the selector's history input (issue #219). Agrees with the selector,
-        // which already returns 'completed' for history/closed items.
+        // the selector's history input (issue #219) — unless it has an
+        // in-flight activeWork entry, which outranks history (#304). Agrees
+        // with the selector, which checks activeWork before history.
         if (completedIssueNumbers.has(issue.number)) {
           return false;
         }
