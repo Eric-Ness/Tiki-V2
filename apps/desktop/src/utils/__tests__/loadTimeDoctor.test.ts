@@ -19,6 +19,8 @@ function report(overrides: Partial<DiagnosticsReport> = {}): DiagnosticsReport {
     unverifiedShippedCriteria: [],
     staleActivePlans: [],
     trackedRuntimeState: [],
+    legacyArtifacts: { legacyCommandFiles: [], orphanedStateView: false },
+    workflowFindings: { total: 0, byKind: {}, recent: [] },
     ...overrides,
   };
 }
