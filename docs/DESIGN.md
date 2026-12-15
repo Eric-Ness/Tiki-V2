@@ -44,11 +44,11 @@ state update, so the reconciler can derive the step from disk):
 | Command | Does | Writes state via | Durable artifact |
 |---|---|---|---|
 | `/tiki:get N` | Fetches the issue with `gh`, shows it | `state.mjs step issue:N GET --title …`; `state.mjs enrich` caches title/labels | none (journal line only) |
-| `/tiki:review N` | Analyses the issue, drafts success criteria | `step issue:N REVIEW` | none |
-| `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria, phases with files, verification strings, dependencies, coverage matrix | `step issue:N PLAN`, then `step … PLAN --outcome ok --phase-*` | plan file exists |
-| `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification) | `step issue:N AUDIT`; on pass `step … AUDIT --outcome ok` (also sets `audited`) | `audited: true` in the plan |
-| `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | per phase: `step issue:N EXECUTE --phase-*`, `plan.mjs phase`, `plan.mjs verify-criteria`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs`; `step … EXECUTE --outcome fail\|pause` on failure branches; `step issue:N SHIP` when done | `phases[].status` |
-| `/tiki:ship N` | Tests, tears down state, then commits, pushes, closes the issue | `step issue:N SHIP`, then ONE `state.mjs ship-finalize issue:N` BEFORE `git commit` (history record → remove, or `completed` for a release child → plan archive → SHIP `ok` journal line, #307), so the ship commit contains the teardown; `--outcome pause` on test/hook/verification failure, `--outcome fail` on push failure | archived plan + history record (in the commit) + closed issue |
+| `/tiki:review N` | Analyses the issue, drafts success criteria (each `auto` with an executable `check`, or `manual`) | `step issue:N REVIEW` | none |
+| `/tiki:plan N` | Writes `.tiki/plans/issue-N.json`: success criteria (with `kind`/`check`), a test-first phase 1 (`testFirst: true`), phases with files, verification strings, dependencies, coverage matrix | `step issue:N PLAN`, then `step … PLAN --outcome ok --phase-*` | plan file exists |
+| `/tiki:audit N` | Checks the plan (coverage, conflicts, testable verification); `plan.mjs audit-check` fails an `auto` criterion without a check | `step issue:N AUDIT`; on pass `step … AUDIT --outcome ok` (also sets `audited`; refused when audit-check would fail, #314) | `audited: true` in the plan |
+| `/tiki:execute N` | Runs each phase in a fresh sub-agent (`Task`), optionally in parallel groups; runs tests when configured; recomputes criteria | `plan.mjs red-check` after the test-first phase (`--outcome pause` when it fails); per phase: `step issue:N EXECUTE --phase-*`, `plan.mjs phase`, `plan.mjs verify-criteria`; after the last phase `plan.mjs verify-criteria --run`; `state.mjs parallel`, `heal-attempt`; `run-hook.mjs`; `step … EXECUTE --outcome fail\|pause` on failure branches; `step issue:N SHIP` when done | `phases[].status`, `redEvidence`/`evidence` per criterion, `lockedFiles` |
+| `/tiki:ship N` | Confirms manual criteria, runs the SHIP gate, tests, tears down state, then commits, pushes, closes the issue | `step issue:N SHIP`, `plan.mjs verify-manual`, `plan.mjs ship-check` (`--outcome pause` when it refuses), then ONE `state.mjs ship-finalize issue:N` BEFORE `git commit` (history record → remove, or `completed` for a release child → plan archive → SHIP `ok` journal line, #307), so the ship commit contains the teardown; `--outcome pause` on test/hook/verification failure, `--outcome fail` on push failure | archived plan + history record (in the commit) + closed issue |
 | `/tiki:yolo N` | Runs all six in sequence | as above | as above |
 | `/tiki:release vX.Y.Z` | Runs every issue in a release in dependency waves (worktree sub-agents running `/tiki:yolo N --parent-release vX`), then version bump, PR, CI, merge, tag | `state.mjs release create` (def), `step release:vX EXECUTE --release-issues …`, `release-wave`, `step release:vX SHIP` (before the readiness gate), `release archive`, `append-history release` | `.tiki/releases/vX.json` → `releases/archive/` (moved by `state.mjs release archive`, or by the reconciler once every child is completed and the tag exists, #312) |
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
@@ -67,22 +67,51 @@ Command sources: `packages/framework/commands/*.md` (12 files, ~3,800 lines; `re
 alone is about 1,000). Commands are Markdown with XML blocks (`<instructions>`,
 `<state-management>`, `<sub-agent-protocol>`, `<auto-heal>`, `<lifecycle-hooks>` …).
 
-### Verification and tests (as built)
+### Verification and tests (as built, #314)
 
-- PLAN writes `verification[]` strings per phase and `successCriteria[]` per plan. Both
-  are prose.
-- EXECUTE's phase sub-agent is told to "verify your work against the criteria" and report
-  results: **the agent that wrote the code grades it.**
-- `plan.mjs verify-criteria` marks a criterion `verified` when every phase covering it has
-  `status: completed`. It does not run anything.
-- Tests run after a phase only if `.tiki/config.json` `workflow.tests.runOnEachPhase` is
-  true (default false) or the phase's verification text mentions a test word. SHIP runs the
-  suite before committing when `runBeforeShip` is true (default).
-- Nothing asks for tests first. "TDD" is not a mechanism in the current framework.
-- Auto-heal (opt-in, `workflow.autoHeal`) retries failed verification up to `maxAttempts`;
-  for test failures it may change either the code or the test.
+Success criteria are proven by evidence the scripts collect, not by the agent that wrote
+the code ([SELF-IMPROVEMENT.md](SELF-IMPROVEMENT.md) Loop A, slices 2-5):
 
-[SELF-IMPROVEMENT.md](SELF-IMPROVEMENT.md) proposes how to make verification independent.
+- **Executable criteria.** A criterion has `kind: "auto"` and `check: {command, expect,
+  timeoutSeconds?}`, or `kind: "manual"`. A criterion without `kind` is legacy and treated
+  as manual. `plan.mjs audit-check N` (and `step … AUDIT --outcome ok`, and `plan.mjs
+  audited`) refuse a plan whose `auto` criterion has no usable check.
+- **Red check.** `plan.mjs red-check N` runs every check before implementation and stores
+  the run as `redEvidence`. A check that already passes is an error under
+  `workflow.verification.tdd: "required"`, a warning (recorded in the plan's
+  `tddWarnings`) under `"preferred"` (the default), and `"off"` skips the step. It also
+  copies the files of `testFirst` phases into the plan's `lockedFiles`.
+- **Test lock.** `lock-hook.mjs` (a `PreToolUse` hook on `Edit|Write|MultiEdit|NotebookEdit`)
+  blocks edits to `lockedFiles` while the issue is `executing` at EXECUTE. Only the user
+  unlocks a file (`plan.mjs unlock N --file --reason`, recorded in `unlocks[]`). Auto-heal
+  is told never to edit a locked test to make it pass. The hook does not see Bash, so a
+  shell redirect can still bypass it; it fails open on any error.
+- **Independent run.** `plan.mjs verify-criteria N --run` runs the checks after the last
+  phase and stores `evidence` (`exitCode`, `matched`, `timedOut`, `durationMs`,
+  `outputHash`, a 20-line `tail`, `commit`). `verified` is set only from evidence
+  (`evidenceProves`: passing check evidence for the current command, newer than the red
+  run; for manual and legacy criteria, a `verify-manual` mark with `by` and `ts`). Without
+  `--run` it only recomputes from stored evidence. Phase completion verifies nothing.
+- **SHIP gate.** `plan.mjs ship-check N` (read-only) and `state.mjs ship-finalize` refuse
+  when an `auto` criterion lacks passing evidence newer than its red run (under `tdd:
+  required`, also when it has no failing red run). Manual criteria that nobody confirmed are
+  warnings. There is no override flag.
+- Tests still run after a phase only if `workflow.tests.runOnEachPhase` is true or the
+  phase's verification text mentions a test word; SHIP runs the suite when `runBeforeShip`
+  is true (default).
+
+**Security: checks execute plan-authored commands.** `check.command` is written into the
+plan by the model during REVIEW/PLAN and run by `red-check` and `verify-criteria --run`
+with the user's privileges, from the repository root, through a shell (`workflow.verification.shell`;
+on Windows Git Bash when found, else the platform shell). A malicious or careless plan can
+therefore run anything a user could type. Mitigations: AUDIT shows every check; commands
+run through a Node supervisor that kills the whole process tree after
+`checkTimeoutSeconds` (default 120, per-check `timeoutSeconds`) or when output passes
+`maxOutputBytes` (default 16 MiB); `FORCE_COLOR=0`/`NO_COLOR=1` are set; nothing from the
+plan is interpolated into any other command (the command string is passed to the shell
+as-is, and evidence is stored as data). Review plan checks the way you would review a
+script before running it, especially plans for issues filed by other people.
+
 
 ## 3. On-disk state
 
@@ -164,13 +193,19 @@ of any `status` field inside it.
 ### Plan files (schema: `packages/shared/schemas/plan.schema.json`)
 
 `issue, createdAt, updatedAt, audited, auditedAt, successCriteria[{id, category,
-description, verified, verifiedAt}], phases[{number, title, status, content,
-verification[], addressesCriteria, files, dependencies, startedAt, completedAt, summary,
-error}], coverageMatrix{criterionId: [phaseNumbers]}, research, notes`.
+description, kind, check{command, expect, timeoutSeconds}, evidence, redEvidence, verified,
+verifiedAt}], phases[{number, title, status, content, verification[], addressesCriteria,
+files, dependencies, testFirst, startedAt, completedAt, summary, error}],
+coverageMatrix{criterionId: [phaseNumbers]}, lockedFiles[], unlocks[{file, reason, at}],
+tddWarnings[], research, notes`.
+
+`evidence`/`redEvidence` are `{method: check|manual, passed, ts, command?, exitCode?,
+matched?, timedOut?, durationMs?, outputHash?, tail?, commit?, by?, note?}` (#314). Only
+`plan.mjs` writes them, `verified` and `lockedFiles`; a new plan never contains them.
 
 Plans are script-owned end to end (#308): PLAN creates them with `plan.mjs write N --json -`
 (full schema validation, issue number must match, `createdAt` filled in), field updates go
-through `plan.mjs phase|verify-criteria|audited`, and SHIP archives them through
+through `plan.mjs phase|verify-criteria|red-check|verify-manual|unlock|audited`, and SHIP archives them through
 `state.mjs ship-finalize` (or `plan.mjs archive N`). Every one resolves the MAIN repo's
 `.tiki` from a linked worktree, so release-wave sub-agents write where the reconciler and
 the desktop look. In-place writes refuse a change that adds a schema error (errors a
@@ -191,8 +226,9 @@ the state lock. `create` leaves an existing def alone and refuses an archived ve
 
 | Writer | Writes | Lock | Validates | Called by |
 |---|---|---|---|---|
-| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`), plan archive (via `ship-finalize`), release defs (`release create\|archive`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums; release version format | command prose calls **only `step`** for pipeline moves (#306), `ship-finalize` for the SHIP teardown (#307) and `release` for defs (#312). Subcommands: `step`, `ship-finalize`, `release`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
-| `packages/framework/scripts/plan.mjs` | plan create, in-place fields, archive | none | plan schema (full on `write`; no new errors on updates) | command prose. Subcommands: `write`, `archive`, `phase`, `verify-criteria`, `audited`, `validate` |
+| `packages/framework/scripts/state.mjs` | `state.json`, `journal.ndjson`, plan `audited` (via `step AUDIT --outcome ok`, refused when the criteria audit fails), plan archive (via `ship-finalize`, refused by the SHIP gate), release defs (`release create\|archive`), `insights/findings.ndjson` (rejections) | `state.json.lock` (steals after 10 s) | transition table + reopen flag; step/status table; enums; release version format | command prose calls **only `step`** for pipeline moves (#306), `ship-finalize` for the SHIP teardown (#307) and `release` for defs (#312). Subcommands: `step`, `ship-finalize`, `release`, `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings` |
+| `packages/framework/scripts/plan.mjs` | plan create, in-place fields (incl. criteria `evidence`/`redEvidence`/`verified`, `lockedFiles`, `unlocks`, `tddWarnings`), archive; runs success-criteria checks (#314) | none | plan schema (full on `write`; no new errors on updates); criteria audit on `audited`/`red-check` | command prose. Subcommands: `write`, `archive`, `phase`, `verify-criteria [--run]`, `red-check`, `verify-manual`, `unlock`, `audit-check`, `ship-check`, `audited`, `validate` |
+| `packages/framework/scripts/lock-hook.mjs` | nothing (exit 2 blocks the tool call) | — | — | **automatically**: `PreToolUse` hook on `Edit\|Write\|MultiEdit\|NotebookEdit`; blocks edits to a plan's `lockedFiles` while the issue is executing at EXECUTE (#314) |
 | `packages/framework/scripts/mark-audited.mjs` | `audited`/`auditedAt` | none | — | legacy; folded into `plan.mjs audited` |
 | `packages/framework/scripts/reconcile-state.mjs` | `state.json`; release defs (archives a def once every child is completed and the tag exists) | lenient | transition table | **automatically**: `Stop` (with `--detect-drops`) and `SubagentStop` hooks; manually with `--print` / `--dry-run` |
 | `packages/framework/scripts/prompt-hook.mjs` | `journal.ndjson` (`invoked` lines) | none (append) | — | **automatically**: `UserPromptSubmit` hook, for every `/tiki:*` prompt (#306) |
@@ -311,9 +347,10 @@ Two channels deliver the framework to a project:
 
 - **Copy install** (desktop "Initialize Tiki here", dogfood): `packages/framework/install.js`
   copies `commands/*.md` → `.claude/commands/tiki/`, `scripts/*.mjs` →
-  `.claude/tiki/scripts/`, and adds the `UserPromptSubmit` (prompt-hook) and reconciler
+  `.claude/tiki/scripts/`, and adds the `UserPromptSubmit` (prompt-hook), `PreToolUse`
+  (lock-hook, matcher `Edit|Write|MultiEdit|NotebookEdit`, #314) and reconciler
   `Stop` (with `--detect-drops`) / `SubagentStop` hooks to `.claude/settings.json`. The
-  desktop's own installer (`install_framework` in `commands.rs`) registers the same three
+  desktop's own installer (`install_framework` in `commands.rs`) registers the same four
   hooks (`TIKI_HOOKS`; tests pin both to this repo's `.claude/settings.json`). Both
   installers delete Tiki v1 command files from `.claude/commands/tiki/` (#303): only names
   on `LEGACY_COMMAND_NAMES` in `scripts/legacy-files.mjs`, never a current command or a
@@ -455,11 +492,11 @@ end-to-end or notices when a report was dropped.
 | Suite | Runs with | Covers |
 |---|---|---|
 | `packages/shared` (vitest) | `pnpm test:ts` | types, `canTransition`, schema↔Rust enum parity |
-| `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, source-scan guards (commands-sync; command coverage: step pairings, no raw transition/journal calls, fail/pause at every error branch, stop rule after every shim block; plugin distribution, release readiness), `step` / prompt-hook / drop-detection (`step-boundary.test.mjs`), drift harness |
+| `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, executable criteria / red check / lock hook / SHIP gate (`executable-criteria.test.mjs`), source-scan guards (commands-sync; command coverage: step pairings, no raw transition/journal calls, fail/pause at every error branch, stop rule after every shim block; plugin distribution, release readiness), `step` / prompt-hook / drop-detection (`step-boundary.test.mjs`), drift harness |
 | `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures, read-path recovery (`tikiReadPath.test.ts`) |
 | `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, per-entry state loading, transitions, fs utils, drift fixtures through IPC, live watcher recovery against a temp dir |
 
-Golden fixtures: `packages/shared/fixtures/tiki-workspaces/` (9 workspaces) and
+Golden fixtures: `packages/shared/fixtures/tiki-workspaces/` (12 workspaces; `evidence-criteria` pins the #314 evidence rule) and
 `packages/shared/fixtures/transition-mutations.json`. They assert static snapshots at three
 layers; there is no test with a live watcher, concurrent writers, or a real command run.
 

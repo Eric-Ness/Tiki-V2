@@ -879,27 +879,38 @@ pub fn init_tiki_project(
 }
 
 /// The Tiki hooks every copy install registers in `.claude/settings.json`:
-/// (event, command, marker). An existing hook group whose command contains the
-/// marker is replaced, so older paths and flag sets migrate. MUST match
-/// `HOOK_COMMANDS` in packages/framework/install.js and the repo's own
+/// (event, command, marker, matcher). An existing hook group whose command
+/// contains the marker is replaced, so older paths and flag sets migrate. MUST
+/// match `HOOK_COMMANDS` in packages/framework/install.js and the repo's own
 /// `.claude/settings.json` (#306): UserPromptSubmit journals `/tiki:*`
-/// invocations, Stop reconciles and detects dropped steps, SubagentStop only
-/// reconciles (it ends mid-turn, so drop detection there would misfire).
-pub(crate) const TIKI_HOOKS: [(&str, &str, &str); 3] = [
+/// invocations, PreToolUse blocks edits to an executing issue's locked
+/// test-first files (#314, matcher = the file-editing tools), Stop reconciles
+/// and detects dropped steps, SubagentStop only reconciles (it ends mid-turn,
+/// so drop detection there would misfire).
+pub(crate) const TIKI_HOOKS: [(&str, &str, &str, Option<&str>); 4] = [
     (
         "UserPromptSubmit",
         "node .claude/tiki/scripts/prompt-hook.mjs",
         "prompt-hook.mjs",
+        None,
+    ),
+    (
+        "PreToolUse",
+        "node .claude/tiki/scripts/lock-hook.mjs",
+        "lock-hook.mjs",
+        Some("Edit|Write|MultiEdit|NotebookEdit"),
     ),
     (
         "Stop",
         "node .claude/tiki/scripts/reconcile-state.mjs --quiet --detect-drops",
         "reconcile-state.mjs",
+        None,
     ),
     (
         "SubagentStop",
         "node .claude/tiki/scripts/reconcile-state.mjs --quiet",
         "reconcile-state.mjs",
+        None,
     ),
 ];
 
@@ -932,7 +943,7 @@ fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
     }
     let hooks_obj = hooks.as_object_mut().unwrap();
 
-    for (event, cmd, marker) in TIKI_HOOKS {
+    for (event, cmd, marker, matcher) in TIKI_HOOKS {
         let existing = hooks_obj
             .get(event)
             .and_then(|v| v.as_array())
@@ -957,9 +968,16 @@ fn ensure_reconciler_hook(project: &Path) -> Result<(), String> {
                 !mentions
             })
             .collect();
-        cleaned.push(serde_json::json!({
-            "hooks": [ { "type": "command", "command": cmd } ]
-        }));
+        let group = match matcher {
+            Some(m) => serde_json::json!({
+                "matcher": m,
+                "hooks": [ { "type": "command", "command": cmd } ]
+            }),
+            None => serde_json::json!({
+                "hooks": [ { "type": "command", "command": cmd } ]
+            }),
+        };
+        cleaned.push(group);
         hooks_obj.insert(event.to_string(), serde_json::Value::Array(cleaned));
     }
 
@@ -2172,7 +2190,12 @@ mod tests {
         let s = read_settings(&project);
         // Unrelated settings preserved.
         assert_eq!(s["enabledPlugins"]["understand-anything@understand-anything"], serde_json::json!(true));
-        assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        // The unrelated PreToolUse hook is kept; the Tiki lock hook (#314) is
+        // added beside it once.
+        let pre = s["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "echo unrelated");
+        assert_eq!(pre[1]["hooks"][0]["command"], "node .claude/tiki/scripts/lock-hook.mjs");
         // Exactly one reconcile group per event (old path removed, no duplicate).
         assert_eq!(reconcile_groups(&s, "Stop"), 1);
         assert_eq!(reconcile_groups(&s, "SubagentStop"), 1);
@@ -2327,6 +2350,16 @@ mod tests {
             commands("SubagentStop"),
             vec!["node .claude/tiki/scripts/reconcile-state.mjs --quiet"]
         );
+        // #314: the test-lock hook is registered once, scoped to the
+        // file-editing tools.
+        assert_eq!(
+            commands("PreToolUse"),
+            vec!["node .claude/tiki/scripts/lock-hook.mjs"]
+        );
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["matcher"].as_str(),
+            Some("Edit|Write|MultiEdit|NotebookEdit")
+        );
         std::fs::remove_dir_all(&project).ok();
     }
 
@@ -2342,14 +2375,24 @@ mod tests {
             .join("settings.json");
         let s: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        for (event, cmd, _) in TIKI_HOOKS {
-            let found = s["hooks"][event]
+        for (event, cmd, _, matcher) in TIKI_HOOKS {
+            let groups = s["hooks"][event]
                 .as_array()
-                .unwrap_or_else(|| panic!("settings.json lacks {event}"))
+                .unwrap_or_else(|| panic!("settings.json lacks {event}"));
+            let group = groups
                 .iter()
-                .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
-                .any(|h| h["command"].as_str() == Some(cmd));
-            assert!(found, "{event}: settings.json must run `{cmd}`");
+                .find(|g| {
+                    g["hooks"]
+                        .as_array()
+                        .map(|inner| inner.iter().any(|h| h["command"].as_str() == Some(cmd)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or_else(|| panic!("{event}: settings.json must run `{cmd}`"));
+            assert_eq!(
+                group["matcher"].as_str(),
+                matcher,
+                "{event}: settings.json matcher must match TIKI_HOOKS"
+            );
         }
     }
 
@@ -3850,6 +3893,8 @@ mod ipc_serialization {
             coverage_matrix: None,
             audited: Some(true),
             audited_at: None,
+            locked_files: None,
+            tdd_warnings: None,
         };
         let v = serde_json::to_value(&plan).unwrap();
         // createdAt always present; phases array present; optional-None keys absent.
@@ -3878,6 +3923,53 @@ mod ipc_serialization {
         assert_key_absent(phase, "tasks");
         assert_key_absent(phase, "startedAt");
         assert_key_absent(phase, "summary");
+    }
+
+    /// #314: executable-criteria fields (kind, check, evidence, redEvidence,
+    /// verified) and the plan's lockedFiles survive the get_plan IPC round
+    /// trip. Before #314 the struct dropped them, so the checklist could not
+    /// show evidence.
+    #[test]
+    fn success_criterion_evidence_round_trips_over_ipc() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "issue": { "number": 9, "title": "t" },
+            "createdAt": "2026-01-01T00:00:00Z",
+            "phases": [{ "number": 1, "title": "p", "status": "completed", "content": "c" }],
+            "lockedFiles": ["tests/a.test.ts"],
+            "tddWarnings": ["SC2: check already passes"],
+            "successCriteria": [
+                {
+                    "id": "SC1", "description": "auto", "kind": "auto",
+                    "check": { "command": "pnpm test", "expect": "/1 passed/" },
+                    "verified": true, "verifiedAt": "2026-01-02T00:00:00Z",
+                    "redEvidence": { "method": "check", "passed": false, "ts": "2026-01-01T00:00:00Z", "exitCode": 1 },
+                    "evidence": {
+                        "method": "check", "passed": true, "ts": "2026-01-02T00:00:00Z",
+                        "command": "pnpm test", "exitCode": 0, "matched": true, "tail": "1 passed",
+                        "outputHash": "sha256:00", "commit": "abc", "durationMs": 12
+                    }
+                },
+                { "id": "SC2", "description": "legacy" }
+            ]
+        });
+        let plan: TikiPlan = serde_json::from_value(raw).unwrap();
+        let v = serde_json::to_value(&plan).unwrap();
+        let sc1 = &v["successCriteria"][0];
+        assert_eq!(sc1["kind"], "auto");
+        assert_eq!(sc1["check"]["expect"], "/1 passed/");
+        assert_eq!(sc1["verified"], true);
+        assert_eq!(sc1["evidence"]["passed"], true);
+        assert_eq!(sc1["evidence"]["tail"], "1 passed");
+        assert_eq!(sc1["evidence"]["exitCode"], 0);
+        assert_eq!(sc1["redEvidence"]["passed"], false);
+        assert_eq!(v["lockedFiles"][0], "tests/a.test.ts");
+        assert_eq!(v["tddWarnings"][0], "SC2: check already passes");
+        // A legacy criterion keeps its old wire shape: no new keys appear.
+        let sc2 = &v["successCriteria"][1];
+        assert_key_absent(sc2, "kind");
+        assert_key_absent(sc2, "evidence");
+        assert_key_absent(sc2, "verified");
     }
 
     // ── DiagnosticsReport + ReleaseCheck ───────────────────────────────────────

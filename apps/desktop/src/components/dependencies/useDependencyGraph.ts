@@ -8,6 +8,7 @@ import { derivePhaseProgressFromPlan } from './phaseProgress';
 import type { IssueNodeData } from './IssueNode';
 import { deriveIssueDisplay } from '../../utils/workDisplay';
 import { tikiPathFor } from '../../utils/tikiPath';
+import type { PlanCriterionLike } from '../../utils/criteriaVerification';
 
 type IssueNodeType = Node<IssueNodeData, 'issue'>;
 
@@ -26,7 +27,7 @@ interface FetchedIssue {
   /** Retained from the plan for #257's success-criteria panel. #256 keeps these
    *  in hand (the get_plan call already returns them) so #257 is pure UI; phase
    *  progress itself does not consume them. */
-  successCriteria?: { id: string; description: string; category?: string }[];
+  successCriteria?: PlanCriterionLike[];
   coverageMatrix?: Record<string, number[]>;
 }
 
@@ -35,7 +36,7 @@ interface FetchedIssue {
  *  /IssueDetail.tsx's TikiPlan interface — desktop keeps local type mirrors). */
 interface PlanShape {
   phases?: { number: number; status: string }[];
-  successCriteria?: { id: string; description: string; category?: string }[];
+  successCriteria?: PlanCriterionLike[];
   coverageMatrix?: Record<string, number[]>;
 }
 
@@ -273,7 +274,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
         planByIssue: {} as Record<
           number,
           {
-            successCriteria?: { id: string; description: string; category?: string }[];
+            successCriteria?: PlanCriterionLike[];
             coverageMatrix?: Record<string, number[]>;
             phases?: { number: number; status: string }[];
           }
@@ -289,7 +290,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     const planByIssue: Record<
       number,
       {
-        successCriteria?: { id: string; description: string; category?: string }[];
+        successCriteria?: PlanCriterionLike[];
         coverageMatrix?: Record<string, number[]>;
         phases?: { number: number; status: string }[];
       }

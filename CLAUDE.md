@@ -44,9 +44,9 @@ All state lives in `.tiki/` directory:
 - `.tiki/state.json` - Central state file: `activeWork` (keyed by ID: `issue:42`, `release:v1.2`) + `history`. **Not tracked in git** since #307 (`.gitignore`; same for `journal.ndjson`): tracked, checkouts/merges rolled it back. The desktop doctor warns if it is tracked again.
 - `.tiki/journal.ndjson` - Intent log: one line per `state.mjs step` call, plus `invoked` lines from the `UserPromptSubmit` hook; read by the reconciler and the drop detector
 - `.tiki/insights/findings.ndjson` - `dropped-step` / `step-rejected` findings (#306); shown by `/tiki:version` via `state.mjs findings`
-- `.tiki/plans/issue-N.json` - Phase definitions per issue; created by `plan.mjs write`, archived to `plans/archive/` by `state.mjs ship-finalize` / `plan.mjs archive` (#308)
+- `.tiki/plans/issue-N.json` - Phase definitions, success criteria with checks and evidence, `lockedFiles`; created by `plan.mjs write`, archived to `plans/archive/` by `state.mjs ship-finalize` / `plan.mjs archive` (#308)
 - `.tiki/releases/v1.1.json` - Release groupings; created/archived by `state.mjs release create|archive` (or archived by the reconciler once every child is completed and the tag exists, #312); shipped defs live in `releases/archive/` ("location is truth")
-- `.tiki/config.json` - Test, auto-heal and parallel-execution settings
+- `.tiki/config.json` - Test, auto-heal, verification (`workflow.verification.tdd`) and parallel-execution settings
 - `.tiki/research/*.md` - Domain knowledge
 - `.tiki/hooks/hooks.json` + scripts - Lifecycle hooks (see below)
 - (`.tiki/commands/` is a reserved path constant in `@tiki/shared`; custom commands have no runtime support yet)
@@ -87,9 +87,10 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 ### Framework Scripts (`packages/framework/scripts/`, Node built-ins only)
 
 - `state.mjs` - state.json shim: `step` (the one call commands use per step boundary: journal + transition + plan fields, prints `TIKI-STATE:`), `ship-finalize` (the whole SHIP teardown in one call, run before the ship commit, #307), `release create|archive` (#312), `transition`, `get`, `remove`, `append-history`, `journal`, `parallel`, `heal-attempt`, `enrich`, `release-wave`, `findings`
-- `plan.mjs` - plan files: `write` (create, schema-validated), `archive`, field updates `phase`, `verify-criteria`, `audited`; resolves the main repo `.tiki` from a worktree
+- `plan.mjs` - plan files: `write` (create, schema-validated), `archive`, field updates `phase`, `verify-criteria [--run]`, `audited`; success-criteria checks `audit-check`, `red-check`, `verify-manual`, `unlock`, `ship-check` (#314); resolves the main repo `.tiki` from a worktree
 - `reconcile-state.mjs` - derives state from artifacts; runs automatically on `Stop`/`SubagentStop` hooks (`--print` for a dry snapshot); on `Stop` it first runs dropped-step detection (`--detect-drops` → `detect-drops.mjs`)
 - `prompt-hook.mjs` - `UserPromptSubmit` hook: journals every `/tiki:<cmd> <N>` invocation (silent, always exit 0)
+- `lock-hook.mjs` - `PreToolUse` hook (`Edit|Write|MultiEdit|NotebookEdit`): blocks edits to a plan's `lockedFiles` while the issue is executing at EXECUTE (exit 2; fails open)
 - `detect-drops.mjs` - writes a `dropped-step` finding for each invocation that ended its turn without its `step` call
 - `run-hook.mjs` - lifecycle hook runner
 - `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
@@ -158,6 +159,10 @@ pnpm tauri:dev
 
 WSL is an alternative durable fix (bypasses the Windows reparse-point check entirely) if you don't want every install to require elevation.
 
+## Verification: evidence, not reports (#314)
+
+A success criterion is `kind: "auto"` with `check: {command, expect}`, or `kind: "manual"` (no `kind` = legacy, treated as manual). `verified: true` is written only by `plan.mjs` from stored evidence: `verify-criteria --run` runs the checks (exit 0 AND `expect` matched), `verify-manual --by` records a human confirmation. Phase completion verifies nothing. TDD is a mechanism: phase 1 is the `testFirst` phase, `plan.mjs red-check` must see each check fail before implementation (`.tiki/config.json` `workflow.verification.tdd`: `required` = error, `preferred` = warning (default), `off` = skip), and the test-first files are then locked by `lock-hook.mjs`. AUDIT rejects an `auto` criterion without a check; `ship-check` and `state.mjs ship-finalize` refuse without passing evidence newer than the red run. Checks run plan-authored shell commands: see the security note in [docs/DESIGN.md](docs/DESIGN.md).
+
 ## Lifecycle Hooks
 
 The `.tiki/hooks/` lifecycle hook system is **implemented** as a real runner: `packages/framework/scripts/run-hook.mjs` (Node built-ins only, mirrors `state.mjs` conventions). EXECUTE fires `pre-execute` / `phase-start` / `phase-complete` / `post-execute`; SHIP fires `pre-ship` / `post-ship`. The `execute.md` and `ship.md` command files ask Claude to invoke it at each point (so, like transitions, a hook fires only if that line is run). `pre-*` hooks BLOCK on non-zero exit (pause the pipeline); `post-*` / `phase-*` hooks WARN only. Registry lives at `.tiki/hooks/hooks.json` (all sample hooks ship **disabled**). See [docs/HOOKS.md](docs/HOOKS.md) for the full contract.
@@ -167,7 +172,7 @@ The `.tiki/hooks/` lifecycle hook system is **implemented** as a real runner: `p
 - [docs/DESIGN.md](docs/DESIGN.md) - Current architecture, verified against code 2026-12-15 (writers, transition table, reconciler, desktop data flow)
 - [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md) - December 2026 review: why state still drifts, full GitHub issue audit, fix plan
 - [docs/ARCHITECTURE-REVIEW-2026-06.md](docs/ARCHITECTURE-REVIEW-2026-06.md) - June 2026 diagnosis ("reported, not derived") and the epics it produced
-- [docs/SELF-IMPROVEMENT.md](docs/SELF-IMPROVEMENT.md) - Proposal: independent verifier + coach loops, executable success criteria, test-first evidence
+- [docs/SELF-IMPROVEMENT.md](docs/SELF-IMPROVEMENT.md) - Independent verifier + coach loops; Loop A slices 2-5 (executable criteria, red check, test lock, SHIP gate) built in #314, the rest is a proposal
 - [docs/HOOKS.md](docs/HOOKS.md) - Lifecycle hook system (registry, env vars, block-vs-warn policy)
 - [docs/ENHANCEMENT-IDEAS.md](docs/ENHANCEMENT-IDEAS.md) - Backlog of small/medium enhancements (E1–E68)
 - [docs/archive/](docs/archive/) - Superseded Feb 2026 design/planning docs

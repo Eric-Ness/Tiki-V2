@@ -15,6 +15,7 @@ Execute the phases of a planned issue. Each phase runs with focused context, pro
   <step>**Retrieve relevant research** from `.tiki/research/` before dispatching any sub-agent (see `<research-retrieval>` below). Research content must be included in every sub-agent prompt under a `## Research Context` heading.</step>
   <step>**CRITICAL: Update state.json with phase info BEFORE starting work** (see state-update-requirement below)</step>
   <step>**Fire the `pre-execute` lifecycle hook** before the first phase (see `<lifecycle-hooks>`). If it BLOCKS (non-zero exit), pause and stop — do not run any phase.</step>
+  <step>**Test-first (#314):** run the `testFirst` phase(s) first, then `plan.mjs red-check` BEFORE the first implementation phase (see `<test-first>`). From then on the test files are locked.</step>
   <step>For the current phase:
     1. Display phase details (title, files, verification criteria)
     2. **Fire the `phase-start` hook** (see `<lifecycle-hooks>`)
@@ -25,6 +26,7 @@ Execute the phases of a planned issue. Each phase runs with focused context, pro
     7. Update phase status and save state
     8. **Fire the `phase-complete` hook** with the phase's final status (see `<lifecycle-hooks>`)
   </step>
+  <step>**Run the checks:** after the last phase, `plan.mjs verify-criteria {number} --run` executes every `auto` check and stores the evidence (see `<state-management>`). A failing check is a verification failure.</step>
   <step>**Fire the `post-execute` hook** after all phases finish (see `<lifecycle-hooks>`), before transitioning to `shipping`.</step>
   <step>If verification passes, advance to next phase or complete</step>
   <step>If verification fails (including test failures), follow `<auto-heal>` (when enabled in `.tiki/config.json`) before offering manual recovery options</step>
@@ -76,6 +78,32 @@ node .claude/tiki/scripts/state.mjs step issue:{number} EXECUTE --outcome pause 
 
 **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command. Recording the failure is the last thing the command does on these branches.
 </state-update-requirement>
+
+<test-first>
+## Phase 0: failing checks first (#314)
+
+The plan's `auto` success criteria carry executable checks (`check: { command, expect }`). They, not the phase sub-agents, decide whether the issue is done. TDD is a mechanism here, not advice:
+
+1. **Run the test-first phase(s) first.** Phases with `"testFirst": true` (by convention phase 1, "phase 0: write failing checks") write only the tests the checks run. Execute them like any phase.
+2. **Prove the checks fail**, before the first implementation phase:
+
+   ```bash
+   node .claude/tiki/scripts/plan.mjs red-check {number}
+   ```
+
+   **Stop rule:** if this exits non-zero, STOP. Do not start an implementation phase. A check that already passes cannot prove the change (`tdd: required`), or the plan has an `auto` criterion without a check. Record the pause, show the output to the user, and ask them to fix the check or the plan:
+
+   ```bash
+   node .claude/tiki/scripts/state.mjs step issue:{number} EXECUTE --outcome pause --reason "red-check failed"
+   ```
+
+   **Stop rule:** if this exits non-zero or prints `TIKI-STATE: REJECTED`, STOP. Show the output to the user and do not continue this command.
+
+   red-check stores each run as the criterion's `redEvidence` (exit code, output hash, tail, time, commit). Under the default `tdd: preferred` a check that already passes is only a warning (exit 0, recorded in the plan's `tddWarnings`): mention it to the user and continue. `tdd: off` (in `.tiki/config.json` `workflow.verification`) skips it.
+3. **The tests are now locked.** red-check copies the test-first phases' `files` into the plan's `lockedFiles`. While the issue is `executing` at EXECUTE, a `PreToolUse` hook (`lock-hook.mjs`) blocks Edit/Write to them. **Never edit a locked test to make it pass**, and never work around the block (no Bash `sed`/redirects on a locked file). Change the implementation. If the test itself is wrong, stop and ask the user. Only the user may unlock it, with `node .claude/tiki/scripts/plan.mjs unlock {number} --file <path> --reason "..."`, which is recorded on the plan.
+
+A plan with no `testFirst` phase (a legacy plan, or one with only manual criteria) still runs red-check before the first phase when it has `auto` criteria; it simply locks nothing.
+</test-first>
 
 <lifecycle-hooks>
 ## Lifecycle Hooks (`.tiki/hooks/`)
@@ -317,9 +345,16 @@ Task tool parameters:
     ## Verification Criteria
     {verification list}
 
+    ## Locked files (read-only)
+    {plan.lockedFiles — omit this section when empty}
+    These tests are the answer key for this issue. Do not edit them, and do not
+    work around the lock. If one looks wrong, stop and report it instead.
+
     ## Instructions
     1. Execute the phase as described
-    2. Verify your work against the criteria
+    2. Run the phase's verification. Your report does not mark any success
+       criterion verified: `plan.mjs verify-criteria --run` runs the checks
+       independently after the last phase.
     3. Return a summary in this format:
        - Files created/modified
        - Key changes made
@@ -390,7 +425,7 @@ node .claude/tiki/scripts/plan.mjs phase {number} --number {N} --status failed -
 
 For parallel groups, track the in-flight group via the `state.mjs parallel` shim — see `<parallel-execution>`.
 
-**After each phase completes, recompute `successCriteria` verification** by running the `plan.mjs verify-criteria` shim on the same plan file:
+**After each phase completes, recompute `successCriteria` verification** from stored evidence (cheap, runs nothing):
 
 ```bash
 node .claude/tiki/scripts/plan.mjs verify-criteria {number}
@@ -398,7 +433,15 @@ node .claude/tiki/scripts/plan.mjs verify-criteria {number}
 
 **Stop rule:** if this exits non-zero, STOP. Show the output to the user and do not continue this command.
 
-This applies the "all covering phases complete" rule (for each criterion, every phase in `coverageMatrix[criterion.id]` must be `status: "completed"`) — the same rule `deriveCriteriaVerification` implements in `@tiki/shared`. The desktop checklist derives the live state from phase completion; running the shim persists it so the plan file stays authoritative once EXECUTE finishes. It is a safe recompute, so re-running it after every phase is correct.
+**After the LAST phase completes, run the checks** (#314). This is the independent verifier: it executes every `auto` criterion's check from the repository root and stores the evidence (exit code, expect matched, output hash, tail, time, commit). It sets `verified: true` ONLY when that evidence passes and is newer than the red run. Phase completion verifies nothing.
+
+```bash
+node .claude/tiki/scripts/plan.mjs verify-criteria {number} --run
+```
+
+**Stop rule:** if this exits non-zero, a check failed (its output tail is on stderr): treat it exactly like a failed phase verification. Follow `<auto-heal>` when enabled (re-run this command after each fix), otherwise record the failure with the `verification-failed` error branch and stop. Do not move to SHIP.
+
+`--only SC1,SC3` re-runs a subset. Manual criteria are not touched here; SHIP asks the user to confirm them.
 </state-management>
 
 <errors>
@@ -595,7 +638,7 @@ These are guidance, not prescriptions — judge each error on its merits.
 
 - **build-error** — Read the offending file at the reported line. If the failure references a missing import/export, fix the import path. If a function signature mismatch, align the call site or the declaration based on which is canonical (prefer matching the type definition). For Rust, common fixes are missing `use` statements, missing `#[serde(default)]` on optional fields, or trait bound issues — try the smallest mechanical fix first.
 - **type-error** — Re-read the type definitions involved. For TS discriminated-union narrowing, prefer extracting fields via direct ternary (per project memory: `const x = work.type === "issue" ? work.issue.number : undefined;`) rather than intermediate booleans. Add explicit type assertions only as a last resort.
-- **test-failure** — Read the failing test, then re-read the implementation. Decide whether the test's expectation or the implementation is correct. Fix the side that diverges from the phase's stated goal. If the failing assertion is unrelated to this phase's changes, flag as `other` and bail to manual recovery.
+- **test-failure** — Read the failing test, then re-read the implementation, and fix the implementation. **Never edit a locked test to make it pass** (`lockedFiles` in the plan; the `PreToolUse` lock hook blocks it anyway), and never weaken a success criterion's `check` or `expect`. If you believe a locked test or a check is wrong, stop: that is manual recovery, and only the user may unlock it. For a test that is not locked and was written in this issue, fix the side that diverges from the phase's stated goal. If the failing assertion is unrelated to this phase's changes, flag as `other` and bail to manual recovery.
 - **lint-error** — Apply the lint rule's suggested fix. For ESLint, prefer auto-fixable rules (`pnpm lint --fix` if available); for clippy, apply the suggested replacement.
 - **other** — Do not attempt auto-heal. Fall through to manual recovery and let the user decide.
 

@@ -10,8 +10,8 @@
  * the real CLI with cwd set, assert resulting JSON + reject exit codes.
  *
  * verify-criteria is cross-checked against the canonical @tiki/shared
- * deriveCriteriaVerification for one fixture, ensuring the built-in reimpl in
- * plan.mjs stays byte-faithful to the source rule.
+ * deriveCriteriaVerification, ensuring the built-in reimpl in plan.mjs follows
+ * the same evidence rule (#314: verified only from stored evidence).
  *
  * Run with:
  *   pnpm -C packages/framework test
@@ -177,7 +177,7 @@ test("phase: rejects a missing plan file", async () => {
 // verify-criteria
 // ---------------------------------------------------------------------------
 
-test("verify-criteria: all covering phases complete → verified:true + verifiedAt", async () => {
+test("verify-criteria: completed covering phases no longer verify anything (#314)", async () => {
   const num = 50;
   const plan = planFixture(num, {
     phases: [
@@ -185,26 +185,29 @@ test("verify-criteria: all covering phases complete → verified:true + verified
       { number: 2, title: "P2", status: "completed", content: "..." },
     ],
     successCriteria: [
+      // Legacy criterion, fully covered by completed phases: the pre-#314 rule
+      // would have verified it.
       { id: "SC1", category: "functional", description: "a" },
-      { id: "SC2", category: "functional", description: "b" },
+      // Auto criterion, fully covered, no evidence.
+      { id: "SC2", category: "functional", description: "b", kind: "auto", check: { command: "true", expect: "x" } },
+      // A stale verified:true with no evidence behind it is cleared.
+      { id: "SC3", description: "c", verified: true, verifiedAt: "2026-06-01T00:00:00.000Z" },
     ],
-    coverageMatrix: { SC1: [1], SC2: [1, 2] },
+    coverageMatrix: { SC1: [1], SC2: [1, 2], SC3: [2] },
   });
   const repo = await seededPlanRepo("tiki-plan-verify-all", num, plan);
 
   const r = runPlanIn(repo, ["verify-criteria", String(num)]);
   assert.equal(r.status, 0, `verify-criteria failed: ${r.stderr}`);
-  const out = JSON.parse(r.stdout);
-  assert.deepEqual(out.verified, ["SC1", "SC2"]);
+  assert.deepEqual(JSON.parse(r.stdout).verified, []);
 
   const written = await readPlanJson(repo, num);
   for (const c of written.successCriteria) {
-    assert.equal(c.verified, true);
-    assert.match(c.verifiedAt, /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(c.verified, false, `${c.id} must not be verified without evidence`);
+    assert.equal("verifiedAt" in c, false);
   }
 
-  // Cross-check against the canonical @tiki/shared rule: same verified-set and
-  // the verifiedAt presence/absence must agree field-for-field.
+  // Cross-check against the canonical @tiki/shared rule.
   const derived = deriveCriteriaVerification(plan);
   assert.deepEqual(
     written.successCriteria.map((c) => ({ id: c.id, verified: c.verified, hasAt: "verifiedAt" in c })),
@@ -213,38 +216,60 @@ test("verify-criteria: all covering phases complete → verified:true + verified
   );
 });
 
-test("verify-criteria: partial completion → verified:false, no verifiedAt; preserves existing timestamp on re-verify", async () => {
+test("verify-criteria: stored evidence decides; verifiedAt is the evidence time (#314)", async () => {
   const num = 51;
   const plan = planFixture(num, {
     phases: [
-      { number: 1, title: "P1", status: "completed", content: "..." },
+      { number: 1, title: "P1", status: "pending", content: "..." },
       { number: 2, title: "P2", status: "pending", content: "..." },
     ],
     successCriteria: [
-      // SC1 fully covered+complete and already verified — verifiedAt preserved.
-      { id: "SC1", description: "a", verified: true, verifiedAt: "2026-06-01T00:00:00.000Z" },
-      // SC2 covered by an incomplete phase — must become verified:false, no At.
-      { id: "SC2", description: "b" },
-      // SC3 has no coverage entry — stays unverified.
-      { id: "SC3", description: "c" },
+      // Manual mark on a legacy criterion: verified even with pending phases.
+      { id: "SC1", description: "a", evidence: { method: "manual", passed: true, ts: "2026-06-01T00:00:00.000Z", by: "user" } },
+      // Passing check evidence newer than the red run.
+      {
+        id: "SC2", description: "b", kind: "auto", check: { command: "pnpm t", expect: "ok" },
+        redEvidence: { method: "check", passed: false, ts: "2026-06-01T00:00:00.000Z", command: "pnpm t" },
+        evidence: { method: "check", passed: true, ts: "2026-06-02T00:00:00.000Z", command: "pnpm t" },
+      },
+      // Passing evidence OLDER than the red run does not count.
+      {
+        id: "SC3", description: "c", kind: "auto", check: { command: "pnpm t", expect: "ok" },
+        redEvidence: { method: "check", passed: false, ts: "2026-06-03T00:00:00.000Z", command: "pnpm t" },
+        evidence: { method: "check", passed: true, ts: "2026-06-02T00:00:00.000Z", command: "pnpm t" },
+      },
+      // Evidence recorded for a different command does not count.
+      {
+        id: "SC4", description: "d", kind: "auto", check: { command: "pnpm t2", expect: "ok" },
+        evidence: { method: "check", passed: true, ts: "2026-06-02T00:00:00.000Z", command: "pnpm t" },
+      },
+      // A manual mark cannot prove an auto criterion.
+      {
+        id: "SC5", description: "e", kind: "auto", check: { command: "pnpm t", expect: "ok" },
+        evidence: { method: "manual", passed: true, ts: "2026-06-02T00:00:00.000Z", by: "user" },
+      },
     ],
-    coverageMatrix: { SC1: [1], SC2: [1, 2] },
+    coverageMatrix: { SC1: [1], SC2: [1], SC3: [1], SC4: [1], SC5: [2] },
   });
-  const repo = await seededPlanRepo("tiki-plan-verify-partial", num, plan);
+  const repo = await seededPlanRepo("tiki-plan-verify-evidence", num, plan);
 
   const r = runPlanIn(repo, ["verify-criteria", String(num)]);
   assert.equal(r.status, 0, `verify-criteria failed: ${r.stderr}`);
-  const out = JSON.parse(r.stdout);
-  assert.deepEqual(out.verified, ["SC1"]);
+  assert.deepEqual(JSON.parse(r.stdout).verified, ["SC1", "SC2"]);
 
   const written = await readPlanJson(repo, num);
   const byId = Object.fromEntries(written.successCriteria.map((c) => [c.id, c]));
-  assert.equal(byId.SC1.verified, true);
-  assert.equal(byId.SC1.verifiedAt, "2026-06-01T00:00:00.000Z", "existing verifiedAt preserved");
-  assert.equal(byId.SC2.verified, false);
-  assert.equal("verifiedAt" in byId.SC2, false, "unverified criterion drops verifiedAt");
-  assert.equal(byId.SC3.verified, false);
-  assert.equal("verifiedAt" in byId.SC3, false);
+  assert.equal(byId.SC1.verifiedAt, "2026-06-01T00:00:00.000Z");
+  assert.equal(byId.SC2.verifiedAt, "2026-06-02T00:00:00.000Z");
+  for (const id of ["SC3", "SC4", "SC5"]) {
+    assert.equal(byId[id].verified, false, id);
+    assert.equal("verifiedAt" in byId[id], false, id);
+  }
+  assert.deepEqual(
+    written.successCriteria.map((c) => c.verified),
+    deriveCriteriaVerification(plan).map((c) => c.verified),
+    "plan.mjs and @tiki/shared agree"
+  );
 });
 
 test("verify-criteria: rejects a missing plan file", async () => {

@@ -180,6 +180,13 @@ test("named failure branches have literal step calls (EXECUTE fail/pause, SHIP p
     // #307: SHIP closes with the one ship-finalize call (it journals SHIP ok).
     ["ship.md", /state\.mjs ship-finalize issue:\{number\}/],
     ["audit.md", /step issue:\{number\} AUDIT --outcome ok\b/],
+    // #314: the criteria audit, the red check and the SHIP gate are scripts.
+    ["audit.md", /plan\.mjs audit-check \{number\}/],
+    ["execute.md", /plan\.mjs red-check \{number\}/],
+    ["execute.md", /step issue:\{number\} EXECUTE --outcome pause --reason "red-check failed"/],
+    ["execute.md", /plan\.mjs verify-criteria \{number\} --run/],
+    ["ship.md", /plan\.mjs ship-check \{number\}/],
+    ["ship.md", /step issue:\{number\} SHIP --outcome pause --reason "ship gate: criteria lack passing evidence"/],
     ["release.md", /step release:\{version\} EXECUTE --outcome pause\b/],
   ];
   const failures = need.filter(([f, re]) => !re.test(read(f))).map(([f, re]) => `${f}: ${re.source}`);

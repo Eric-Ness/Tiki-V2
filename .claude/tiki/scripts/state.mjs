@@ -18,7 +18,8 @@
  *     line + transition (+ plan `audited` on AUDIT ok) under one lock. Prints
  *     a `TIKI-STATE: ...` line. An illegal move writes a `rejected` journal
  *     line and a `step-rejected` finding, prints `TIKI-STATE: REJECTED ...`
- *     with a STOP instruction, and exits 1.
+ *     with a STOP instruction, and exits 1. AUDIT ok is also rejected when an
+ *     `auto` success criterion has no usable check (#314).
  *
  *     A child of an unfinished release (one that lists the issue) gets
  *     parentRelease even when --parent-release was not passed (#308).
@@ -28,6 +29,9 @@
  *     then remove the entry (or mark a release child completed), then archive
  *     the plan, then a SHIP `ok` journal line. ship.md runs it BEFORE
  *     `git commit` so the ship commit contains the teardown. Idempotent.
+ *     Refuses (TIKI-STATE: REJECTED, exit 1, nothing written) unless every
+ *     `auto` success criterion has passing check evidence newer than its red
+ *     evidence (the #314 SHIP gate; see shipGateProblems).
  *
  *   release create <version> (--issues "41,42" | --issues-json <file|->) [--name "..."]
  *   release archive <version> [--completed-at ISO]
@@ -1910,6 +1914,12 @@ function markPlanAudited(tikiPath, number) {
   } catch (e) {
     return { error: `cannot mark AUDIT ok: plan ${planFile} is missing or not valid JSON (${e.code || e.message})` };
   }
+  // #314: an auto criterion without a usable check fails AUDIT here, in the
+  // script, so a model that skips the prose check still cannot mark it audited.
+  const { errors } = auditCriteriaProblems(plan);
+  if (errors.length > 0) {
+    return { error: `cannot mark AUDIT ok: success criteria fail the audit: ${errors.join("; ")}`, audit: true };
+  }
   return {
     commit() {
       plan.audited = true;
@@ -2086,7 +2096,16 @@ function handleStep(args) {
     let planCommit = null;
     if (step === "AUDIT" && outcome === "ok" && isIssue) {
       const res = markPlanAudited(tikiPath, number);
-      if (res.error) rejectStep(tikiPath, ctx, res.error, "Run /tiki:plan first, then re-run the audit.");
+      if (res.error) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          res.error,
+          res.audit
+            ? "Record the AUDIT verdict as FAIL: give every auto criterion a check { command, expect } (or make it kind \"manual\"), rewrite the plan with plan.mjs write, then re-run the audit."
+            : "Run /tiki:plan first, then re-run the audit."
+        );
+      }
       planCommit = res.commit;
     }
 
@@ -2154,6 +2173,172 @@ function handleStep(args) {
   else withStateLock(tikiPath, apply);
 
   stepLine(report.line);
+}
+
+// ---------------------------------------------------------------------------
+// Executable success criteria (#314).
+//
+// A success criterion has `kind: "auto" | "manual"`. An auto criterion carries
+// `check: { command, expect }`: the command runs in a shell, it passes when it
+// exits 0 AND its combined output matches `expect` (a `/regex/flags` literal,
+// or else a plain substring). A criterion without `kind` predates #314 and is
+// treated as a legacy manual criterion.
+//
+// These pure rules live here (not in plan.mjs) because both shims enforce
+// them: `step ... AUDIT --outcome ok` refuses a plan that fails the audit
+// rule, and `ship-finalize` refuses an issue that fails the ship gate.
+// plan.mjs imports them for `audit-check`, `ship-check` and `audited`.
+// ---------------------------------------------------------------------------
+
+const VALID_CRITERION_KIND = ["auto", "manual"];
+const VALID_TDD_MODE = ["required", "preferred", "off"];
+const VERIFICATION_DEFAULTS = { tdd: "preferred", checkTimeoutSeconds: 120, maxOutputBytes: 16 * 1024 * 1024 };
+
+/** "auto" | "manual" | "legacy" (no kind: pre-#314 criterion, treated as manual). */
+function criterionKind(c) {
+  if (c && c.kind === "auto") return "auto";
+  if (c && c.kind === "manual") return "manual";
+  return "legacy";
+}
+
+/**
+ * Parse a check's `expect`. `/body/flags` is a regex; anything else is a plain
+ * substring. Returns { test(output) } or { error }.
+ */
+function parseExpect(expect) {
+  if (typeof expect !== "string" || expect.length === 0) {
+    return { error: "expect must be a non-empty string" };
+  }
+  const m = /^\/([\s\S]+)\/([dgimsuy]*)$/.exec(expect);
+  if (m) {
+    try {
+      const re = new RegExp(m[1], m[2].replace(/g/g, ""));
+      return { kind: "regex", test: (out) => re.test(out) };
+    } catch (e) {
+      return { error: `expect is not a valid regex: ${e.message}` };
+    }
+  }
+  return { kind: "substring", test: (out) => out.includes(expect) };
+}
+
+/**
+ * The audit rule for criteria. Errors block AUDIT: an auto criterion without a
+ * usable check, an unknown kind, an `expect` regex that does not compile.
+ * Warnings do not: a legacy criterion without `kind`.
+ */
+function auditCriteriaProblems(plan) {
+  const errors = [];
+  const warnings = [];
+  for (const c of (plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [])) {
+    const id = c && c.id ? c.id : "?";
+    if (c && c.kind !== undefined && !VALID_CRITERION_KIND.includes(c.kind)) {
+      errors.push(`${id}: kind must be one of ${VALID_CRITERION_KIND.join(", ")} (got ${JSON.stringify(c.kind)})`);
+      continue;
+    }
+    const kind = criterionKind(c);
+    if (kind === "legacy") {
+      warnings.push(`${id}: no kind; treated as a legacy manual criterion (add kind "auto" with a check, or kind "manual")`);
+      continue;
+    }
+    if (kind !== "auto") continue;
+    const check = c.check;
+    if (!check || typeof check !== "object") {
+      errors.push(`${id}: auto criterion has no check (needs check.command and check.expect)`);
+      continue;
+    }
+    if (typeof check.command !== "string" || check.command.trim() === "") {
+      errors.push(`${id}: auto criterion check has no command`);
+    }
+    const parsed = parseExpect(check.expect);
+    if (parsed.error) errors.push(`${id}: auto criterion check ${parsed.error}`);
+  }
+  return { errors, warnings };
+}
+
+/** Read workflow.verification from .tiki/config.json, with defaults. Never throws. */
+function readVerificationConfig(tikiPath) {
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(path.join(tikiPath, "config.json"), "utf-8"))?.workflow?.verification ?? {};
+  } catch {
+    cfg = {};
+  }
+  const tdd = VALID_TDD_MODE.includes(cfg.tdd) ? cfg.tdd : VERIFICATION_DEFAULTS.tdd;
+  const timeout = Number.isInteger(cfg.checkTimeoutSeconds) && cfg.checkTimeoutSeconds >= 1
+    ? cfg.checkTimeoutSeconds
+    : VERIFICATION_DEFAULTS.checkTimeoutSeconds;
+  const maxOutputBytes = Number.isInteger(cfg.maxOutputBytes) && cfg.maxOutputBytes >= 1024
+    ? cfg.maxOutputBytes
+    : VERIFICATION_DEFAULTS.maxOutputBytes;
+  const shell = typeof cfg.shell === "string" && cfg.shell.trim() !== "" ? cfg.shell : undefined;
+  return { tdd, checkTimeoutSeconds: timeout, maxOutputBytes, shell };
+}
+
+/**
+ * Does this criterion's stored evidence prove it? Auto: a passing `check` run
+ * of the CURRENT command, newer than any red evidence. Manual and legacy: an
+ * explicit manual mark. This is the only rule that may set `verified: true`.
+ */
+function evidenceProves(c) {
+  const ev = c && c.evidence;
+  if (!ev || ev.passed !== true) return false;
+  if (criterionKind(c) === "auto") {
+    if (ev.method !== "check") return false;
+    if (c.check && typeof ev.command === "string" && ev.command !== c.check.command) return false;
+    const red = c.redEvidence;
+    if (red && !(Date.parse(ev.ts) > Date.parse(red.ts))) return false;
+    return true;
+  }
+  return ev.method === "manual";
+}
+
+/**
+ * The SHIP gate. Every auto criterion needs passing check evidence for its
+ * current command that is newer than its red evidence. Under `tdd: required`
+ * every auto criterion also needs failing red evidence. Returns problems
+ * (empty = may ship) and warnings (manual criteria nobody confirmed).
+ */
+function shipGateProblems(plan, { tdd = VERIFICATION_DEFAULTS.tdd } = {}) {
+  const problems = [];
+  const warnings = [];
+  for (const c of (plan && Array.isArray(plan.successCriteria) ? plan.successCriteria : [])) {
+    const id = c && c.id ? c.id : "?";
+    const kind = criterionKind(c);
+    if (kind !== "auto") {
+      if (!evidenceProves(c)) warnings.push(`${id}: ${kind} criterion not confirmed (plan.mjs verify-manual)`);
+      continue;
+    }
+    const ev = c.evidence;
+    const red = c.redEvidence;
+    if (!c.check || typeof c.check.command !== "string") {
+      problems.push(`${id}: auto criterion has no check`);
+    } else if (!ev || ev.method !== "check") {
+      problems.push(`${id}: no check evidence (run plan.mjs verify-criteria <issue> --run)`);
+    } else if (ev.passed !== true) {
+      problems.push(`${id}: last check run failed (exit ${ev.exitCode ?? "?"}, expect ${ev.matched ? "matched" : "not matched"})`);
+    } else if (typeof ev.command === "string" && ev.command !== c.check.command) {
+      problems.push(`${id}: evidence was recorded for a different command than the current check`);
+    } else if (red && !(Date.parse(ev.ts) > Date.parse(red.ts))) {
+      problems.push(`${id}: passing evidence (${ev.ts}) is not newer than the red evidence (${red.ts})`);
+    }
+    if (tdd === "required" && (!red || red.passed !== false)) {
+      problems.push(`${id}: tdd is required but there is no failing red evidence (plan.mjs red-check)`);
+    }
+  }
+  return { problems, warnings };
+}
+
+/** Read the plan for an issue from plans/ or plans/archive/; undefined when absent or unreadable. */
+function readPlanAnywhere(tikiPath, number) {
+  const { active, archived } = planPaths(tikiPath, number);
+  for (const file of [active, archived]) {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf-8"));
+    } catch {
+      /* try the next location */
+    }
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -2254,6 +2439,22 @@ function handleShipFinalize(args) {
     const entry = state.activeWork[workId];
     if (entry && entry.type !== "issue") {
       die(1, `ship-finalize: ${workId} is a ${entry.type} entry`);
+    }
+
+    // SHIP gate (#314): every auto criterion needs passing check evidence
+    // newer than its red evidence. Checked before anything is written.
+    const gatePlan = readPlanAnywhere(tikiPath, number);
+    if (gatePlan) {
+      const { tdd } = readVerificationConfig(tikiPath);
+      const { problems } = shipGateProblems(gatePlan, { tdd });
+      if (problems.length > 0) {
+        rejectStep(
+          tikiPath,
+          ctx,
+          `ship gate: ${problems.join("; ")}`,
+          `Run \`node .claude/tiki/scripts/plan.mjs verify-criteria ${number} --run\` until every auto criterion passes, then finalize again.`
+        );
+      }
     }
 
     if (entry && entry.status !== "completed") {
@@ -2677,6 +2878,17 @@ export {
   findingsPath,
   NON_STEP_EVENTS,
   archivePlanFile,
+  readPlanAnywhere,
+  // Executable success criteria (#314), shared with plan.mjs.
+  VALID_CRITERION_KIND,
+  VALID_TDD_MODE,
+  VERIFICATION_DEFAULTS,
+  criterionKind,
+  parseExpect,
+  auditCriteriaProblems,
+  readVerificationConfig,
+  evidenceProves,
+  shipGateProblems,
   archiveReleaseDef,
   findReleaseDefFile,
   detectParentRelease,

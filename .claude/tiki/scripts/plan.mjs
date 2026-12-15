@@ -23,14 +23,28 @@
  *   node plan.mjs phase <issue> --number N --status S
  *        [--summary "..."] [--completed-at ISO] [--started-at ISO] [--error "..."]
  *        [--tiki-path <path>] [--dry-run]
- *   node plan.mjs verify-criteria <issue> [--tiki-path <path>] [--dry-run]
+ *   node plan.mjs verify-criteria <issue> [--run] [--only SC1,SC2] [--cwd <dir>] [--tiki-path <path>] [--dry-run]
  *   node plan.mjs audited <issue> [--tiki-path <path>] [--dry-run]
+ *   node plan.mjs audit-check <issue> [--tiki-path <path>]
+ *   node plan.mjs red-check <issue> [--cwd <dir>] [--tiki-path <path>] [--dry-run]
+ *   node plan.mjs verify-manual <issue> <SC> --by <who> [--note "..."] [--tiki-path <path>]
+ *   node plan.mjs unlock <issue> --file <path> --reason "..." [--tiki-path <path>]
+ *   node plan.mjs ship-check <issue> [--tiki-path <path>]
  *   node plan.mjs validate <issue> [--tiki-path <path>]
  *
  * Every write is checked against plan.schema.json first (#311). A write that
  * would ADD a schema error is refused (exit 1) and the file is left alone.
  * Errors the plan already had (legacy plans predate the schema) do not block
  * the write; `validate` lists them.
+ *
+ * Executable success criteria (#314): an `auto` criterion carries
+ * check { command, expect }. red-check runs every check BEFORE implementation
+ * and stores failing redEvidence; verify-criteria --run stores passing
+ * evidence; `verified` is set ONLY from stored evidence (never from phase
+ * completion). audit-check / audited refuse an auto criterion without a check;
+ * ship-check (and state.mjs ship-finalize) refuse to ship without passing
+ * evidence newer than the red evidence. Checks run plan-authored shell
+ * commands; see runCheck.
  *
  * Exit codes: 0 success · 1 bad args / missing plan / bad enum · 2 I/O error.
  */
@@ -44,7 +58,16 @@ import {
   tmpPathFor,
   renameWithRetry,
   archivePlanFile,
+  readPlanAnywhere,
+  criterionKind,
+  parseExpect,
+  auditCriteriaProblems,
+  readVerificationConfig,
+  evidenceProves,
+  shipGateProblems,
 } from "./state.mjs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const VALID_PHASE_STATUS_SET = new Set(VALID_PHASE_STATUS);
 
@@ -199,6 +222,28 @@ export const PLAN_SCHEMA = {
     "notes": {
       "type": "string",
       "description": "Additional planning notes or context"
+    },
+    "lockedFiles": {
+      "type": "array",
+      "description": "Repo-relative test files written by the test-first phase. While the issue is at EXECUTE the PreToolUse lock hook (lock-hook.mjs) blocks Edit/Write to them. Set by plan.mjs red-check; removed one at a time by plan.mjs unlock.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "unlocks": {
+      "type": "array",
+      "description": "Audit trail of locked files the user unlocked during EXECUTE (plan.mjs unlock)",
+      "items": {
+        "$ref": "#/$defs/unlockRecord"
+      }
+    },
+    "tddWarnings": {
+      "type": "array",
+      "description": "Warnings from the last plan.mjs red-check run (e.g. a check that already passed before implementation under tdd: preferred)",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "$defs": {
@@ -255,6 +300,147 @@ export const PLAN_SCHEMA = {
           "type": "string",
           "format": "date-time",
           "description": "When this criterion was verified"
+        },
+        "kind": {
+          "$ref": "#/$defs/criterionKind"
+        },
+        "check": {
+          "$ref": "#/$defs/criterionCheck"
+        },
+        "evidence": {
+          "$ref": "#/$defs/criterionEvidence"
+        },
+        "redEvidence": {
+          "$ref": "#/$defs/criterionEvidence"
+        }
+      }
+    },
+    "criterionKind": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "manual"
+      ],
+      "description": "auto = proven by running check; manual = needs a human mark (plan.mjs verify-manual). A criterion without kind predates #314 and is treated as manual."
+    },
+    "criterionCheck": {
+      "type": "object",
+      "description": "Executable check for an auto criterion. Passes when command exits 0 AND its combined stdout+stderr matches expect. Runs a plan-authored shell command.",
+      "required": [
+        "command",
+        "expect"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Shell command, run from the repository root"
+        },
+        "expect": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A /regex/flags literal, or else a plain substring, matched against the combined output"
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-check timeout (default workflow.verification.checkTimeoutSeconds, 120)"
+        }
+      }
+    },
+    "criterionEvidence": {
+      "type": "object",
+      "description": "Stored proof for a criterion: a check run (plan.mjs verify-criteria --run / red-check) or a manual mark (plan.mjs verify-manual)",
+      "required": [
+        "method",
+        "passed",
+        "ts"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "check",
+            "manual"
+          ],
+          "description": "check = a run of the criterion's check; manual = a human confirmation"
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "check: exit 0 and expect matched; manual: confirmed"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the evidence was recorded"
+        },
+        "command": {
+          "type": "string",
+          "description": "The command that ran (evidence for a different command does not count)"
+        },
+        "exitCode": {
+          "type": "integer",
+          "description": "Exit code (-1 when the process was killed or did not start)"
+        },
+        "matched": {
+          "type": "boolean",
+          "description": "Whether expect matched the combined output"
+        },
+        "timedOut": {
+          "type": "boolean",
+          "description": "True when the check hit its timeout or output cap"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock run time"
+        },
+        "outputHash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "sha256 of the combined output (ANSI codes stripped)"
+        },
+        "tail": {
+          "type": "string",
+          "description": "Last lines of the combined output (at most 2000 characters)"
+        },
+        "commit": {
+          "type": "string",
+          "description": "git HEAD when the check ran"
+        },
+        "by": {
+          "type": "string",
+          "description": "manual: who confirmed the criterion"
+        },
+        "note": {
+          "type": "string",
+          "description": "manual: what was checked"
+        }
+      }
+    },
+    "unlockRecord": {
+      "type": "object",
+      "description": "One explicit unlock of a locked test file",
+      "required": [
+        "file",
+        "reason",
+        "at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
         }
       }
     },
@@ -329,6 +515,10 @@ export const PLAN_SCHEMA = {
         "summary": {
           "type": "string",
           "description": "Summary of what was accomplished (filled after completion)"
+        },
+        "testFirst": {
+          "type": "boolean",
+          "description": "The 'phase 0' convention: this phase only writes the failing checks. Its files become lockedFiles when plan.mjs red-check passes."
         },
         "error": {
           "type": "object",
@@ -533,6 +723,11 @@ function loadPlan(tikiPath, number) {
  */
 export function applyAudited(tikiPath, number, { dryRun = false } = {}) {
   const { planFile, plan, original } = loadPlan(tikiPath, number);
+  // #314: an auto criterion without a usable check fails AUDIT.
+  const { errors } = auditCriteriaProblems(plan);
+  if (errors.length > 0) {
+    die(1, `refusing to mark issue ${number} audited: success criteria fail the audit:\n  ${errors.join("\n  ")}`);
+  }
   plan.audited = true;
   plan.auditedAt = new Date().toISOString();
   if (!dryRun) {
@@ -541,46 +736,6 @@ export function applyAudited(tikiPath, number, { dryRun = false } = {}) {
     assertPlanWritable(planFile, original, plan);
   }
   return { issue: number, audited: true, auditedAt: plan.auditedAt };
-}
-
-// ---------------------------------------------------------------------------
-// verify-criteria: faithful port of @tiki/shared deriveCriteriaVerification.
-// Pure rule: a criterion is verified iff its coverageMatrix entry is non-empty
-// AND every covering phase (by number) has status 'completed'. Preserve an
-// existing verifiedAt when already verified; strip verified/verifiedAt
-// otherwise (set verified:false). plan.mjs cannot import @tiki/shared, so the
-// rule is reimplemented with built-ins — kept byte-faithful to the source.
-// ---------------------------------------------------------------------------
-
-function deriveCriteriaVerification(plan) {
-  const criteria = plan.successCriteria ?? [];
-  const coverage = plan.coverageMatrix ?? {};
-  const now = new Date().toISOString();
-
-  const statusByNumber = new Map();
-  for (const phase of plan.phases ?? []) {
-    statusByNumber.set(phase.number, phase.status);
-  }
-
-  return criteria.map((criterion) => {
-    const coveringPhases = coverage[criterion.id] ?? [];
-    const verified =
-      coveringPhases.length > 0 &&
-      coveringPhases.every(
-        (phaseNumber) => statusByNumber.get(phaseNumber) === "completed"
-      );
-
-    if (verified) {
-      return {
-        ...criterion,
-        verified: true,
-        verifiedAt: criterion.verifiedAt ?? now,
-      };
-    }
-
-    const { verified: _verified, verifiedAt: _verifiedAt, ...rest } = criterion;
-    return { ...rest, verified: false };
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -645,28 +800,416 @@ function cmdPhase(args) {
   );
 }
 
-function cmdVerifyCriteria(args) {
-  const number = requireIssueNumber(args._[1]);
-  const tikiPath = resolveTikiPath(args["tiki-path"]);
-  const { planFile, plan, original } = loadPlan(tikiPath, number);
+// ---------------------------------------------------------------------------
+// Executable success criteria (#314): run checks, store evidence.
+//
+// The pure rules (criterionKind, parseExpect, auditCriteriaProblems,
+// evidenceProves, shipGateProblems) live in state.mjs because state.mjs
+// enforces them too (AUDIT ok, ship-finalize). This section only runs checks.
+//
+// SECURITY: a check's `command` is written by the model into the plan file and
+// runs in a shell, as-is, from the repository root. Nothing else is ever
+// interpolated into it. Each run has a timeout (check.timeoutSeconds, else
+// workflow.verification.checkTimeoutSeconds, default 120 s) and an output cap
+// (workflow.verification.maxOutputBytes, default 16 MiB); hitting either fails
+// the check.
+// ---------------------------------------------------------------------------
 
-  const derived = deriveCriteriaVerification(plan);
-  plan.successCriteria = derived;
+const TAIL_MAX_LINES = 20;
+const TAIL_MAX_CHARS = 2000;
+// CSI and OSC escape sequences (colors, cursor moves, hyperlinks).
+const ANSI_RE = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 
+function stripAnsi(text) {
+  return text.replace(ANSI_RE, "");
+}
+
+/** The last TAIL_MAX_LINES non-trailing-blank lines, capped at TAIL_MAX_CHARS. */
+export function outputTail(text) {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+  const tail = lines.slice(-TAIL_MAX_LINES).join("\n");
+  return tail.length > TAIL_MAX_CHARS ? tail.slice(-TAIL_MAX_CHARS) : tail;
+}
+
+function gitOut(args, cwd) {
+  try {
+    const r = spawnSync("git", args, { cwd, encoding: "utf-8", windowsHide: true, timeout: 10000 });
+    return r.status === 0 && typeof r.stdout === "string" && r.stdout.trim() !== "" ? r.stdout.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Where checks run: --cwd, else the git toplevel of the cwd (a worktree's own root), else the cwd. */
+function checkCwd(args) {
+  if (typeof args.cwd === "string") return path.resolve(args.cwd);
+  return gitOut(["rev-parse", "--show-toplevel"], process.cwd()) ?? process.cwd();
+}
+
+/**
+ * The shell checks run in: workflow.verification.shell when set; on Windows,
+ * Git Bash when found (Claude Code's Bash tool uses it, so plan-authored
+ * commands are bash syntax); otherwise the platform default (`/bin/sh`, cmd).
+ */
+function checkShell(config) {
+  if (config.shell) return config.shell;
+  if (process.platform === "win32") {
+    for (const candidate of [process.env.CLAUDE_CODE_GIT_BASH_PATH, "C:\\Program Files\\Git\\bin\\bash.exe"]) {
+      if (candidate && fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return true;
+}
+
+// The check runs inside a small Node supervisor (CHECK_RUNNER) so that a
+// timeout or the output cap kills the WHOLE process tree while its root is
+// still alive (taskkill /T on Windows, the process group elsewhere). A plain
+// spawnSync timeout only kills the shell and leaves e.g. a hung test runner
+// orphaned. The supervisor gets its input as JSON on stdin and prints one JSON
+// result line: { code, timedOut, capped, error, output } (output = stdout and
+// stderr interleaved in arrival order).
+const CHECK_RUNNER = `
+const { spawn, spawnSync } = require("node:child_process");
+const o = JSON.parse(require("node:fs").readFileSync(0, "utf-8"));
+let size = 0, timedOut = false, capped = false, error = null, done = false;
+const chunks = [];
+let child;
+try {
+  child = spawn(o.command, { cwd: o.cwd, shell: o.shell, windowsHide: true, env: o.env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+} catch (e) {
+  process.stdout.write(JSON.stringify({ code: -1, timedOut, capped, error: e.message, output: "" }));
+  process.exit(0);
+}
+function killTree() {
+  try {
+    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+    else process.kill(-child.pid, "SIGKILL");
+  } catch { try { child.kill("SIGKILL"); } catch {} }
+}
+const onData = (d) => {
+  size += d.length;
+  if (size > o.max) { if (!capped) { capped = true; killTree(); } return; }
+  chunks.push(d);
+};
+child.stdout.on("data", onData);
+child.stderr.on("data", onData);
+const timer = setTimeout(() => { timedOut = true; killTree(); }, o.timeoutMs);
+function finish(code) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  process.stdout.write(JSON.stringify({ code: typeof code === "number" ? code : -1, timedOut, capped, error, output: Buffer.concat(chunks).toString("utf-8") }));
+}
+child.on("error", (e) => { error = e.message; finish(-1); });
+child.on("close", (code) => finish(code));
+`;
+
+/**
+ * Run one check and return its evidence record (criterionEvidence, method
+ * "check"). Passed = exit 0 AND expect matched AND no timeout/output cap.
+ */
+export function runCheck(check, { cwd, timeoutSeconds, maxOutputBytes, shell = true, commit }) {
+  const perCheck = Number.isInteger(check.timeoutSeconds) && check.timeoutSeconds >= 1 ? check.timeoutSeconds : timeoutSeconds;
+  const started = Date.now();
+  const input = JSON.stringify({
+    command: check.command,
+    cwd,
+    shell,
+    timeoutMs: perCheck * 1000,
+    max: maxOutputBytes,
+    env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+  });
+  let result;
+  const sup = spawnSync(process.execPath, ["-e", CHECK_RUNNER], {
+    input,
+    encoding: "utf-8",
+    windowsHide: true,
+    maxBuffer: maxOutputBytes * 2 + 1024 * 1024,
+    // Safety net only: the supervisor enforces the real timeout itself.
+    timeout: perCheck * 1000 + 60000,
+  });
+  try {
+    result = JSON.parse(sup.stdout);
+  } catch {
+    result = { code: -1, timedOut: sup.error?.code === "ETIMEDOUT", capped: false, error: sup.error?.message ?? (sup.stderr || "check supervisor failed"), output: "" };
+  }
+  const timedOut = result.timedOut === true || result.capped === true;
+  const output = stripAnsi(String(result.output ?? ""));
+  const exitCode = timedOut ? -1 : typeof result.code === "number" ? result.code : -1;
+  const parsed = parseExpect(check.expect);
+  const matched = !parsed.error && parsed.test(output);
+  let note = "";
+  if (result.capped) note = `\n[tiki: check output exceeded ${maxOutputBytes} bytes; process tree killed]`;
+  else if (result.timedOut) note = `\n[tiki: check timed out after ${perCheck}s; process tree killed]`;
+  else if (result.error) note = `\n[tiki: check did not run: ${result.error}]`;
+  const evidence = {
+    method: "check",
+    passed: exitCode === 0 && matched && !timedOut,
+    ts: new Date().toISOString(),
+    command: check.command,
+    exitCode,
+    matched,
+    timedOut,
+    durationMs: Math.max(0, Date.now() - started),
+    outputHash: `sha256:${createHash("sha256").update(output).digest("hex")}`,
+    tail: outputTail(output + note),
+  };
+  if (commit) evidence.commit = commit;
+  return evidence;
+}
+
+function checkRunOptions(tikiPath, args) {
+  const config = readVerificationConfig(tikiPath);
+  const cwd = checkCwd(args);
+  return {
+    config,
+    run: {
+      cwd,
+      timeoutSeconds: config.checkTimeoutSeconds,
+      maxOutputBytes: config.maxOutputBytes,
+      shell: checkShell(config),
+      commit: gitOut(["rev-parse", "HEAD"], cwd),
+    },
+  };
+}
+
+/** Recompute verified/verifiedAt from stored evidence only (evidenceProves). */
+function applyEvidenceVerification(plan) {
+  for (const c of plan.successCriteria ?? []) {
+    if (evidenceProves(c)) {
+      c.verified = true;
+      c.verifiedAt = c.evidence.ts;
+    } else {
+      c.verified = false;
+      delete c.verifiedAt;
+    }
+  }
+}
+
+function normalizeRel(file) {
+  return String(file).replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function writeOrCheck(args, planFile, plan, original) {
   if (args["dry-run"] !== true) {
     writeJsonAtomic(planFile, plan, original);
   } else {
     assertPlanWritable(planFile, original, plan);
   }
+}
 
-  const verifiedIds = derived.filter((c) => c.verified).map((c) => c.id);
-  process.stdout.write(
-    JSON.stringify(
-      { issue: number, verified: verifiedIds, total: derived.length },
-      null,
-      2
-    ) + "\n"
-  );
+function printJson(obj) {
+  process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
+}
+
+/**
+ * audit-check <issue>: the criteria half of AUDIT, as a script. Exit 1 when an
+ * auto criterion has no usable check (the same rule `state.mjs step ... AUDIT
+ * --outcome ok` and `plan.mjs audited` enforce). Read-only.
+ */
+function cmdAuditCheck(args) {
+  const number = requireIssueNumber(args._[1]);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { plan } = loadPlan(tikiPath, number);
+  const { errors, warnings } = auditCriteriaProblems(plan);
+  const criteria = plan.successCriteria ?? [];
+  printJson({
+    issue: number,
+    ok: errors.length === 0,
+    auto: criteria.filter((c) => criterionKind(c) === "auto").map((c) => c.id),
+    manual: criteria.filter((c) => criterionKind(c) !== "auto").map((c) => c.id),
+    errors,
+    warnings,
+  });
+  if (errors.length > 0) {
+    process.stderr.write(`plan.mjs: AUDIT FAIL for issue ${number}:\n  ${errors.join("\n  ")}\n`);
+    process.exit(1);
+  }
+}
+
+/**
+ * red-check <issue> [--cwd <dir>]: run every auto check BEFORE implementation
+ * and store each result as `redEvidence`. A check that already passes cannot
+ * prove the change: under tdd "required" that is an error (exit 1), under
+ * "preferred" (default) a warning recorded in `tddWarnings`; "off" skips the
+ * run. Also locks the test-first phases' files (`lockedFiles`).
+ */
+function cmdRedCheck(args) {
+  const number = requireIssueNumber(args._[1]);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { planFile, plan, original } = loadPlan(tikiPath, number);
+  const { config, run } = checkRunOptions(tikiPath, args);
+  const tdd = config.tdd;
+  if (tdd === "off") {
+    printJson({ issue: number, tdd, skipped: true, reason: "workflow.verification.tdd is off" });
+    return;
+  }
+  const audit = auditCriteriaProblems(plan);
+  if (audit.errors.length > 0) {
+    die(1, `red-check: the plan fails the criteria audit:\n  ${audit.errors.join("\n  ")}`);
+  }
+
+  const problems = [];
+  const warnings = [];
+  const flag = (msg) => (tdd === "required" ? problems : warnings).push(msg);
+  const autos = (plan.successCriteria ?? []).filter((c) => criterionKind(c) === "auto");
+  if (autos.length === 0) flag("plan has no auto criteria: nothing proves the change test-first");
+
+  const red = [];
+  const alreadyPassing = [];
+  for (const c of autos) {
+    const ev = runCheck(c.check, run);
+    c.redEvidence = ev;
+    if (ev.passed) {
+      alreadyPassing.push(c.id);
+      flag(`${c.id}: check already passes before implementation, so it cannot prove the change (${c.check.command})`);
+    } else {
+      red.push(c.id);
+    }
+  }
+  applyEvidenceVerification(plan);
+
+  const locked = new Set((plan.lockedFiles ?? []).map(normalizeRel));
+  for (const p of plan.phases ?? []) {
+    if (p.testFirst === true) for (const f of p.files ?? []) locked.add(normalizeRel(f));
+  }
+  if (locked.size > 0) plan.lockedFiles = [...locked];
+  if (warnings.length > 0) plan.tddWarnings = warnings;
+  else delete plan.tddWarnings;
+
+  writeOrCheck(args, planFile, plan, original);
+  printJson({
+    issue: number,
+    tdd,
+    ok: problems.length === 0,
+    red,
+    alreadyPassing,
+    lockedFiles: plan.lockedFiles ?? [],
+    warnings,
+    problems,
+  });
+  if (problems.length > 0) {
+    process.stderr.write(`plan.mjs: red-check FAILED (tdd: required):\n  ${problems.join("\n  ")}\n`);
+    process.exit(1);
+  }
+  if (warnings.length > 0) {
+    process.stderr.write(`plan.mjs: red-check warnings (tdd: preferred, recorded in tddWarnings):\n  ${warnings.join("\n  ")}\n`);
+  }
+}
+
+/**
+ * verify-criteria <issue> [--run] [--only SC1,SC2] [--cwd <dir>]
+ *
+ * `verified` comes from stored evidence only (evidenceProves): a passing check
+ * run newer than the red evidence for auto criteria, a manual mark for manual
+ * and legacy ones. Phase completion no longer verifies anything (#314).
+ * With --run, every auto check (or the --only subset) runs first and its
+ * evidence is stored; exit 1 when any of them failed (the evidence is still
+ * written). Without --run it is a pure recompute.
+ */
+function cmdVerifyCriteria(args) {
+  const number = requireIssueNumber(args._[1]);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { planFile, plan, original } = loadPlan(tikiPath, number);
+
+  const ran = [];
+  if (args.run === true) {
+    const only =
+      typeof args.only === "string" ? new Set(args.only.split(",").map((s) => s.trim()).filter(Boolean)) : null;
+    const { run } = checkRunOptions(tikiPath, args);
+    for (const c of plan.successCriteria ?? []) {
+      if (criterionKind(c) !== "auto" || !c.check || typeof c.check.command !== "string") continue;
+      if (only && !only.has(c.id)) continue;
+      c.evidence = runCheck(c.check, run);
+      ran.push({ id: c.id, passed: c.evidence.passed, exitCode: c.evidence.exitCode, matched: c.evidence.matched });
+    }
+  }
+  applyEvidenceVerification(plan);
+  writeOrCheck(args, planFile, plan, original);
+
+  const criteria = plan.successCriteria ?? [];
+  const failed = ran.filter((r) => !r.passed).map((r) => r.id);
+  printJson({
+    issue: number,
+    verified: criteria.filter((c) => c.verified).map((c) => c.id),
+    total: criteria.length,
+    ran,
+    failed,
+  });
+  if (failed.length > 0) {
+    for (const id of failed) {
+      const c = criteria.find((x) => x.id === id);
+      process.stderr.write(`plan.mjs: ${id} check failed: ${c.check.command}\n${c.evidence.tail}\n`);
+    }
+    process.exit(1);
+  }
+}
+
+/**
+ * verify-manual <issue> <SC> --by <who> [--note "..."]: record a human
+ * confirmation of a manual (or legacy) criterion. Auto criteria are refused:
+ * only a check run can prove them.
+ */
+function cmdVerifyManual(args) {
+  const number = requireIssueNumber(args._[1]);
+  const id = args._[2];
+  if (typeof id !== "string" || !/^SC\d+$/.test(id)) die(1, `verify-manual requires a criterion id like SC2 (got '${id ?? ""}')`);
+  const by = args.by;
+  if (typeof by !== "string" || by.trim() === "") die(1, "verify-manual requires --by <who confirmed it>");
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { planFile, plan, original } = loadPlan(tikiPath, number);
+  const c = (plan.successCriteria ?? []).find((x) => x.id === id);
+  if (!c) die(1, `plan issue-${number} has no success criterion ${id}`);
+  if (criterionKind(c) === "auto") {
+    die(1, `${id} is an auto criterion: only a passing check proves it (plan.mjs verify-criteria ${number} --run)`);
+  }
+  c.evidence = { method: "manual", passed: true, ts: new Date().toISOString(), by: by.trim() };
+  if (typeof args.note === "string" && args.note.trim() !== "") c.evidence.note = args.note.trim();
+  applyEvidenceVerification(plan);
+  writeOrCheck(args, planFile, plan, original);
+  printJson({ issue: number, id, verified: c.verified, by: c.evidence.by, ts: c.evidence.ts });
+}
+
+/**
+ * unlock <issue> --file <path> --reason "...": the escape hatch for a locked
+ * test file that is itself wrong. Only the user should ask for it; the unlock
+ * is recorded in `unlocks` on the plan.
+ */
+function cmdUnlock(args) {
+  const number = requireIssueNumber(args._[1]);
+  const file = args.file;
+  const reason = args.reason;
+  if (typeof file !== "string" || file.trim() === "") die(1, "unlock requires --file <path>");
+  if (typeof reason !== "string" || reason.trim() === "") die(1, "unlock requires --reason \"...\"");
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const { planFile, plan, original } = loadPlan(tikiPath, number);
+  const target = normalizeRel(file);
+  const locked = (plan.lockedFiles ?? []).map(normalizeRel);
+  if (!locked.includes(target)) die(1, `${target} is not locked for issue ${number} (locked: ${locked.join(", ") || "none"})`);
+  plan.lockedFiles = locked.filter((f) => f !== target);
+  plan.unlocks = [...(plan.unlocks ?? []), { file: target, reason: reason.trim(), at: new Date().toISOString() }];
+  writeOrCheck(args, planFile, plan, original);
+  printJson({ issue: number, unlocked: target, lockedFiles: plan.lockedFiles });
+}
+
+/**
+ * ship-check <issue>: the SHIP gate as a read-only report (ship-finalize runs
+ * the same rule). Exit 1 unless every auto criterion has passing evidence
+ * newer than its red evidence (and, under tdd "required", red evidence).
+ */
+function cmdShipCheck(args) {
+  const number = requireIssueNumber(args._[1]);
+  const tikiPath = resolveTikiPath(args["tiki-path"]);
+  const plan = readPlanAnywhere(tikiPath, number);
+  if (!plan) die(1, `no plan for issue ${number} in ${path.join(tikiPath, "plans")} or its archive/`);
+  const { tdd } = readVerificationConfig(tikiPath);
+  const { problems, warnings } = shipGateProblems(plan, { tdd });
+  printJson({ issue: number, tdd, ok: problems.length === 0, problems, warnings });
+  if (problems.length > 0) {
+    process.stderr.write(`plan.mjs: SHIP gate refused issue ${number}:\n  ${problems.join("\n  ")}\n`);
+    process.exit(1);
+  }
 }
 
 function cmdAudited(args) {
@@ -789,12 +1332,22 @@ function main() {
       return cmdVerifyCriteria(args);
     case "audited":
       return cmdAudited(args);
+    case "audit-check":
+      return cmdAuditCheck(args);
+    case "red-check":
+      return cmdRedCheck(args);
+    case "verify-manual":
+      return cmdVerifyManual(args);
+    case "unlock":
+      return cmdUnlock(args);
+    case "ship-check":
+      return cmdShipCheck(args);
     case "validate":
       return cmdValidate(args);
     default:
       die(
         1,
-        `unknown subcommand '${sub ?? ""}' (expected: write | archive | phase | verify-criteria | audited | validate)`
+        `unknown subcommand '${sub ?? ""}' (expected: write | archive | phase | verify-criteria | audited | audit-check | red-check | verify-manual | unlock | ship-check | validate)`
       );
   }
 }

@@ -671,6 +671,12 @@ pub struct TikiPlan {
     pub audited: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audited_at: Option<String>,
+    /// Test files locked against Edit/Write while the issue is at EXECUTE (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_files: Option<Vec<String>>,
+    /// Warnings from the last `plan.mjs red-check` run (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdd_warnings: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +696,66 @@ pub struct SuccessCriterion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub description: String,
+    /// Set only from stored evidence (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// `auto` | `manual`; absent = legacy (treated as manual). Kept as a string
+    /// so an unknown value never fails the whole plan read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CriterionCheck>,
+    /// Latest proof: a `verify-criteria --run` result or a manual mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CriterionEvidence>,
+    /// The `plan.mjs red-check` run before implementation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_evidence: Option<CriterionEvidence>,
+}
+
+/// Executable check of an auto success criterion (#314).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionCheck {
+    pub command: String,
+    #[serde(default)]
+    pub expect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Stored proof for a success criterion (#314): a check run or a manual mark.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionEvidence {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

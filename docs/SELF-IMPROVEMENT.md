@@ -1,7 +1,9 @@
 # Self-Improvement for Tiki: Generator, Verifier, Coach
 
-> **Status:** design proposal, 2026-12-15. Nothing here is implemented yet. Paths marked
-> "(new)" do not exist yet. Tracking: #306 (trace auditor) and #314 (verification), epic #315.
+> **Status:** design proposal, 2026-12-15. **Slices 2-5 of Loop A (A1, A2, A3, A4.1, A6)
+> are implemented by #314**; see "Loop A as built" below and [DESIGN.md](DESIGN.md)
+> "Verification and tests". Everything else is still a proposal. Paths marked "(new)" do
+> not exist yet. Tracking: #306 (trace auditor) and #314 (verification), epic #315.
 > **Source idea:** a YouTube explainer (Austin Marchese) summarising a Stanford course on
 > self-improving agents, pasted into a review session. The notes in Part 1 restate its
 > ideas in our own words; its statistics are the presenter's and are not verified here.
@@ -197,6 +199,41 @@ unverified" pattern (June review meta-pattern 4).
 locked, executable test. The human stays in the loop at AUDIT (approving the answer key)
 and at SHIP (manual criteria).
 
+#### Loop A as built (#314)
+
+Slices 2-5 shipped with these deviations from the sketch above:
+
+- **Schema.** Criteria keep `description` (not `text`). `expect` is a substring, or a
+  `/regex/flags` literal; a check passes on exit 0 AND a match. Evidence is
+  `{method, passed, ts, command, exitCode, matched, timedOut, durationMs, outputHash, tail,
+  commit}` (`outputHash` is the "fingerprint": sha256 of the ANSI-stripped output).
+- **"Phase 0" is phase 1 with `testFirst: true`**, because phase numbers start at 1 in the
+  schema and in every consumer. Its `files` become `lockedFiles` when `red-check` runs.
+- **A2 is configurable.** `workflow.verification.tdd` is `required | preferred | off`,
+  default `preferred`: a check that already passes is an error only under `required`;
+  under `preferred` it is recorded in the plan's `tddWarnings` and EXECUTE continues. A
+  hard default would have blocked every docs-only or refactor issue whose checks
+  legitimately pass up front.
+- **A3 unlocks are recorded on the plan (`unlocks[]`), not journaled**: a journal line
+  would look like a pipeline step to the drop detector. The hook blocks only while the
+  issue is `executing` at EXECUTE (a paused issue can be fixed by the user), sees
+  Edit/Write/MultiEdit/NotebookEdit but not Bash, and fails open on any error.
+- **A4.1 replaces the phase rule in the scripts and in `@tiki/shared`'s
+  `deriveCriteriaVerification`.** The desktop checklist still shows a legacy criterion (no
+  `kind`, no evidence) with the old phase rule so existing plans look unchanged; any
+  criterion with a `kind` or with evidence shows evidence only. Re-running
+  `verify-criteria` on an old active plan clears `verified` flags no evidence backs.
+- **A6 is enforced twice:** `plan.mjs ship-check` (read-only, called by `ship.md`, whose
+  failure branch records `--outcome pause`) and inside `state.mjs ship-finalize` itself, so
+  skipping the prose does not skip the gate. Manual criteria are confirmed with
+  `plan.mjs verify-manual N SCx --by`; unconfirmed ones are warnings and named as
+  follow-ups, not blockers. There is no override flag. Under `tdd: required` the gate also
+  wants failing red evidence.
+- **AUDIT** is a script check (`plan.mjs audit-check`, also run by `step AUDIT --outcome
+  ok` and `plan.mjs audited`). The "more than N manual criteria" rule stays a judgment
+  WARN in `audit.md`.
+- Not built: A4.2 (judgment verifier), A5 (coach), Loop B.
+
 ### Loop B — the framework improves its own commands
 
 Goal: stop fixing the same class of bug under new issue numbers. Every letdown becomes a
@@ -299,15 +336,15 @@ is what has been missing each time a desync was "fixed" and came back.
 | # | Slice | Depends on | Size | Pays off |
 |---|---|---|---|---|
 | 1 | B2 trace auditor (findings only, runs before reconciler) | — | M | Immediate visibility into which steps drop |
-| 2 | A1 + A4.1 executable criteria + evidence-based `verify-criteria --run` | — | M | "Verified" becomes true |
-| 3 | A2 RED phase + `red-check` | 2 | M | TDD becomes observable |
-| 4 | A3 locked answer-key hook | 3 | S | Removes test-gaming path |
-| 5 | A6 SHIP gate on evidence | 2 | S | No unverified ships |
+| 2 | A1 + A4.1 executable criteria + evidence-based `verify-criteria --run` (**done, #314**) | — | M | "Verified" becomes true |
+| 3 | A2 RED phase + `red-check` (**done, #314**) | 2 | M | TDD becomes observable |
+| 4 | A3 locked answer-key hook (**done, #314**) | 3 | S | Removes test-gaming path |
+| 5 | A6 SHIP gate on evidence (**done, #314**) | 2 | S | No unverified ships |
 | 6 | B1 eval suite (consolidate guard tests + drift fixtures + invariants) | 1 | M | Regression net for command edits |
 | 7 | A4.2 judgment verifier sub-agent + A5 coach-style heal | 2 | M | Independent grading for non-mechanical criteria |
 | 8 | B3 `/tiki:improve` coach (static + scenario scoring) | 1, 6 | L | Level-2 self-improvement |
 | 9 | B4.3 live replay harness | 8 | L | Measured improvement of LLM behaviour |
-| 10 | Desktop: evidence view per criterion; Improvements panel for candidates | 2, 8 | M | Approval UX |
+| 10 | Desktop: evidence view per criterion (**evidence chips done, #314**); Improvements panel for candidates | 2, 8 | M | Approval UX |
 
 Slices 1–5 are worth doing even if Loop B is never built.
 
