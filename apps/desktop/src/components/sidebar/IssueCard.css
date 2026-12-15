@@ -161,3 +161,19 @@
   border-radius: 10px;
   white-space: nowrap;
 }
+
+/* #310 — derived Tiki status + anomaly for tracked issues */
+.issue-card-work-status {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--bg-tertiary, rgba(255, 255, 255, 0.06));
+  color: var(--text-secondary, #a0a0a0);
+  white-space: nowrap;
+}
+
+.issue-card-anomaly {
+  font-size: 11px;
+  color: #f59e0b;
+  cursor: help;
+}

@@ -72,6 +72,7 @@ interface ExpectedDisplay {
   pipelineState: DisplayStatus['pipelineState'];
   badge: DisplayStatus['badge'];
   anomaly?: string;
+  anomalyKind?: DisplayStatus['anomalyKind'];
 }
 
 interface ExpectedIssue {
@@ -155,6 +156,7 @@ it('fixture set is complete (all canonical workspaces present)', () => {
   expect(FIXTURE_NAMES).toEqual(
     [
       'archived-release',
+      'closed-in-flight',
       'drift-dropped-transition',
       'drift-ghost-release',
       'drift-stale-active-def',

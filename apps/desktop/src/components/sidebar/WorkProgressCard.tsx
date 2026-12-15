@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { WorkContext, WorkStatus, PhaseStatus, PipelineStep } from "../work/WorkCard";
+import type { WorkContext } from "../work/WorkCard";
 import {
   useProjectsStore,
   useDetailStore,
@@ -11,97 +11,32 @@ import {
 } from "../../stores";
 import { resolveWorkTerminal, terminalFocusRegistry } from "../../stores/terminalStore";
 import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "../../utils/duration";
+import type { WorkCardView } from "../../utils/workDisplay";
+import type { PlanPhaseRecord } from "../../hooks/useActiveWorkSources";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./WorkProgressCard.css";
-
-interface PlanPhase {
-  number: number;
-  title: string;
-  status: string;
-  startedAt?: string | null;
-  completedAt?: string | null;
-}
-
-/** Human-readable labels for pipeline steps (present tense) */
-const STEP_DISPLAY_LABELS: Record<PipelineStep, string> = {
-  GET: "Fetching",
-  REVIEW: "Reviewing",
-  PLAN: "Planning",
-  AUDIT: "Auditing",
-  EXECUTE: "Executing",
-  SHIP: "Shipping",
-};
 
 interface WorkProgressCardProps {
   work: WorkContext;
   workId: string;
+  /**
+   * Derived view (#310): status chip, anomaly + Fix, resume action and EXECUTE
+   * progress all come from utils/workDisplay (deriveDisplayStatus with history
+   * + GitHub, N/M from the plan file). This component never reads the raw
+   * work status.
+   */
+  view: WorkCardView;
+  /** Plan phases (for durations and the live timer); undefined when no plan. */
+  planPhases?: PlanPhaseRecord[];
+  /** GitHub URL of the issue, when known (the anomaly Fix may open it). */
+  githubUrl?: string;
   isStale: boolean;
 }
 
-/**
- * Determines the status of a specific phase based on the current phase info
- */
-function getPhaseSegmentStatus(
-  phaseNumber: number,
-  currentPhase: number,
-  phaseStatus: PhaseStatus
-): "completed" | "running" | "pending" | "failed" {
-  if (phaseNumber < currentPhase) {
-    return "completed";
-  } else if (phaseNumber === currentPhase) {
-    // Current phase - use the phase.status to determine if running or failed
-    if (phaseStatus === "failed") return "failed";
-    if (phaseStatus === "executing") return "running";
-    if (phaseStatus === "completed" || phaseStatus === "skipped") return "completed";
-    return "pending";
-  } else {
-    return "pending";
-  }
-}
+const NO_PHASES: PlanPhaseRecord[] = [];
 
-type ResumeAction = { label: string; command: string };
-
-/**
- * Derive the next-step action for an issue from its current pipeline state.
- * Returns null when no resume action is meaningful (e.g. completed). The
- * disable predicate at the call site additionally covers the live-executing
- * case so the button is rendered-but-disabled while a phase is in flight.
- */
-function getResumeAction(
-  status: WorkStatus,
-  pipelineStep: PipelineStep | undefined,
-  issueNumber: number
-): ResumeAction | null {
-  switch (status) {
-    case "pending":
-      return { label: "Start", command: `/tiki:get ${issueNumber}` };
-    case "reviewing":
-    case "planning":
-      // Map by pipelineStep when present so AUDIT can resume into AUDIT correctly.
-      if (pipelineStep === "AUDIT") return { label: "Continue Audit", command: `/tiki:audit ${issueNumber}` };
-      return { label: "Continue Planning", command: `/tiki:plan ${issueNumber}` };
-    case "executing":
-    case "paused":
-      return { label: "Resume", command: `/tiki:execute ${issueNumber}` };
-    case "failed":
-      // No stored last-command; pick by pipelineStep, fall back to execute.
-      if (pipelineStep === "GET") return { label: "Retry", command: `/tiki:get ${issueNumber}` };
-      if (pipelineStep === "PLAN") return { label: "Retry", command: `/tiki:plan ${issueNumber}` };
-      if (pipelineStep === "AUDIT") return { label: "Retry", command: `/tiki:audit ${issueNumber}` };
-      if (pipelineStep === "SHIP") return { label: "Retry Ship", command: `/tiki:ship ${issueNumber}` };
-      return { label: "Retry", command: `/tiki:execute ${issueNumber}` };
-    case "shipping":
-      return { label: "Ship", command: `/tiki:ship ${issueNumber}` };
-    case "completed":
-      return null;
-    default:
-      return null;
-  }
-}
-
-export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProps) {
+export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, githubUrl, isStale }: WorkProgressCardProps) {
   const isIssue = work.type === "issue";
-  const [planPhases, setPlanPhases] = useState<PlanPhase[]>([]);
   const [showConfirmRemove, setShowConfirmRemove] = useState(false);
   const activeProject = useProjectsStore((state) => state.getActiveProject());
   const activeProjectId = useProjectsStore((state) => state.activeProjectId) ?? "default";
@@ -138,33 +73,14 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
     }
   }
 
-  // Get pipeline step and display label
-  const pipelineStep = work.pipelineStep;
-  const pipelineLabel = pipelineStep ? STEP_DISPLAY_LABELS[pipelineStep] : null;
-
-  // For issues, get phase info
-  const phase = isIssue ? work.phase : null;
-  const totalPhases = phase?.total || 0;
-  const currentPhase = phase?.current || 0;
-  const phaseStatus = phase?.status || "pending";
-
-  // E7 Resume button — derive label/command from current pipeline state.
-  // Pass issueNumber after the !== undefined guard so the helper can assume
-  // a concrete number (avoids leaking the discriminated-union narrowing).
-  const resumeAction =
-    issueNumber !== undefined
-      ? getResumeAction(work.status, pipelineStep, issueNumber)
-      : null;
+  const { display, progress, resumeAction, fix } = view;
   // Disable while a phase is actively running — re-sending the command mid-phase
-  // would queue a duplicate /tiki:execute behind the live one. PhaseStatus
-  // "executing" represents an in-flight phase.
-  const isActivelyRunning =
-    work.status === "executing" && phaseStatus === "executing";
-  const resumeDisabled = resumeAction === null || isActivelyRunning;
+  // would queue a duplicate /tiki:execute behind the live one.
+  const resumeDisabled = resumeAction === null || view.isActivelyRunning;
 
-  const handleResume = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (resumeDisabled || !resumeAction || issueNumber === undefined) return;
+  // Send a command to the issue's terminal (Resume, or an anomaly Fix).
+  const sendToIssueTerminal = async (command: string, label: string) => {
+    if (issueNumber === undefined) return;
 
     // Switch view to Terminal regardless of association state.
     useLayoutStore.getState().setActiveView("terminal");
@@ -176,7 +92,6 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
       // synchronously, and trying to time it adds fragility. Second click
       // resolves cleanly via the now-recorded association.
       const newTabId = useTerminalStore.getState().addTab();
-      // Bind the freshly-created tab's terminal id from the store snapshot.
       const newTab = useTerminalStore
         .getState()
         .tabsByProject[activeProjectId]?.find((t) => t.id === newTabId);
@@ -185,7 +100,7 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
         useTerminalStore.getState().associateWorkTerminal(issueNumber, newTerminalId);
       }
       useToastStore.getState().addToast(
-        `Opened a new terminal for issue #${issueNumber}. Click ${resumeAction.label} again to send the command.`,
+        `Opened a new terminal for issue #${issueNumber}. Click ${label} again to send the command.`,
         "info",
         5000,
       );
@@ -197,7 +112,7 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
     try {
       await invoke("write_terminal", {
         id: jumpTarget.terminalId,
-        data: `${resumeAction.command}\r`,
+        data: `${command}\r`,
       });
     } catch (err) {
       console.error("write_terminal failed:", err);
@@ -205,21 +120,28 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
     terminalFocusRegistry.focus(jumpTarget.terminalId);
   };
 
+  const handleFix = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!fix) return;
+    if (fix.kind === "command") {
+      void sendToIssueTerminal(fix.command, fix.label);
+    } else if (githubUrl && githubUrl.startsWith("http")) {
+      window.open(githubUrl, "_blank");
+    } else {
+      // URL not known yet: open the detail panel, which has "Open in GitHub".
+      handleCardClick();
+    }
+  };
+
+  const handleResume = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (resumeDisabled || !resumeAction) return;
+    void sendToIssueTerminal(resumeAction.command, resumeAction.label);
+  };
+
   // Parallel execution info — present only when a multi-phase group is in flight
   const parallelExecution = isIssue ? work.parallelExecution : undefined;
   const isParallel = !!parallelExecution && parallelExecution.phases.length > 1;
-
-  // Show phase progress when we have phases (during EXECUTE or any phase-based work)
-  const showPhaseProgress = phase && totalPhases > 0;
-
-  // Load plan for phase duration data
-  useEffect(() => {
-    if (!issueNumber || !showPhaseProgress) return;
-    const tikiPath = activeProject?.path ? `${activeProject.path}/.tiki` : undefined;
-    invoke<{ phases: PlanPhase[] } | null>("get_plan", { issueNumber, tikiPath })
-      .then((plan) => setPlanPhases(plan?.phases ?? []))
-      .catch(() => setPlanPhases([]));
-  }, [issueNumber, showPhaseProgress, currentPhase, activeProject?.path]);
 
   // Find executing phase's startedAt for live timer
   const executingPhase = planPhases.find((p) => p.status === "executing");
@@ -228,7 +150,7 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
 
   return (
     <div
-      className={`work-progress-card status-${work.status}${isStale ? ' stale' : ''}${isIssue ? ' clickable' : ''}`}
+      className={`work-progress-card status-${view.statusClass}${isStale ? ' stale' : ''}${isIssue ? ' clickable' : ''}`}
       onClick={isIssue ? handleCardClick : undefined}
       role={isIssue ? 'button' : undefined}
       tabIndex={isIssue ? 0 : undefined}
@@ -246,10 +168,27 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
             &#9888;
           </span>
         )}
-        <span className={`work-progress-status ${work.status}`}>
-          {pipelineLabel || work.status}
+        <span className={`work-progress-status ${view.statusClass}`}>
+          {view.statusText}
         </span>
       </div>
+
+      {/* Stale already has its own icon + timestamp above. */}
+      {display.anomaly && display.anomalyKind !== "stale" && (
+        <div className="work-progress-anomaly" title={display.anomaly}>
+          <span className="work-progress-anomaly-text">&#9888; {display.anomaly}</span>
+          {fix && (
+            <button
+              type="button"
+              className="work-action-btn work-progress-anomaly-fix"
+              onClick={handleFix}
+              title={fix.title}
+            >
+              {fix.label}
+            </button>
+          )}
+        </div>
+      )}
 
       {isStale && (
         <div className="work-progress-stale-timestamp">last activity {staleHours}h ago</div>
@@ -266,13 +205,12 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
         )}
       </div>
 
-      {/* Phase progress bar segments */}
-      {showPhaseProgress && (
+      {/* Phase progress: N/M from the plan file (#246), state pointer only as fallback */}
+      {progress && (
         <div className="work-progress-phases">
           <div className="phase-segments">
-            {Array.from({ length: totalPhases }).map((_, index) => {
+            {progress.segments.map((segmentStatus, index) => {
               const phaseNum = index + 1;
-              const segmentStatus = getPhaseSegmentStatus(phaseNum, currentPhase, phaseStatus);
               const planPhase = planPhases.find((p) => p.number === phaseNum);
               const duration = planPhase
                 ? calculatePhaseDuration(planPhase.startedAt ?? null, planPhase.completedAt ?? null)
@@ -287,8 +225,11 @@ export function WorkProgressCard({ work, workId, isStale }: WorkProgressCardProp
               );
             })}
           </div>
-          <span className="work-progress-text">
-            Phase {currentPhase}/{totalPhases}
+          <span
+            className="work-progress-text"
+            title={progress.source === "plan" ? "Phases done, from the plan file" : "Phase pointer from state.json (no plan file)"}
+          >
+            {progress.done}/{progress.total} phases
             {isParallel && parallelExecution && (
               <span
                 className="parallel-badge"

@@ -6,6 +6,7 @@ import { useProjectsStore, useTikiStateStore, type TikiRelease } from '../../sto
 import { parseDependencies } from './parseDependencies';
 import { derivePhaseProgressFromPlan } from './phaseProgress';
 import type { IssueNodeData } from './IssueNode';
+import { deriveIssueDisplay } from '../../utils/workDisplay';
 
 type IssueNodeType = Node<IssueNodeData, 'issue'>;
 
@@ -220,25 +221,24 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
     };
   }, [planNonces]);
 
-  // Resolve issue status from Tiki state, falling back to GitHub state
+  // Node status through the single display selector (#222, #310), so the graph
+  // agrees with the board, the sidebar and the detail panel. Maps the derived
+  // display onto the node's smaller status vocabulary.
   const resolveStatus = (issue: FetchedIssue): IssueNodeData['status'] => {
-    // Check active work first
-    const workKey = `issue:${issue.number}`;
-    const work = activeWork[workKey];
-    if (work) {
-      const s = work.status;
-      if (s === 'executing') return 'executing';
-      if (s === 'failed') return 'failed';
-      if (s === 'completed') return 'completed';
-      return 'pending';
+    const display = deriveIssueDisplay({
+      number: issue.number,
+      work: activeWork[`issue:${issue.number}`] ?? null,
+      githubIssueState: issue.state,
+      history: { recentIssues },
+    });
+    if (display.label === 'Failed') return 'failed';
+    if (display.label === 'Executing') return 'executing';
+    if (display.column === 'completed') {
+      // pipelineState 'none' = not tracked by Tiki, just closed on GitHub.
+      return display.pipelineState === 'none' ? 'closed' : 'completed';
     }
-
-    // Check recent completed issues
-    const recent = recentIssues.find((i) => i.number === issue.number);
-    if (recent) return 'completed';
-
-    // Fall back to GitHub state
-    return issue.state === 'closed' ? 'closed' : 'open';
+    if (display.column === 'open') return 'open';
+    return 'pending';
   };
 
   // Live phase progress for the issue that is ACTIVELY executing right now.

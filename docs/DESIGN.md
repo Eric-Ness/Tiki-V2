@@ -217,7 +217,9 @@ the sources; a guard test (`commands-sync`) enforces that.
           ▶ emits tiki-file-changed {stateChanged | planChanged n | releaseChanged v | researchChanged f}
           ▶ useTikiFileSync.ts re-reads the whole file via IPC (get_state / load_tiki_releases)
           ▶ tikiStateSync.ts pushes into Zustand tikiStateStore
-          ▶ sidebar (StateSection, IssuesSection), KanbanBoard, IssueDetail render
+          ▶ utils/workDisplay.ts derives every view through deriveDisplayStatus
+          ▶ sidebar (StateSection, IssuesSection), KanbanBoard, IssueDetail,
+            dependency graph render
 ```
 
 - **Backend** (`apps/desktop/src-tauri/src/`): `watcher.rs` (file watching), `state.rs`
@@ -228,9 +230,27 @@ the sources; a guard test (`commands-sync`) enforces that.
 - **Frontend** (`apps/desktop/src/`): feature folders under `components/` (layout,
   sidebar, terminal, kanban, detail, dependencies, releases, settings, recovery, work),
   Zustand stores in `stores/`, and the derivation layer in `utils/`.
-- **Derivation**: `utils/deriveDisplayStatus.ts` decides kanban column and detail status
-  from state + history + GitHub; `utils/releaseDisplayStatus.ts` uses file location only.
-  The Active Work sidebar renders raw `activeWork` without it.
+- **Derivation** (#222, #310): `utils/deriveDisplayStatus.ts` is the one status selector
+  (state + history + GitHub). `utils/workDisplay.ts` feeds it for every surface: the Active
+  Work sidebar card, the issue list row, the kanban board (`buildBoardColumns`), the
+  detail panel and the dependency graph. A guard test (`displayStatusGuard.test.ts`) fails
+  if a component reads `work.status` or the `phase.current/total` pointer itself, and
+  `sidebarKanbanAgreement.test.ts` checks that sidebar, issue list and board agree on
+  every golden fixture. `utils/releaseDisplayStatus.ts` uses file location only.
+  - **Anomalies** carry an `anomalyKind`: `github-open-while-done`,
+    `github-closed-in-flight` (in flight in Tiki, closed on GitHub; `shipping` excluded
+    because ship closes before teardown), `reopened`, `stale`. The sidebar shows a Fix
+    button (`anomalyFix`: open the issue, `/tiki:ship N`, or `/tiki:get N`); the board
+    shows a badge.
+  - **Board membership**: the fetched GitHub list is open-only and capped, so
+    `hooks/useActiveWorkSources.ts` fetches missing `activeWork` issues by number
+    (`fetch_github_issue_by_number`) and the board unions them in (a placeholder card
+    until the fetch lands). Completed-status entries missing from history still get a
+    Completed card. In-flight entries outrank history (#304).
+  - **Phase N/M** (#246) is the plan file's completed count (`deriveExecuteProgress`,
+    the same count as the dependency graph); `activeWork.phase` is only a fallback when
+    no plan exists. Plans reload on the per-issue plan nonce (`planChanged` events), in
+    the sidebar, the board and `IssueDetail`.
 - **Refresh**: only file events trigger a state re-read. Window focus refreshes GitHub data,
   not `.tiki/`. A failed reload is logged to the console and the previous data stays.
 - **Doctor** (Settings → Diagnostics, manual): state validity, release location drift,

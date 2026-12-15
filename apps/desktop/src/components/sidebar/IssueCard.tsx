@@ -4,8 +4,16 @@ import type { GitHubIssue } from "../../stores";
 import { useContextMenu, ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
 import "./IssueCard.css";
 
+/**
+ * Tracked-work view for a listed issue, derived in utils/workDisplay through
+ * deriveDisplayStatus (#310), never from the raw activeWork status.
+ */
 export interface WorkProgress {
-  status: string;
+  /** Display label (Executing, Paused, Failed, ...). */
+  label: string;
+  /** Set when GitHub and Tiki disagree (e.g. closed on GitHub while in flight). */
+  anomaly?: string;
+  /** Phases done, from the plan file (#246). */
   currentPhase?: number;
   totalPhases?: number;
 }
@@ -193,11 +201,21 @@ export const IssueCard = memo(function IssueCard({ issue, work, isSelected, surf
             <span className={`issue-card-state ${issue.state}`}>
               {issue.state === "OPEN" ? "Open" : "Closed"}
             </span>
-            {work && work.currentPhase && work.totalPhases && (
-              <span className="issue-card-phase" title={`Phase ${work.currentPhase} of ${work.totalPhases}`}>
-                {work.currentPhase}/{work.totalPhases}
+            {work && (
+              <span className="issue-card-work-status" title={`Tiki: ${work.label}`}>
+                {work.label}
               </span>
             )}
+            {work?.anomaly && (
+              <span className="issue-card-anomaly" title={work.anomaly} aria-label={work.anomaly}>
+                &#9888;
+              </span>
+            )}
+            {work && work.totalPhases ? (
+              <span className="issue-card-phase" title={`${work.currentPhase ?? 0} of ${work.totalPhases} phases done`}>
+                {work.currentPhase ?? 0}/{work.totalPhases}
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="issue-card-title">{issue.title}</div>

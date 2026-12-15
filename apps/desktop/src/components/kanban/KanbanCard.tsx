@@ -5,9 +5,14 @@ import { motion } from 'framer-motion';
 import { useDetailStore, useProjectsStore, useSelectionStore } from '../../stores';
 import type { GitHubIssue } from '../../stores';
 import { useContextMenu, ContextMenu, type ContextMenuEntry } from '../ui/ContextMenu';
+import type { DisplayStatus } from '../../utils/deriveDisplayStatus';
 
+/**
+ * Per-card view data (#310): the derived display status from the single
+ * selector (never the raw activeWork status) and plan-derived N/M (#246).
+ */
 export interface WorkItem {
-  status: 'pending' | 'planning' | 'executing' | 'paused' | 'shipping' | 'completed' | 'failed';
+  display: DisplayStatus;
   currentPhase?: number;
   totalPhases?: number;
   phaseName?: string;
@@ -55,12 +60,16 @@ export const KanbanCard = memo(function KanbanCard({ issue, workItem, isSelected
   };
   const contextMenu = useContextMenu();
 
-  const isPaused = workItem?.status === 'paused';
-  const isFailed = workItem?.status === 'failed';
-  const isExecuting = workItem?.status === 'executing';
-  const isCompleted = issue.state.toLowerCase() === 'closed';
+  const display = workItem?.display;
+  const isPaused = display?.label === 'Paused';
+  const isFailed = display?.label === 'Failed';
+  const isExecuting = display?.label === 'Executing';
+  // The derived column decides "done", not the raw GitHub state: an issue
+  // closed on GitHub while still in flight stays a live card (#310).
+  const isCompleted = display ? display.column === 'completed' : issue.state.toLowerCase() === 'closed';
   const canExecute = !isCompleted && !isExecuting && onExecute;
-  const canShip = workItem?.status === 'shipping' || workItem?.status === 'executing';
+  const canShip = display?.label === 'Shipping' || display?.label === 'Executing';
+  const anomaly = display?.anomaly;
 
   // Only make non-completed cards sortable/draggable
   const {
@@ -174,6 +183,15 @@ export const KanbanCard = memo(function KanbanCard({ issue, workItem, isSelected
           <div className="kanban-card-actions">
             {isPaused && <span className="kanban-card-badge kanban-card-badge--paused">PAUSED</span>}
             {isFailed && <span className="kanban-card-badge kanban-card-badge--failed">FAILED</span>}
+            {anomaly && (
+              <span
+                className="kanban-card-badge kanban-card-badge--anomaly"
+                title={anomaly}
+                aria-label={anomaly}
+              >
+                {display?.anomalyKind === 'github-closed-in-flight' ? 'CLOSED ON GITHUB' : '\u26A0'}
+              </span>
+            )}
             {canExecute && (
               <button
                 className="kanban-card-play"

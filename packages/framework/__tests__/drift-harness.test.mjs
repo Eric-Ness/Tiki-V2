@@ -54,6 +54,7 @@ const FIXTURES = path.join(__dirname, "..", "..", "shared", "fixtures", "tiki-wo
 const FIXTURE_NAMES = [
   "fresh-get",
   "mid-execute",
+  "closed-in-flight",
   "reworked-shipped-issue",
   "shipped-standalone",
   "shipped-release-child",
