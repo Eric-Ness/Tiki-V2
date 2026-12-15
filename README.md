@@ -109,7 +109,12 @@ claude plugin marketplace add Eric-Ness/Tiki-V2
 claude plugin install tiki@tiki-v2
 ```
 
-(Inside a Claude Code session the same thing is `/plugin marketplace add Eric-Ness/Tiki-V2` then `/plugin install tiki@tiki-v2`.) The commands are then available in every project. Update with `claude plugin update tiki@tiki-v2`.
+(Inside a Claude Code session the same thing is `/plugin marketplace add Eric-Ness/Tiki-V2` then `/plugin install tiki@tiki-v2`.) The commands are then available in every project. To update later, refresh the marketplace and update the plugin, then restart Claude Code (the next session copies the new scripts into each project):
+
+```bash
+claude plugin marketplace update tiki-v2
+claude plugin update tiki@tiki-v2
+```
 
 Then, in each project you want to run Tiki in, start Claude Code and run:
 

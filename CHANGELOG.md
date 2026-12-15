@@ -8,11 +8,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+---
+
+## [v1.1.1] — 2026-12-15
+
+Install without the desktop, an eval suite for the framework's state rules, and three completion gates from the unlazy skill. Full detail: [`.tiki/releases/v1.1.1-changelog.md`](.tiki/releases/v1.1.1-changelog.md).
+
 ### Added
 - Eval suite (`pnpm evals`, `packages/framework/evals/`): 13 framework invariants (`scripts/invariants.mjs`) checked against every golden fixture and against 8 scenarios that replay past state bugs through the real scripts. Every invariant has a mutation test proving it can fire. `/tiki:version` and the release-readiness gate now run the invariants. It found two problems on day one: desktop Reset is undone by the next reconcile (#320, kept as a known failure) and the reconciler derives EXECUTE from an unaudited plan (#321).
 - Framework-only install without the desktop app: a `.claude-plugin/marketplace.json` at the repo root makes `claude plugin marketplace add Eric-Ness/Tiki-V2` + `claude plugin install tiki@tiki-v2` work (the old README line `/plugin install tiki@Eric-Ness/Tiki-V2` never could: the part after `@` must be a marketplace name).
 - `/tiki:init` (`init-project.mjs`): set up Tiki in the current project from the terminal. Seeds `.tiki/state.json` and `config.json` if absent, appends Tiki's runtime files to `.gitignore`, checks git, the remote and `gh`. Idempotent.
-
 - From the unlazy skill, three completion gates:
   - **Checks that cannot fail are refused at AUDIT.** Fixed output (`echo ok`), a masked exit code (`|| true`, `; exit 0`), a pipe into `tail`/`head`/`tee` without `pipefail`, or an `expect` that matches empty output is an error; a generic `expect` such as `ok` is a warning.
   - **`plan.mjs abandon N SC --reason --by`**: the honest way out of a criterion that cannot be met in this issue. Only the user decides it; the criterion is never verified, the checks skip it, and SHIP lists it as a handoff in the report and close comment instead of blocking. The desktop checklist shows it as an "abandoned" chip.

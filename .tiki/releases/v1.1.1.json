@@ -1,0 +1,11 @@
+{
+  "version": "v1.1.1",
+  "status": "active",
+  "issues": [
+    {
+      "number": 317,
+      "title": "state.mjs release archive does not append the release to history.recentReleases"
+    }
+  ],
+  "createdAt": "2026-12-15T17:48:25.136Z"
+}
