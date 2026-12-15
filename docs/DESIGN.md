@@ -54,6 +54,7 @@ state update, so the reconciler can derive the step from disk):
 | `/tiki:research` | Writes `.tiki/research/*.md` | none | the doc |
 | `/tiki:scaffold` | Greenfield interview → brief + draft epic/issue spine → pushes issues | none | `.tiki/onboarding/` |
 | `/tiki:claudemd` | Generates a project `CLAUDE.md` from a scaffold brief | none | `CLAUDE.md` |
+| `/tiki:update` | Updates the framework: `update-framework.mjs` updates the Claude Code plugin (`claude plugin marketplace update` + `plugin update`), then refreshes the project's `.claude/tiki/scripts/` from the new plugin's `bootstrap-scripts.mjs`, or re-runs its `install.js` for a copy install; `--check` only reports | none (no work item) | the plugin cache (via the `claude` CLI), `.claude/tiki/scripts/`, `.tiki/.framework-version`; copy installs: `.claude/commands/tiki/`, `.claude/settings.json` |
 | `/tiki:init` | Sets up the current project without the desktop: `init-project.mjs` seeds `.tiki/state.json` and `config.json` if absent, appends the runtime files to `.gitignore`, reports git/remote/`gh` | none (no work item) | `.tiki/state.json`, `.tiki/config.json`, `.gitignore` (create or append only) |
 | `/tiki:version` | Shows installed framework/script versions, checks for updates, shows the findings log (`state.mjs findings`) and Tiki v1 leftovers (`legacy-files.mjs`) | none | none |
 

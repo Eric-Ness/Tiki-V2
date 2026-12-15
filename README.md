@@ -109,7 +109,7 @@ claude plugin marketplace add Eric-Ness/Tiki-V2
 claude plugin install tiki@tiki-v2
 ```
 
-(Inside a Claude Code session the same thing is `/plugin marketplace add Eric-Ness/Tiki-V2` then `/plugin install tiki@tiki-v2`.) The commands are then available in every project. To update later, refresh the marketplace and update the plugin, then restart Claude Code (the next session copies the new scripts into each project):
+(Inside a Claude Code session the same thing is `/plugin marketplace add Eric-Ness/Tiki-V2` then `/plugin install tiki@tiki-v2`.) The commands are then available in every project. To update later, run `/tiki:update` in any Tiki project (`/tiki:update --check` only reports), then restart Claude Code to load the new commands. It updates the plugin and copies the new scripts into that project at once; a project with a copy install (from the desktop) gets `install.js` re-run. Versions up to v1.1.1 don't have `/tiki:update` yet, so update those once by hand:
 
 ```bash
 claude plugin marketplace update tiki-v2
@@ -144,6 +144,7 @@ For a development install from your clone, add the clone as the marketplace inst
 | `/tiki:claudemd [slug]` | Generate a project `CLAUDE.md` from a `/tiki:scaffold` brief (no re-interviewing) |
 | `/tiki:research <topic>` | Capture domain knowledge into `.tiki/research/` for future sub-agents to consume |
 | `/tiki:init` | Set up Tiki in the current project: `.tiki/`, config, `.gitignore`, git/GitHub checks |
+| `/tiki:update [--check]` | Update the plugin and this project's copied commands/scripts to the latest release |
 | `/tiki:version` | Show installed versions, check for updates |
 
 ---

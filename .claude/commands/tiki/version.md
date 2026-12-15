@@ -60,7 +60,7 @@ Display the current Tiki framework and desktop version, and check if updates are
 | Desktop   | {desktop_version}   | {latest_version} |
 
 {If framework version came from .tiki/.framework-version and < desktop: "Framework outdated for this project — open the desktop app and click the Update badge, or run `node packages/framework/install.js`."}
-{If outdated: "Update available! Run `git pull` and rebuild to get the latest version."}
+{If outdated: "Update available! Run `/tiki:update` (`/tiki:update --check` to see what it would do). Desktop app: update it from its own updater, or `git pull` and rebuild a source checkout."}
 {If current: "You are on the latest version."}
 
 ### Workflow findings
