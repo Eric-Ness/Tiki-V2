@@ -11,7 +11,7 @@ Tiki v2 is a GitHub-issue-centric workflow framework for Claude Code. It orchest
 This is a **pnpm monorepo** with three main packages:
 
 - `packages/shared` - TypeScript types and JSON schemas (`@tiki/shared`)
-- `packages/framework` - Claude Code commands (13 `/tiki:*` commands) + Node scripts they call (`scripts/*.mjs`) + plugin manifest/hooks
+- `packages/framework` - Claude Code commands (14 `/tiki:*` commands) + Node scripts they call (`scripts/*.mjs`) + plugin manifest/hooks
 - `apps/desktop` - Tauri desktop app (React frontend + Rust backend)
 
 ## Development Commands
@@ -83,6 +83,7 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 - `scaffold.md` - Greenfield interview → brief + epic/issue spine (`/tiki:scaffold`)
 - `claudemd.md` - Generate a project CLAUDE.md from a scaffold brief (`/tiki:claudemd`)
 - `init.md` - Set up Tiki in the current project without the desktop (`/tiki:init`, runs `init-project.mjs`)
+- `update.md` - Update the plugin and/or the project's copy install to the latest release (`/tiki:update [--check]`, runs `update-framework.mjs`)
 - `version.md` - Show installed versions, check for updates (`/tiki:version`)
 
 ### Framework Scripts (`packages/framework/scripts/`, Node built-ins only)
@@ -95,6 +96,7 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 - `detect-drops.mjs` - writes a `dropped-step` finding for each invocation that ended its turn without its `step` call
 - `run-hook.mjs` - lifecycle hook runner
 - `invariants.mjs` - read-only framework invariants over a `.tiki/` snapshot (the eval suite's answer key); run by `/tiki:version` and the release-readiness gate, `--record` appends findings
+- `update-framework.mjs` - `/tiki:update`: finds the install channels (`claude plugin list --json`, `.claude/commands/tiki/`), compares with the latest GitHub release, runs `claude plugin marketplace update` + `plugin update`, then the updated plugin's `bootstrap-scripts.mjs` (plugin channel) or `install.js` (copy channel) in the project; every external command goes through an injected runner (tests fake `claude`/`gh`/`git`)
 - `init-project.mjs` - `/tiki:init`: seeds `.tiki/state.json` + `config.json` if absent, appends `TIKI_GITIGNORE_LINES` to `.gitignore` (mirrored by the desktop's `STARTER_GITIGNORE`, parity test), reports git/remote; registers no hooks
 - `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
 - `legacy-files.mjs` - Tiki v1 leftovers: `LEGACY_COMMAND_NAMES` (install.js and the desktop installer delete these from `.claude/commands/tiki/`), and a read-only check `/tiki:version` runs
