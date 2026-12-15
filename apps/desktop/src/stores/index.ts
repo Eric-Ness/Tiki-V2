@@ -83,6 +83,14 @@ export {
 } from './tikiStateStore';
 
 export {
+  useTikiSyncStatusStore,
+  isTikiDataStale,
+  EMPTY_INVALID_WORK,
+  type InvalidWorkEntry,
+  type SyncChannel,
+} from './tikiSyncStatusStore';
+
+export {
   useToastStore,
   type Toast,
   type ToastType,

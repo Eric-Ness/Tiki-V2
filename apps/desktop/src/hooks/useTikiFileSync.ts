@@ -1,8 +1,18 @@
-// Wires the Rust watcher's `tiki-file-changed` events into the frontend (#234,
-// extracted from App.tsx). On a state change it reloads state.json, emits
-// transition toasts, drives debounced GitHub re-fetches, advances the bulk-YOLO
-// cascade, and syncs tikiStateStore. Release/research changes reload their
-// stores.
+// Keeps the frontend in step with .tiki/ (#234, extracted from App.tsx; made
+// self-recovering in #309).
+//
+// Three triggers re-read .tiki:
+// 1. the Rust watcher's `tiki-file-changed` events (fast path);
+// 2. a 15 s fingerprint poll (mtime/size + state.json content hash) that
+//    reloads only what changed, so edits made while the watcher is down are
+//    still picked up;
+// 3. window focus / document visibility, which re-read state + releases.
+// Every read goes through `runGuardedLoad`, so out-of-order responses and
+// responses for a previous project are dropped, and a failed read marks the
+// data stale and toasts instead of only logging.
+//
+// On a state change it emits transition toasts, drives debounced GitHub
+// re-fetches, advances the bulk-YOLO cascade, and syncs tikiStateStore.
 
 import { useEffect, type Dispatch, type SetStateAction, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -14,15 +24,23 @@ import {
   useTikiReleasesStore,
   useResearchStore,
   useTikiStateStore,
+  useTikiSyncStatusStore,
   type ResearchDocMeta,
   type TikiRelease,
 } from "../stores";
 import { scheduleRefresh } from "../utils/scheduleRefresh";
 import { detectGithubRefreshTriggers } from "../utils/githubRefreshTriggers";
-import { detectStateChanges, syncTikiStateStore, type TikiState } from "../utils/tikiStateSync";
+import {
+  bumpAllPlanNonces,
+  detectStateChanges,
+  runGuardedLoad,
+  syncTikiStateStore,
+  type TikiState,
+} from "../utils/tikiStateSync";
+import { startTikiResync, type TikiFingerprint } from "../utils/tikiResync";
 
 interface FileEvent {
-  type: "stateChanged" | "planChanged" | "releaseChanged" | "researchChanged";
+  type: "stateChanged" | "planChanged" | "releaseChanged" | "researchChanged" | "rescan";
   issueNumber?: number;
   version?: string;
   filename?: string;
@@ -59,86 +77,129 @@ export function useTikiFileSync({
   onStateChange,
 }: UseTikiFileSyncParams): void {
   useEffect(() => {
-    const unlisten = listen<FileEvent>("tiki-file-changed", async (event) => {
-      console.log("File changed:", event.payload);
-      if (event.payload.type === "stateChanged") {
-        try {
-          const projectTikiPath = activeProjectPath ? `${activeProjectPath}/.tiki` : undefined;
-          const currentState = await invoke<TikiState | null>("get_state", {
-            tikiPath: projectTikiPath,
-          });
-          console.log("State reloaded, activeWork keys:", currentState?.activeWork ? Object.keys(currentState.activeWork) : 'none');
-          const prev = prevStateRef.current;
-          detectStateChanges(prev, currentState);
-          // Re-fetch the open detail issue's GitHub state on every state change
-          // so a close-elsewhere (e.g. release-child ship) updates the badge
-          // without reselection (#220, pairs with deriveDisplayStatus).
-          bumpDetailRefresh();
-          // Detect activeWork → history transitions to drive sidebar GitHub
-          // re-fetches (issue close, release ship). Debounced per-surface.
-          if (prev && currentState) {
-            const triggers = detectGithubRefreshTriggers(prev, currentState);
-            if (triggers.issuesRefresh) {
-              scheduleRefresh('issues', () => useIssuesStore.getState().triggerRefetch());
-            }
-            if (triggers.prsRefresh) {
-              scheduleRefresh('prs', () => usePullRequestsStore.getState().triggerRefetch());
-            }
-            if (triggers.releasesRefresh) {
-              scheduleRefresh('releases', () => useReleasesStore.getState().triggerRefetch());
-            }
-            // Bulk-YOLO cascade: advance the queue / pause on failure.
-            onStateChange(prev, currentState);
-          }
-          prevStateRef.current = currentState;
-          setState(currentState);
-          syncTikiStateStore(currentState);
-        } catch (e) {
-          console.error("Failed to reload state:", e);
+    const projectTikiPath = activeProjectPath ? `${activeProjectPath}/.tiki` : undefined;
+
+    const applyState = (currentState: TikiState | null) => {
+      const prev = prevStateRef.current;
+      detectStateChanges(prev, currentState);
+      // Re-fetch the open detail issue's GitHub state on every state change
+      // so a close-elsewhere (e.g. release-child ship) updates the badge
+      // without reselection (#220, pairs with deriveDisplayStatus).
+      bumpDetailRefresh();
+      // Detect activeWork → history transitions to drive sidebar GitHub
+      // re-fetches (issue close, release ship). Debounced per-surface.
+      if (prev && currentState) {
+        const triggers = detectGithubRefreshTriggers(prev, currentState);
+        if (triggers.issuesRefresh) {
+          scheduleRefresh('issues', () => useIssuesStore.getState().triggerRefetch());
         }
-      } else if (event.payload.type === "releaseChanged") {
-        try {
-          const projectTikiPath = activeProjectPath ? `${activeProjectPath}/.tiki` : undefined;
-          // #258: must mirror the sidebar mount loader (ReleasesSection.tsx) by
-          // passing includeArchived:true. This is a full setReleases() replace, so
-          // omitting the flag would drop every shipped release from the store on
-          // any releaseChanged event (a release file is created live then moved to
-          // archive/ during a ship) — leaving stale 'active' badges or vanishing
-          // completed releases until a manual refresh remounts the sidebar.
-          // Completes the #255 archived-aware loading fix (mount path was fixed; this
-          // watcher path was missed).
-          const loadedReleases = await invoke<TikiRelease[]>("load_tiki_releases", {
+        if (triggers.prsRefresh) {
+          scheduleRefresh('prs', () => usePullRequestsStore.getState().triggerRefetch());
+        }
+        if (triggers.releasesRefresh) {
+          scheduleRefresh('releases', () => useReleasesStore.getState().triggerRefetch());
+        }
+        // Bulk-YOLO cascade: advance the queue / pause on failure.
+        onStateChange(prev, currentState);
+      }
+      prevStateRef.current = currentState;
+      setState(currentState);
+      syncTikiStateStore(currentState);
+    };
+
+    const reloadState = () =>
+      runGuardedLoad(
+        "state",
+        activeProjectPath,
+        () => invoke<TikiState | null>("get_state", { tikiPath: projectTikiPath }),
+        applyState,
+      );
+
+    // #258: must mirror the sidebar mount loader (ReleasesSection.tsx) by
+    // passing includeArchived:true. This is a full setReleases() replace, so
+    // omitting the flag would drop every shipped release from the store on
+    // any reload (a release file is created live then moved to archive/ during
+    // a ship) — leaving stale 'active' badges or vanishing completed releases.
+    const reloadReleases = () =>
+      runGuardedLoad(
+        "releases",
+        activeProjectPath,
+        () =>
+          invoke<TikiRelease[]>("load_tiki_releases", {
             tikiPath: projectTikiPath,
             includeArchived: true,
-          });
-          useTikiReleasesStore.getState().setReleases(loadedReleases);
-        } catch (e) {
-          console.error("Failed to reload releases:", e);
+          }),
+        (loaded) => useTikiReleasesStore.getState().setReleases(loaded),
+      );
+
+    const reloadResearch = () =>
+      runGuardedLoad(
+        "research",
+        activeProjectPath,
+        () => invoke<ResearchDocMeta[]>("list_research_docs", { tikiPath: projectTikiPath }),
+        (docs) => useResearchStore.getState().setDocs(docs),
+      );
+
+    const unlisten = listen<FileEvent>("tiki-file-changed", async (event) => {
+      switch (event.payload.type) {
+        case "stateChanged":
+          await reloadState();
+          break;
+        case "releaseChanged":
+          await reloadReleases();
+          break;
+        case "researchChanged":
+          await reloadResearch();
+          break;
+        case "planChanged": {
+          // #256: bump a per-issue nonce so the dependency graph re-derives
+          // plan-based phase progress (and #257's criteria panel) live.
+          const planIssue = event.payload.issueNumber;
+          if (typeof planIssue === "number") {
+            useTikiStateStore.getState().bumpPlanNonce(planIssue);
+          }
+          break;
         }
-      } else if (event.payload.type === "researchChanged") {
-        try {
-          const projectTikiPath = activeProjectPath ? `${activeProjectPath}/.tiki` : undefined;
-          const loadedDocs = await invoke<ResearchDocMeta[]>("list_research_docs", { tikiPath: projectTikiPath });
-          useResearchStore.getState().setDocs(loadedDocs);
-        } catch (e) {
-          console.error("Failed to reload research docs:", e);
-        }
-      } else if (event.payload.type === "planChanged") {
-        // #256: the Rust watcher fires planChanged per issue when a
-        // .tiki/plans/issue-N.json file is written, but this listener
-        // previously had no branch for it, so plan edits were silently
-        // dropped. Bump a per-issue nonce so the dependency graph re-derives
-        // plan-based phase progress (and #257's criteria panel) live, without
-        // a full release re-fetch. EXECUTE writes the plan file as each phase
-        // completes, so this is the live tick source for plan-derived UI.
-        const planIssue = event.payload.issueNumber;
-        if (typeof planIssue === "number") {
-          useTikiStateStore.getState().bumpPlanNonce(planIssue);
-        }
+        case "rescan":
+          // The watcher restarted, hit an error, or .tiki was replaced:
+          // per-file events may have been lost, so re-read everything.
+          await Promise.all([reloadState(), reloadReleases(), reloadResearch()]);
+          bumpAllPlanNonces();
+          break;
       }
     });
 
+    const resync = startTikiResync(
+      {
+        fetchFingerprint: () =>
+          invoke<TikiFingerprint>("get_tiki_fingerprint", { tikiPath: projectTikiPath }),
+        reload: async (diff) => {
+          const jobs: Promise<unknown>[] = [];
+          if (diff.state) jobs.push(reloadState());
+          if (diff.releases) jobs.push(reloadReleases());
+          if (diff.research) jobs.push(reloadResearch());
+          await Promise.all(jobs);
+          if (diff.plans) bumpAllPlanNonces();
+        },
+        isStale: () => {
+          const { failures } = useTikiSyncStatusStore.getState();
+          return {
+            state: "state" in failures,
+            releases: "releases" in failures,
+            research: "research" in failures,
+          };
+        },
+      },
+      {
+        setInterval: (fn, ms) => window.setInterval(fn, ms),
+        clearInterval: (handle) => window.clearInterval(handle as number),
+        focusTarget: window,
+        visibilityTarget: document,
+      },
+    );
+
     return () => {
+      resync.stop();
       unlisten.then((fn) => fn());
     };
   }, [activeProjectPath, prevStateRef, setState, bumpDetailRefresh, onStateChange]);

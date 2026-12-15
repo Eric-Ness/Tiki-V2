@@ -1,0 +1,68 @@
+.tiki-sync-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 0;
+}
+
+.tiki-sync-stale {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: 4px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: 12px;
+}
+
+.tiki-sync-stale-badge,
+.tiki-sync-invalid-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.tiki-sync-stale-badge {
+  border: 1px solid var(--warning-border);
+}
+
+.tiki-sync-invalid-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--error-border);
+  border-radius: 4px;
+  background: var(--error-bg);
+  font-size: 12px;
+}
+
+.tiki-sync-invalid-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.tiki-sync-invalid-badge {
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+}
+
+.tiki-sync-invalid-detail {
+  color: var(--text-secondary);
+}
+
+.tiki-sync-invalid-error {
+  color: var(--error-text);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  word-break: break-word;
+}

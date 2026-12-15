@@ -117,8 +117,12 @@ export function ProjectsSection() {
         await invoke("switch_project", { path: activeProject.path });
         console.log("Switched to project:", activeProject.name);
       } catch (err) {
+        // The backend has already stopped the old project's watcher (#309);
+        // tell the user the new one isn't watched rather than failing silently.
         console.error("Failed to switch project watcher:", err);
-        // Don't show error to user - watcher issues shouldn't block UI
+        useToastStore
+          .getState()
+          .addToast(`Couldn't watch ${activeProject.name} for changes: ${String(err)}`, "warning", 8000);
       }
 
       // Read installed framework version and warn if outdated.
@@ -271,8 +275,8 @@ export function ProjectsSection() {
           const warnings = await invoke<string[]>("init_tiki_project", {
             projectPath: selectedPath,
           });
-          // 2. Switch the watcher — must come AFTER init since switch_project
-          //    hard-requires .tiki to exist.
+          // 2. Switch the watcher to the new project (it would also wait for
+          //    .tiki to appear, but init has just created it).
           await invoke("switch_project", { path: selectedPath });
           // 3. Add to the store and explicitly select the NEW project so it's
           //    highlighted and `activeProjectId` points at it. addProject's
