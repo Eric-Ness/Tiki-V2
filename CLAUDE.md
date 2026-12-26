@@ -98,7 +98,7 @@ Hybrid Markdown + XML format (see `packages/framework/commands/`). Installed cop
 - `invariants.mjs` - read-only framework invariants over a `.tiki/` snapshot (the eval suite's answer key); run by `/tiki:version` and the release-readiness gate, `--record` appends findings
 - `update-framework.mjs` - `/tiki:update`: finds the install channels (`claude plugin list --json`, `.claude/commands/tiki/`), compares with the latest GitHub release, runs `claude plugin marketplace update` + `plugin update`, then the updated plugin's `bootstrap-scripts.mjs` (plugin channel) or `install.js` (copy channel) in the project; every external command goes through an injected runner (tests fake `claude`/`gh`/`git`)
 - `init-project.mjs` - `/tiki:init`: seeds `.tiki/state.json` + `config.json` if absent, appends `TIKI_GITIGNORE_LINES` to `.gitignore` (mirrored by the desktop's `STARTER_GITIGNORE`, parity test), reports git/remote; registers no hooks
-- `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/`
+- `bootstrap-scripts.mjs` - plugin `SessionStart` hook that copies scripts to `.claude/tiki/scripts/` at the project root (nearest `.git`, then `.tiki`), never in the subfolder a session is in
 - `legacy-files.mjs` - Tiki v1 leftovers: `LEGACY_COMMAND_NAMES` (install.js and the desktop installer delete these from `.claude/commands/tiki/`), and a read-only check `/tiki:version` runs
 - `mark-audited.mjs` - legacy (folded into `plan.mjs audited`)
 - `migrate-stale-artifacts.mjs` - one-time #300 cleanup

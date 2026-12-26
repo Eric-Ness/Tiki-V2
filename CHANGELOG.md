@@ -8,6 +8,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+- The plugin's SessionStart hook (`bootstrap-scripts.mjs`) installs its scripts at the project root. It used the session's current folder, so a session started or resumed in a subfolder got a stray `.claude/tiki/scripts/` there. In a subfolder it now prints where to run the scripts from.
+
 ---
 
 ## [v1.1.2] — 2026-12-15

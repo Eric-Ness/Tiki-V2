@@ -13,6 +13,12 @@
  *   .claude/tiki/scripts/*.mjs   ← every sibling .mjs of this file (including itself)
  *   .claude/tiki/scripts/.version ← idempotency marker (plugin version)
  *
+ * "The project" is the root, not the folder the session is in: a session started
+ * or resumed in a subfolder must not get its own .claude/ there. See
+ * findProjectRoot. Command bodies use a path relative to the session's folder, so
+ * in a subfolder the hook prints where to run them from (SessionStart stdout
+ * reaches Claude as context).
+ *
  * Hard constraints (a SessionStart hook fires in EVERY project the user opens,
  * Tiki or not):
  *   - NEVER create `.tiki/` as a side effect. `.tiki/.framework-version` is
@@ -22,7 +28,8 @@
  *     every project. Any degraded condition (missing plugin.json, copy error)
  *     prints a warning to stderr and exits 0.
  *   - Silent no-op (no output at all) when `.version` already matches the
- *     plugin version, so healthy sessions see zero noise.
+ *     plugin version, so healthy sessions see zero noise. One exception: the
+ *     run-from-the-root line, in a subfolder of a project that has .tiki/.
  *   - Does NOT touch `.claude/settings.json` — on the plugin channel the
  *     reconciler hook is already delivered via hooks/hooks.json.
  *
@@ -30,8 +37,9 @@
  * copy-install channel). Node built-ins only.
  */
 
-import { existsSync, mkdirSync, copyFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, mkdirSync, copyFileSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 
@@ -39,7 +47,39 @@ function warn(msg) {
   process.stderr.write(`tiki bootstrap: ${msg}\n`);
 }
 
+/** `start` or its nearest parent holding `entry`; the home folder never counts as a parent. */
+function nearestWith(entry, start) {
+  const home = resolve(homedir());
+  for (let dir = start; ; dir = dirname(dir)) {
+    if ((dir === start || dir !== home) && existsSync(join(dir, entry))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * The folder that gets .claude/tiki/scripts/. Starts from CLAUDE_PROJECT_DIR
+ * (set for hooks: where the session began, unaffected by a later `cd`), else
+ * the cwd. `.git` first, as in state.mjs resolveTikiPath, then `.tiki` for a
+ * project without git, else the start folder itself. A linked worktree (`.git`
+ * file) is its own root here: commands run inside it.
+ */
+function findProjectRoot() {
+  const fromEnv = process.env.CLAUDE_PROJECT_DIR;
+  const start = resolve(fromEnv && existsSync(fromEnv) ? fromEnv : process.cwd());
+  return nearestWith('.git', start) ?? nearestWith('.tiki', start) ?? start;
+}
+
 function bootstrap() {
+  const root = findProjectRoot();
+  const hasTiki = existsSync(join(root, '.tiki'));
+  // Real paths: Windows can spell one folder as c:\x and C:\x.
+  const inSubfolder = realpathSync.native(process.cwd()) !== realpathSync.native(root);
+  const hint = () => {
+    if (inSubfolder) {
+      process.stdout.write(`tiki: this session is not in the project root. Run .claude/tiki/scripts/ commands from ${root}\n`);
+    }
+  };
+
   // This file lives in the plugin's scripts/ dir (identical layout in the
   // monorepo: packages/framework/scripts/). Plugin root is its parent.
   const scriptsSource = dirname(fileURLToPath(import.meta.url));
@@ -59,11 +99,12 @@ function bootstrap() {
     version = 'unknown';
   }
 
-  const target = join(process.cwd(), '.claude', 'tiki', 'scripts');
+  const target = join(root, '.claude', 'tiki', 'scripts');
   const marker = join(target, '.version');
 
   // Idempotency: skip silently (no output) when already installed at this version.
   if (existsSync(marker) && readFileSync(marker, 'utf8') === version) {
+    if (hasTiki) hint();
     return;
   }
 
@@ -73,13 +114,13 @@ function bootstrap() {
   }
   writeFileSync(marker, version);
   process.stdout.write(`tiki: installed framework scripts -> .claude/tiki/scripts/ (v${version})\n`);
+  hint();
 
   // Stamp the framework version for consumers (desktop app, /tiki:version) —
   // but ONLY if the project already has a .tiki/ dir. Never create .tiki/ here.
-  const tikiDir = join(process.cwd(), '.tiki');
-  if (existsSync(tikiDir)) {
+  if (hasTiki) {
     // No trailing newline — matches install.js.
-    writeFileSync(join(tikiDir, '.framework-version'), version);
+    writeFileSync(join(root, '.tiki', '.framework-version'), version);
   }
 }
 
