@@ -40,7 +40,7 @@ export interface TikiState {
 // arguments that would otherwise trigger infinite re-render loops via useEffect
 // dep instability (same bug class as #210 — see #212).
 export const EMPTY_RECENT_ISSUES: Array<{ number: number; title?: string; completedAt: string }> = [];
-const EMPTY_RECENT_RELEASES: CompletedRelease[] = [];
+export const EMPTY_RECENT_RELEASES: CompletedRelease[] = [];
 
 // Normalize raw history.recentReleases (where `issues` may be absent) into the
 // store's CompletedRelease shape (`issues: number[]`). Returns the stable
@@ -249,7 +249,8 @@ export function detectStateChanges(
       const oldPhase = oldItem.phase;
       const newPhase = newItem.phase;
       if (oldPhase && newPhase && oldPhase.current !== newPhase.current && newPhase.current > oldPhase.current) {
-        addToast(`Phase ${newPhase.current}/${newPhase.total} completed`, 'success', 4000);
+        // `current` is written when a phase STARTS, so the finished one is the old pointer.
+        addToast(`Phase ${oldPhase.current}/${newPhase.total} completed`, 'success', 4000);
       }
     }
 
@@ -261,9 +262,14 @@ export function detectStateChanges(
     }
   }
 
-  // Detect work removed from activeWork (completed and moved to history)
+  // Detect work that shipped: gone from activeWork AND newly recorded in history.
+  // Gone without a new record means it was removed by hand, not shipped.
+  const completedAt = (state: TikiState, n: number) =>
+    state.history?.recentIssues?.find((r) => r.number === n)?.completedAt;
   for (const [workId, oldItem] of Object.entries(oldWork)) {
-    if (!newWork[workId] && oldItem.type === 'issue') {
+    if (newWork[workId] || oldItem.type !== 'issue') continue;
+    const shippedAt = completedAt(newState, oldItem.issue.number);
+    if (shippedAt && shippedAt !== completedAt(oldState, oldItem.issue.number)) {
       addToast(`Issue #${oldItem.issue.number} shipped`, 'success', 5000);
     }
   }

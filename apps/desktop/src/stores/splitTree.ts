@@ -73,7 +73,7 @@ export const removeFromTree = (
 
   const newChildren: SplitTreeNode[] = [];
   const newSizes: number[] = [];
-  let removedIndex = -1;
+  let changed = false;
 
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
@@ -81,15 +81,17 @@ export const removeFromTree = (
 
     if (result === null) {
       // This child was removed
-      removedIndex = i;
+      changed = true;
     } else {
+      // A nested removal hands back a new subtree; it must reach the root too.
+      if (result !== child) changed = true;
       newChildren.push(result);
       newSizes.push(node.sizes[i]);
     }
   }
 
   // If nothing was removed, return unchanged
-  if (removedIndex === -1) {
+  if (!changed) {
     return node;
   }
 

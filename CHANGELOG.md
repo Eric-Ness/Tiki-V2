@@ -8,6 +8,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+- Desktop: closing a terminal pane inside a nested split now closes it. The close button did nothing there, because the change was dropped one level up the split tree.
+- Desktop: the "Phase N/M completed" toast names the phase that finished, not the one that just started.
+- Desktop: removing a work item by hand no longer shows an "Issue #N shipped" toast. The toast now needs a new completion record in history.
+
+### Tests
+- Line coverage: `packages/shared` 59% → 99%, desktop frontend 19% → 34% (all source files counted). New tests cover the stores, saved-state migrations, the `.tiki` sync hooks, the updater, dependency-graph logic, sidebar and board cards, and the command palette's actions.
+
 ---
 
 ## [v1.1.2] — 2026-12-15
