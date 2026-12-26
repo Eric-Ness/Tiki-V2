@@ -516,7 +516,7 @@ end-to-end or notices when a report was dropped.
 |---|---|---|
 | `packages/shared` (vitest) | `pnpm test:ts` | types, `canTransition`, schema↔Rust enum parity |
 | `packages/framework/__tests__` (node:test) | `pnpm test` | shims, reconciler, hook runner, executable criteria / red check / lock hook / SHIP gate (`executable-criteria.test.mjs`), source-scan guards (commands-sync; command coverage: step pairings, no raw transition/journal calls, fail/pause at every error branch, stop rule after every shim block; plugin distribution, release readiness), `step` / prompt-hook / drop-detection (`step-boundary.test.mjs`), drift harness |
-| `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures, read-path recovery (`tikiReadPath.test.ts`) |
+| `apps/desktop` (vitest) | `pnpm test:ts` | stores, derivation, kanban routing, drift fixtures, read-path recovery (`tikiReadPath.test.ts`), components in jsdom (`*.dom.test.tsx`) |
 | `apps/desktop/src-tauri` (cargo) | `pnpm test:rust` | state format compatibility, per-entry state loading, transitions, fs utils, drift fixtures through IPC, live watcher recovery against a temp dir |
 
 Golden fixtures: `packages/shared/fixtures/tiki-workspaces/` (12 workspaces; `evidence-criteria` pins the #314 evidence rule) and

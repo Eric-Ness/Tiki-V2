@@ -123,7 +123,8 @@ function App() {
   const prs = usePullRequestsStore((s) => s.prs);
 
   // Get the selected issue/release objects
-  const [fetchedIssue, setFetchedIssue] = useState<GitHubIssue | null>(null);
+  // Tagged with its project and number, so it is never shown for another selection.
+  const [fetchedIssue, setFetchedIssue] = useState<{ projectId: string; issue: GitHubIssue } | null>(null);
   // Bumped on every state.json change so the on-demand issue fetch below
   // re-runs and the detail GitHub badge updates without a reselection (#220).
   const [detailRefreshNonce, setDetailRefreshNonce] = useState(0);
@@ -133,7 +134,11 @@ function App() {
   const issueFromStore = selectedIssue
     ? issues.find((i) => i.number === selectedIssue) ?? null
     : null;
-  const selectedIssueData = issueFromStore ?? fetchedIssue;
+  const selectedIssueData =
+    issueFromStore ??
+    (fetchedIssue?.projectId === activeProjectId && fetchedIssue.issue.number === selectedIssue
+      ? fetchedIssue.issue
+      : null);
   const selectedReleaseData = selectedRelease
     ? releases.find((r) => r.tagName === selectedRelease)
     : null;
@@ -159,10 +164,10 @@ function App() {
       number: selectedIssue,
       projectPath: activeProject?.path ?? null,
     })
-      .then((issue) => { if (!cancelled) setFetchedIssue(issue); })
+      .then((issue) => { if (!cancelled) setFetchedIssue({ projectId: activeProjectId, issue }); })
       .catch((err) => { console.error("Failed to fetch issue:", err); });
     return () => { cancelled = true; };
-  }, [selectedIssue, issueFromStore, activeProject?.path, detailRefreshNonce]);
+  }, [selectedIssue, issueFromStore, activeProject?.path, activeProjectId, detailRefreshNonce]);
 
   // Get work context for selected issue
   const selectedIssueWork = selectedIssue
@@ -435,18 +440,21 @@ function App() {
         >
           <div className="detail-content">
             <Suspense fallback={<div className="view-loading">Loading…</div>}>
+              {/* Keyed per item: "Confirm Close", an open plan editor or a typed
+                  comment must not carry over to the next issue. */}
               {selectedIssueData ? (
                 <IssueDetail
+                  key={`${activeProjectId}:${selectedIssueData.number}`}
                   issue={selectedIssueData}
                   work={selectedIssueWork}
                   stale={staleFlags?.[`issue:${selectedIssue}`] ?? false}
                 />
               ) : selectedPrData ? (
-                <PullRequestDetail pr={selectedPrData} />
+                <PullRequestDetail key={`${activeProjectId}:${selectedPrData.number}`} pr={selectedPrData} />
               ) : selectedReleaseData ? (
                 <ReleaseDetail release={selectedReleaseData} />
               ) : selectedTikiReleaseData ? (
-                <TikiReleaseDetail release={selectedTikiReleaseData} />
+                <TikiReleaseDetail key={`${activeProjectId}:${selectedTikiReleaseData.version}`} release={selectedTikiReleaseData} />
               ) : selectedResearchDoc ? (
                 <ResearchDetail filename={selectedResearchDoc} projectPath={activeProject?.path} />
               ) : (

@@ -290,15 +290,15 @@ export const useTerminalStore = create<TerminalStore>()(
         }),
 
       updateTabStatus: (id, status) =>
+        // Search every project: terminals of the hidden ones keep running (#296).
         set((state) => {
-          const projectId = getProjectId();
-          const tabs = state.tabsByProject[projectId] ?? [];
+          const owner = Object.entries(state.tabsByProject).find(([, tabs]) => tabs.some((t) => t.id === id));
+          if (!owner) return state;
+          const [projectId, tabs] = owner;
           return {
             tabsByProject: {
               ...state.tabsByProject,
-              [projectId]: tabs.map((t) =>
-                t.id === id ? { ...t, status } : t
-              ),
+              [projectId]: tabs.map((t) => (t.id === id ? { ...t, status } : t)),
             },
           };
         }),

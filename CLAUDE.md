@@ -28,6 +28,7 @@ pnpm clean                # Clean all build outputs
 pnpm tauri:dev            # Run desktop app in dev mode
 pnpm tauri:build          # Build desktop binary
 pnpm lint                 # ESLint
+pnpm test:coverage        # Vitest with a coverage report (coverage/)
 
 # Windows requirement: Run Tauri dev from "x64 Native Tools Command Prompt for VS 2022"
 ```
@@ -67,6 +68,8 @@ Full architecture, writers table, transition table and reconciler rules: [docs/D
 - `src-tauri/src/state.rs` - serde types for `.tiki/` files (lenient legacy shims)
 - `src-tauri/src/fs_utils.rs` - resilient JSON reads, atomic writes
 - `src-tauri/src/github/` - all GitHub access via `gh`; `src-tauri/src/terminal/` - PTY
+
+**Component tests** (`src/components/__tests__/*.dom.test.tsx`) use jsdom + Testing Library and opt in with `// @vitest-environment jsdom` on line 1; other tests run in plain node. `dom.tsx` there holds the fake backend (`backend({command: answer})`, `calls(command)`) and cleans up after each test.
 
 ### Framework Commands
 

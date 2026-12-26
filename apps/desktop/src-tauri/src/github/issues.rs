@@ -333,8 +333,19 @@ pub fn enhance_issue_description(
 /// - project_path: Optional path to the project directory. If not provided, uses current working directory.
 #[tauri::command]
 pub fn close_github_issue(number: u32, project_path: Option<String>) -> Result<(), String> {
+    set_issue_state("close", number, project_path)
+}
+
+/// Reopen a closed GitHub issue. Same parameters as `close_github_issue`.
+#[tauri::command]
+pub fn reopen_github_issue(number: u32, project_path: Option<String>) -> Result<(), String> {
+    set_issue_state("reopen", number, project_path)
+}
+
+/// Run `gh issue <action> <number>`; `action` is `close` or `reopen`.
+fn set_issue_state(action: &str, number: u32, project_path: Option<String>) -> Result<(), String> {
     let mut cmd = hidden_command("gh");
-    cmd.args(["issue", "close", &number.to_string()]);
+    cmd.args(["issue", action, &number.to_string()]);
 
     if let Some(path) = project_path {
         cmd.current_dir(path);
@@ -362,7 +373,7 @@ pub fn close_github_issue(number: u32, project_path: Option<String>) -> Result<(
                     .to_string(),
             );
         }
-        return Err(format!("Failed to close issue: {}", stderr));
+        return Err(format!("Failed to {} issue: {}", action, stderr));
     }
 
     Ok(())

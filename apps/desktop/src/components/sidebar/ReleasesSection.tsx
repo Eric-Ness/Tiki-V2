@@ -1,5 +1,6 @@
-import { useEffect, useCallback, useMemo } from "react";
+import { useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { compareSemver } from "@tiki/shared";
 import { CollapsibleSection } from "../ui/CollapsibleSection";
 import { ReleaseDialog } from "../releases";
@@ -7,6 +8,7 @@ import { useContextMenu, ContextMenu, type ContextMenuEntry } from "../ui/Contex
 import {
   useReleasesStore,
   useDetailStore,
+  useToastStore,
   useTikiReleasesStore,
   useProjectsStore,
   useReleaseDialogStore,
@@ -166,8 +168,6 @@ export function ReleasesSection() {
   // Tiki releases store
   const tikiReleases = useTikiReleasesStore((state) => state.releases);
   const setTikiReleases = useTikiReleasesStore((state) => state.setReleases);
-  const addTikiRelease = useTikiReleasesStore((state) => state.addRelease);
-  const updateTikiRelease = useTikiReleasesStore((state) => state.updateRelease);
 
   // Projects store
   const activeProject = useProjectsStore((state) =>
@@ -181,8 +181,13 @@ export function ReleasesSection() {
   const openDialog = useReleaseDialogStore((state) => state.openDialog);
   const closeDialog = useReleaseDialogStore((state) => state.closeDialog);
 
+  const beginGitHubRequest = useLatestRequest(activeProject?.path);
+  const beginTikiRequest = useLatestRequest(activeProject?.path);
+
   // Load Tiki releases from disk on mount
   const loadTikiReleases = useCallback(async () => {
+    const isCurrent = beginTikiRequest();
+    if (!isCurrent()) return;
     try {
       const tikiPath = tikiPathFor(activeProject);
       // includeArchived:true so SHIPPED releases (whose def file was moved to
@@ -193,23 +198,39 @@ export function ReleasesSection() {
         tikiPath,
         includeArchived: true,
       });
-      setTikiReleases(loadedReleases);
+      if (isCurrent()) setTikiReleases(loadedReleases);
     } catch (err) {
       console.error("Failed to load Tiki releases:", err);
     }
-  }, [setTikiReleases, activeProject]);
+  }, [setTikiReleases, activeProject, beginTikiRequest]);
 
-  // Save release to disk
-  const saveTikiRelease = useCallback(async (release: TikiRelease) => {
+  // The dialog belongs to one project: a switch closes it. The counter tells a
+  // save that ends later that its dialog is gone, even after switching back.
+  const projectPath = activeProject?.path;
+  const projectVisit = useRef(0);
+  useEffect(() => {
+    projectVisit.current += 1;
+    return closeDialog;
+  }, [projectPath, closeDialog]);
+
+  // Save a release to disk, then reload the list from there. The backend decides
+  // (under the state lock) whether the version is free and a rename is allowed.
+  // False when nothing was saved.
+  const saveTikiRelease = useCallback(async (release: TikiRelease, oldVersion?: string): Promise<boolean> => {
+    const toast = (message: string) => useToastStore.getState().addToast(message, "error", 6000);
     try {
-      const tikiPath = tikiPathFor(activeProject);
-      await invoke("save_tiki_release", { release, tikiPath });
+      await invoke("save_tiki_release", { release, oldVersion: oldVersion ?? null, tikiPath: tikiPathFor(activeProject) });
     } catch (err) {
-      console.error("Failed to save Tiki release:", err);
+      toast(`Could not save release ${release.version}: ${String(err)}`);
+      return false;
     }
-  }, [activeProject]);
+    await loadTikiReleases(); // does nothing if the project changed meanwhile
+    return true;
+  }, [activeProject, loadTikiReleases]);
 
   const fetchReleases = useCallback(async () => {
+    const isCurrent = beginGitHubRequest();
+    if (!isCurrent()) return;
     // Don't fetch GitHub releases if no project is selected
     if (!activeProject) {
       setReleases([]);
@@ -224,6 +245,7 @@ export function ReleasesSection() {
     try {
       // First check if gh is authenticated
       const isAuthenticated = await invoke<boolean>("check_gh_auth");
+      if (!isCurrent()) return;
 
       if (!isAuthenticated) {
         setError("Not authenticated with GitHub. Run 'gh auth login' in your terminal.");
@@ -237,16 +259,18 @@ export function ReleasesSection() {
         projectPath: activeProject.path,
       });
 
+      if (!isCurrent()) return;
       setReleases(fetchedReleases);
       setLastFetched(new Date().toISOString());
     } catch (err) {
+      if (!isCurrent()) return;
       const errorMessage = String(err);
       setError(errorMessage);
       setReleases([]);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [activeProject, setReleases, setLoading, setError, clearError, setLastFetched, refetchCounter]);
+  }, [activeProject, setReleases, setLoading, setError, clearError, setLastFetched, refetchCounter, beginGitHubRequest]);
 
   const setSelectedRelease = useDetailStore((state) => state.setSelectedRelease);
   const projectId = useProjectsStore((state) => state.activeProjectId) ?? 'default';
@@ -358,6 +382,7 @@ export function ReleasesSection() {
   };
 
   const handleDialogSave = async (release: Omit<TikiRelease, "createdAt" | "updatedAt">) => {
+    const visit = projectVisit.current;
     if (editingRelease) {
       // Update existing release
       const updatedRelease: TikiRelease = {
@@ -365,18 +390,16 @@ export function ReleasesSection() {
         ...release,
         updatedAt: new Date().toISOString(),
       };
-      updateTikiRelease(editingRelease.version, updatedRelease);
-      await saveTikiRelease(updatedRelease);
+      if (!(await saveTikiRelease(updatedRelease, editingRelease.version))) return;
     } else {
       // Add new release
       const newRelease: TikiRelease = {
         ...release,
         createdAt: new Date().toISOString(),
       };
-      addTikiRelease(newRelease);
-      await saveTikiRelease(newRelease);
+      if (!(await saveTikiRelease(newRelease))) return;
     }
-    handleDialogClose();
+    if (visit === projectVisit.current) handleDialogClose();
   };
 
   const releaseIcon = (
@@ -553,6 +576,8 @@ export function ReleasesSection() {
       </CollapsibleSection>
 
       <ReleaseDialog
+        // Fresh state per project: a pending save must not lock the next one's dialog.
+        key={projectPath}
         isOpen={isDialogOpen}
         onClose={handleDialogClose}
         onSave={handleDialogSave}

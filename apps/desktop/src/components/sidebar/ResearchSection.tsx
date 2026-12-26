@@ -1,5 +1,6 @@
 import { useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { CollapsibleSection } from "../ui/CollapsibleSection";
 import { useProjectsStore, useDetailStore } from "../../stores";
 import { useResearchStore, type ResearchDocMeta } from "../../stores/researchStore";
@@ -50,7 +51,11 @@ export function ResearchSection() {
   );
   const setSelectedResearchDoc = useDetailStore((state) => state.setSelectedResearchDoc);
 
+  const beginRequest = useLatestRequest(activeProject?.path);
+
   const loadResearchDocs = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     if (!activeProject) {
       setDocs([]);
       clearError();
@@ -64,14 +69,15 @@ export function ResearchSection() {
     try {
       const tikiPath = tikiPathFor(activeProject);
       const loaded = await invoke<ResearchDocMeta[]>("list_research_docs", { tikiPath });
-      setDocs(loaded);
+      if (isCurrent()) setDocs(loaded);
     } catch (err) {
+      if (!isCurrent()) return;
       setError(String(err));
       setDocs([]);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [activeProject, setDocs, setLoading, setError, clearError]);
+  }, [activeProject, beginRequest, setDocs, setLoading, setError, clearError]);
 
   useEffect(() => {
     loadResearchDocs();

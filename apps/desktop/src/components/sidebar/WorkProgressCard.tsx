@@ -163,7 +163,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
       role={isIssue ? 'button' : undefined}
       tabIndex={isIssue ? 0 : undefined}
       onKeyDown={isIssue ? (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
           handleCardClick();
         }

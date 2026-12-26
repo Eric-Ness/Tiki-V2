@@ -51,11 +51,15 @@ export const KanbanCard = memo(function KanbanCard({ issue, workItem, isSelected
 
   const handleCheckboxClick = (e: React.MouseEvent<HTMLInputElement>) => {
     e.stopPropagation();
-    if (e.shiftKey) {
-      // Shift-click: range select. Prevent the default toggle that
-      // onChange would also produce — rangeSelect handles selection.
-      e.preventDefault();
+  };
+
+  // Shift+click selects the range. Decided here, not in onClick: React still
+  // fires onChange after preventDefault(), which toggled the clicked issue off.
+  const handleSelectChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if ((e.nativeEvent as MouseEvent).shiftKey) {
       rangeSelect(surfaceKey, surfaceIssueNumbers, issue.number);
+    } else {
+      toggleBatchSelection(issue.number, surfaceKey);
     }
   };
   const contextMenu = useContextMenu();
@@ -168,13 +172,18 @@ export const KanbanCard = memo(function KanbanCard({ issue, workItem, isSelected
         onContextMenu={handleContextMenu}
         {...listeners}
         {...attributes}
+        // Space and Enter pick a card up, but only from the card itself: on its
+        // checkbox or buttons they keep their normal meaning.
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget) listeners?.onKeyDown?.(e);
+        }}
       >
         <div className="kanban-card-header">
           <input
             type="checkbox"
             className="kanban-card-select"
             checked={isBatchSelected}
-            onChange={() => toggleBatchSelection(issue.number, surfaceKey)}
+            onChange={handleSelectChange}
             onClick={handleCheckboxClick}
             onPointerDown={(e) => e.stopPropagation()}
             aria-label={`Select issue #${issue.number}`}

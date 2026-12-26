@@ -509,17 +509,18 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
   }
 
   function addCriterion() {
-    setDraft((d) => ({
-      ...d,
-      successCriteria: [
-        ...d.successCriteria,
-        {
-          id: "SC" + (d.successCriteria.length + 1),
-          category: "",
-          description: "",
-        },
-      ],
-    }));
+    setDraft((d) => {
+      // Next number after the highest one in use: the count would repeat an id
+      // once a criterion has been removed.
+      const used = d.successCriteria.map((c) => Number(/^SC(\d+)$/.exec(c.id)?.[1] ?? 0));
+      return {
+        ...d,
+        successCriteria: [
+          ...d.successCriteria,
+          { id: "SC" + (Math.max(0, ...used) + 1), category: "", description: "" },
+        ],
+      };
+    });
   }
 
   function removeCriterion(idx: number) {

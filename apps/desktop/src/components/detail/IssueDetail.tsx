@@ -15,6 +15,7 @@ import { Skeleton } from "../ui/Skeleton";
 import { formatDuration, calculatePhaseDuration, calculateTotalDuration } from "../../utils/duration";
 import { useElapsedTimer } from "../../hooks/useElapsedTimer";
 import "./DetailPanel.css";
+import { isPrLinkedToIssue } from "../../utils/linkedPrs";
 import { tikiPathFor } from "../../utils/tikiPath";
 import { toEditorPlan } from "../../utils/editorPlan";
 import type { PlanCriterionLike } from "../../utils/criteriaVerification";
@@ -165,17 +166,21 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   // writes. `hasWork` still reloads when tracking starts or stops.
   const hasWork = !!work;
   useEffect(() => {
+    let cancelled = false;
     const tikiPath = tikiPathFor(activeProject);
     setLoadingPlan(true);
     invoke<TikiPlan | null>("get_plan", { issueNumber: issue.number, tikiPath })
       .then((data) => {
+        if (cancelled) return;
         setPlan(data ?? null);
         setLoadingPlan(false);
       })
       .catch(() => {
+        if (cancelled) return;
         setPlan(null);
         setLoadingPlan(false);
       });
+    return () => { cancelled = true; };
   }, [issue.number, planNonce, hasWork, activeProject?.path]);
 
   // Convert TikiPlan (loose IPC shape) → EditorPlan (strict shape used by
@@ -187,29 +192,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
   );
 
   // Find PRs linked to this issue
-  const linkedPrs = prs.filter((pr) => {
-    const issueNum = String(issue.number);
-    // Check body for linking keywords
-    if (pr.body) {
-      const bodyLower = pr.body.toLowerCase();
-      const patterns = [
-        `fixes #${issueNum}`,
-        `closes #${issueNum}`,
-        `resolves #${issueNum}`,
-        `fix #${issueNum}`,
-        `close #${issueNum}`,
-        `resolve #${issueNum}`,
-      ];
-      if (patterns.some((p) => bodyLower.includes(p))) {
-        return true;
-      }
-    }
-    // Check branch name for issue number
-    if (pr.headRefName.includes(issueNum)) {
-      return true;
-    }
-    return false;
-  });
+  const linkedPrs = prs.filter((pr) => isPrLinkedToIssue(pr, issue.number));
 
   // Canonical display status — single source of truth shared with the Kanban
   // board and pipeline timeline (#222). The badge text, pipeline rendering, and

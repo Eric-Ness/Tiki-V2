@@ -39,7 +39,7 @@ function SplitControls({ tabId, terminalId, showClose }: SplitControlsProps) {
       <button
         className="terminal-split-btn"
         onClick={handleSplit('vertical')}
-        title="Split vertically (Ctrl+Shift+V)"
+        title="Split vertically (Ctrl+Shift+\)"
       >
         ⬒
       </button>
@@ -91,27 +91,30 @@ export function TerminalSplit({ tabId, node }: TerminalSplitProps) {
     );
   }
 
-  // Get panel IDs for children
-  const getPanelId = (child: SplitTreeNode) =>
-    child.type === 'terminal' ? child.terminalId : child.id;
+  // A panel is named by its place in the split, not by what it shows. Splitting
+  // a pane swaps a terminal for a nested split in the same place, and
+  // react-resizable-panels throws ("Previous layout not found") when a panel is
+  // replaced by one with another id; React keys that follow the content cause the
+  // same error. A split always has two children (closing one collapses it), so no
+  // pane ever moves to another place. The Group is keyed, because closing a pane
+  // can put a different split in this position.
+  const getPanelId = (index: number) => `${node.id}-${index}`;
 
   const handleLayoutChange = (layout: Layout) => {
     // Convert layout map to sizes array in the same order as children
-    const sizes = node.children.map((child) => {
-      const panelId = getPanelId(child);
-      return layout[panelId] ?? 50;
-    });
+    const sizes = node.children.map((_, index) => layout[getPanelId(index)] ?? 50);
     updateSplitSizes(tabId, node.id, sizes);
   };
 
   return (
     <Group
+      key={node.id}
       orientation={node.direction}
       onLayoutChange={handleLayoutChange}
       className="terminal-split-group"
     >
       {node.children.map((child, index) => {
-        const panelId = getPanelId(child);
+        const panelId = getPanelId(index);
         return (
           <Fragment key={panelId}>
             <Panel

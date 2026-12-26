@@ -63,10 +63,11 @@ function DependencyGraphInner() {
   // Auto-select the first active release, or the first release
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
   useEffect(() => {
-    if (selectedVersion) return;
+    // Pick again when the selection is gone (deleted, or another project's).
+    if (selectedVersion && sortedReleases.some((r) => r.version === selectedVersion)) return;
     const active = sortedReleases.find((r) => r.status === 'active');
     if (active) setSelectedVersion(active.version);
-    else if (sortedReleases.length > 0) setSelectedVersion(sortedReleases[0].version);
+    else setSelectedVersion(sortedReleases[0]?.version ?? null);
   }, [sortedReleases, selectedVersion]);
 
   const [showCriticalPath, setShowCriticalPath] = useState(false);

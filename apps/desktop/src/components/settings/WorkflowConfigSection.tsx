@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { useProjectsStore, useToastStore } from "../../stores";
 import {
   AUTO_HEAL_CATEGORIES,
@@ -35,23 +36,32 @@ export function WorkflowConfigSection() {
   const [dirty, setDirty] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const beginRequest = useLatestRequest(tikiPath);
+
   const load = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     setLoading(true);
     setLoadError(null);
     try {
       const result = await invoke<ConfigReadResult>("read_tiki_config", {
         tikiPath,
       });
+      if (!isCurrent()) return;
       setRawConfig(result.config);
       setForm(configToForm(result.config));
       setWarnings(result.warnings ?? []);
       setDirty(false);
     } catch (e) {
+      if (!isCurrent()) return;
+      // No form: it would still hold the previous project's values, and Save
+      // would write them into this project.
+      setForm(null);
       setLoadError(String(e));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [tikiPath]);
+  }, [tikiPath, beginRequest]);
 
   useEffect(() => {
     void load();
@@ -80,6 +90,7 @@ export function WorkflowConfigSection() {
 
   const handleSave = useCallback(async () => {
     if (!form) return;
+    const isCurrent = beginRequest();
     setSaving(true);
     try {
       const payload = formToConfig(form, rawConfig);
@@ -87,17 +98,18 @@ export function WorkflowConfigSection() {
         config: payload,
         tikiPath,
       });
+      addToast("Workflow config saved", "success");
+      if (!isCurrent()) return;
       setRawConfig(result.config);
       setForm(configToForm(result.config));
       setWarnings(result.warnings ?? []);
       setDirty(false);
-      addToast("Workflow config saved", "success");
     } catch (e) {
       addToast(`Failed to save config: ${e}`, "error");
     } finally {
       setSaving(false);
     }
-  }, [form, rawConfig, tikiPath, addToast]);
+  }, [form, rawConfig, tikiPath, addToast, beginRequest]);
 
   if (loading || !form) {
     return (
