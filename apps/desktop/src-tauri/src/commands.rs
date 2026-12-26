@@ -464,25 +464,31 @@ fn release_key(version: &str) -> String {
 }
 
 /// The definition file of a release: live before archived, and the exact name
-/// before one that differs in case or the "v".
-fn find_release_file(releases_dir: &Path, version: &str) -> Option<PathBuf> {
+/// before one that differs in case or the "v". A folder that cannot be read is an
+/// error: taking it for empty could overwrite a release in it.
+fn find_release_file(releases_dir: &Path, version: &str) -> Result<Option<PathBuf>, String> {
     let exact = release_file_name(version);
     let key = release_key(&exact);
     for dir in [releases_dir.to_path_buf(), releases_dir.join("archive")] {
-        // Either folder may be missing: then nothing is in it.
-        let mut same: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .filter(|name| release_key(name) == key)
-            .collect();
+        let unreadable = |e: std::io::Error| format!("could not read {:?}: {}", dir, e);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(e)),
+        };
+        let mut same = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(unreadable)?.file_name().to_string_lossy().to_string();
+            if release_key(&name) == key {
+                same.push(name);
+            }
+        }
         same.sort_by_key(|name| *name != exact);
         if let Some(name) = same.first() {
-            return Some(dir.join(name));
+            return Ok(Some(dir.join(name)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Create or edit a Tiki release. `old_version` is the version being edited,
@@ -509,7 +515,7 @@ pub fn save_tiki_release(
     fs_utils::with_state_lock(&path, || {
         let old_file = match old_version.as_deref() {
             Some(old) => Some(
-                find_release_file(&releases_dir, old)
+                find_release_file(&releases_dir, old)?
                     .ok_or_else(|| format!("release {} no longer exists", old))?,
             ),
             None => None,
@@ -519,7 +525,7 @@ pub fn save_tiki_release(
         if old_version.as_deref() == Some(release.version.as_str()) {
             file_path = old_file.clone().unwrap_or(file_path);
         } else {
-            if let Some(taken) = find_release_file(&releases_dir, &release.version) {
+            if let Some(taken) = find_release_file(&releases_dir, &release.version)? {
                 let name = taken.file_stem().unwrap_or_default().to_string_lossy();
                 return Err(format!("release {} already exists", name));
             }
@@ -4458,6 +4464,19 @@ mod release_save_tests {
         assert_eq!(saved["completedAt"], done);
         assert_eq!(saved["shipped"], true);
         assert_eq!(saved["issues"], json!([]), "the edit itself is written");
+        std::fs::remove_dir_all(&tiki).ok();
+    }
+
+    #[test]
+    fn an_unreadable_folder_stops_the_save_but_a_missing_one_does_not() {
+        let tiki = temp_tiki("unreadable");
+        let archive = tiki.join("releases/archive");
+        std::fs::remove_dir(&archive).unwrap();
+        save(&tiki, "v1.0.0", None).unwrap();
+        // A file in the folder's place cannot be listed.
+        std::fs::write(&archive, "").unwrap();
+        assert!(save(&tiki, "v1.1.0", None).unwrap_err().contains("could not read"));
+        assert!(!tiki.join("releases/v1.1.0.json").exists());
         std::fs::remove_dir_all(&tiki).ok();
     }
 
