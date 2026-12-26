@@ -10,6 +10,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Fixed
 - The plugin's SessionStart hook (`bootstrap-scripts.mjs`) installs its scripts at the project root. It used the session's current folder, so a session started or resumed in a subfolder got a stray `.claude/tiki/scripts/` there. In a subfolder it now prints where to run the scripts from.
+- Desktop: closing a terminal pane inside a nested split now closes it. The close button did nothing there, because the change was dropped one level up the split tree.
+- Desktop: the "Phase N/M completed" toast names the phase that finished, not the one that just started.
+- Desktop: removing a work item by hand no longer shows an "Issue #N shipped" toast. The toast now needs a new completion record in history.
+
+### Tests
+- Line coverage: `packages/shared` 59% → 99%, desktop frontend 19% → 34% (all source files counted). New tests cover the stores, saved-state migrations, the `.tiki` sync hooks, the updater, dependency-graph logic, sidebar and board cards, and the command palette's actions.
 
 ---
 

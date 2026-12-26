@@ -103,21 +103,11 @@ describe('removeFromTree', () => {
     expect(result.sizes[1]).toBeCloseTo((30 / 70) * 100, 5);
   });
 
-  it('returns the input tree unchanged when removal happens deeper than the current level', () => {
-    // Current behavior: removeFromTree only registers a structural change at
-    // the level where a child *returned null* (i.e. a direct leaf was
-    // removed). A nested removal that collapses a deeper split into a leaf
-    // is silently dropped at outer levels — the outer split short-circuits
-    // back to `return node`. This is intentional: closeSplit always passes
-    // the active tab's root, and the recursion happens to do the right
-    // thing because the *deepest* split containing the target is the one
-    // whose child returns null. This test pins that contract.
+  it('removes a leaf from a nested split and keeps the outer sizes', () => {
     const inner = horizontalSplit([leaf('inner-1'), leaf('inner-2')]);
-    const outer = horizontalSplit([leaf('outer-1'), inner]);
+    const outer = horizontalSplit([leaf('outer-1'), inner], [30, 70]);
     const result = removeFromTree(outer, 'inner-1');
-    // Top-level reference identity is preserved because no direct child of
-    // the outer split was removed.
-    expect(result).toBe(outer);
+    expect(result).toEqual(horizontalSplit([leaf('outer-1'), leaf('inner-2')], [30, 70]));
   });
 
   it('collapses a split correctly at the level where the target leaf was a direct child', () => {
