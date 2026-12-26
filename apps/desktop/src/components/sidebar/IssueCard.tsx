@@ -49,14 +49,21 @@ export const IssueCard = memo(function IssueCard({ issue, work, isSelected, surf
 
   const handleCheckboxClick = (e: React.MouseEvent<HTMLInputElement>) => {
     e.stopPropagation();
-    if (e.shiftKey) {
-      e.preventDefault();
+  };
+
+  // Shift+click selects the range. Decided here, not in onClick: React still
+  // fires onChange after preventDefault(), which toggled the clicked issue off.
+  const handleSelectChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if ((e.nativeEvent as MouseEvent).shiftKey) {
       rangeSelect(ISSUES_LIST_SURFACE, surfaceIssueNumbers, issue.number);
+    } else {
+      toggleBatchSelection(issue.number, ISSUES_LIST_SURFACE);
     }
   };
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Enter" || event.key === " ") {
+    // Only for the card itself: its checkbox and buttons handle their own keys.
+    if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
       onClick?.();
     }
@@ -166,7 +173,7 @@ export const IssueCard = memo(function IssueCard({ issue, work, isSelected, surf
             type="checkbox"
             className="issue-card-select"
             checked={isBatchSelected}
-            onChange={() => toggleBatchSelection(issue.number, ISSUES_LIST_SURFACE)}
+            onChange={handleSelectChange}
             onClick={handleCheckboxClick}
             onPointerDown={(e) => e.stopPropagation()}
             aria-label={`Select issue #${issue.number}`}

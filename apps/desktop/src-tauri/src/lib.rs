@@ -90,6 +90,7 @@ pub fn run() {
             github::create_github_issue,
             github::edit_github_issue,
             github::close_github_issue,
+            github::reopen_github_issue,
             github::fetch_github_issue_by_number,
             github::fetch_issue_comments,
             github::post_issue_comment,

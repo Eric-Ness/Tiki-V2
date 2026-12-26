@@ -193,6 +193,7 @@ export function ClaudeUsageSection() {
                 {saving ? "..." : "Save"}
               </button>
             </div>
+            {error && <div className="claude-usage-error">{error}</div>}
           </div>
         ) : (
           // Has key - show usage or loading/error

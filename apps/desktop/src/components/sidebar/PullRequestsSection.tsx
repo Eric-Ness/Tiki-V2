@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { CollapsibleSection } from "../ui/CollapsibleSection";
 import { PullRequestCard } from "./PullRequestCard";
 import { usePullRequestsStore, useDetailStore, useProjectsStore, useSettingsStore, filterPrsBySearch, type GitHubPullRequest, type PrFilter } from "../../stores";
@@ -38,7 +39,11 @@ export function PullRequestsSection() {
     [prs, searchQuery]
   );
 
+  const beginRequest = useLatestRequest(activeProject?.path);
+
   const fetchPrs = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     // Don't fetch if no project is selected
     if (!activeProject) {
       setPrs([]);
@@ -53,6 +58,7 @@ export function PullRequestsSection() {
     try {
       // First check if gh is authenticated
       const isAuthenticated = await invoke<boolean>("check_gh_auth");
+      if (!isCurrent()) return;
 
       if (!isAuthenticated) {
         setError("Not authenticated with GitHub. Run 'gh auth login' in your terminal.");
@@ -67,16 +73,18 @@ export function PullRequestsSection() {
         projectPath: activeProject.path,
       });
 
+      if (!isCurrent()) return;
       setPrs(fetchedPrs);
       setLastFetched(new Date().toISOString());
     } catch (err) {
+      if (!isCurrent()) return;
       const errorMessage = String(err);
       setError(errorMessage);
       setPrs([]);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
-  }, [filter, activeProject, refetchCounter, setPrs, setIsLoading, setError, clearError, setLastFetched]);
+  }, [filter, activeProject, refetchCounter, beginRequest, setPrs, setIsLoading, setError, clearError, setLastFetched]);
 
   // Fetch PRs on mount and when filter changes
   useEffect(() => {

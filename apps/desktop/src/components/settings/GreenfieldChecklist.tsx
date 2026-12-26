@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import {
   useProjectsStore,
   useTerminalStore,
@@ -69,7 +70,11 @@ export function GreenfieldChecklist() {
   // Per-row pending guard — component-local, keyed by row id.
   const [pending, setPending] = useState<Record<string, boolean>>({});
 
+  const beginRequest = useLatestRequest(projectPath);
+
   const load = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     if (!projectPath) {
       setReport(null);
       setLoading(false);
@@ -81,13 +86,14 @@ export function GreenfieldChecklist() {
       const result = await invoke<GreenfieldReport>("check_greenfield_readiness", {
         projectPath,
       });
-      setReport(result);
+      if (isCurrent()) setReport(result);
     } catch (e) {
+      if (!isCurrent()) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [projectPath]);
+  }, [projectPath, beginRequest]);
 
   useEffect(() => {
     void load();

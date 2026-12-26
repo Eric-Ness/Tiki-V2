@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { useProjectsStore } from "../../stores";
 import {
   diagnosticsSummary,
@@ -62,7 +63,11 @@ export function DiagnosticsPanel() {
   const [error, setError] = useState<string | null>(null);
   const [fixing, setFixing] = useState<FixAction | null>(null);
 
+  const beginRequest = useLatestRequest(tikiPath);
+
   const load = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     if (!activeProject) {
       setReport(null);
       setLoading(false);
@@ -72,13 +77,14 @@ export function DiagnosticsPanel() {
     setError(null);
     try {
       const result = await invoke<DiagnosticsReport>("tiki_doctor", { tikiPath });
-      setReport(result);
+      if (isCurrent()) setReport(result);
     } catch (e) {
+      if (!isCurrent()) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [activeProject, tikiPath]);
+  }, [activeProject, tikiPath, beginRequest]);
 
   useEffect(() => {
     void load();

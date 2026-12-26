@@ -103,6 +103,9 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
   useEffect(() => {
     if (!release || release.issues.length === 0) {
       setFetchedIssues([]);
+      // The fetch this replaces was cancelled and will not clear these itself.
+      setIsLoading(false);
+      setError(null);
       return;
     }
 

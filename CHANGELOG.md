@@ -8,6 +8,25 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+Desktop bugs found while writing the component tests:
+- Splitting a terminal pane that already has a neighbour no longer crashes the terminal view ("Previous layout not found for panel index 2").
+- "Reopen Issue" reopens the issue. It ran the close command. A failed close or reopen now shows an error.
+- An armed "Confirm Close", a half-written comment and an open plan editor no longer carry over to the next issue you select.
+- The detail panel no longer shows the previously fetched issue while another one loads, or for good when that load fails.
+- After a project switch, a late answer for the previous project is ignored in the issue, pull request, release and research lists, the workflow settings, diagnostics and the greenfield checklist. The workflow settings form could show, and save, another project's values.
+- Shift+click range selection includes the issue you clicked (sidebar and board).
+- Enter and Space work on the buttons and checkboxes inside issue, project, active-work and board cards. The card swallowed them.
+- Renaming a release removes the old file, refuses a version that already exists, and reports a failed save.
+- The dependency graph no longer stays on "Loading issue data..." when you pick an empty release mid-load, and picks a release again after a project switch.
+- Linked pull requests match the whole issue number: #12 is no longer listed for issue 1.
+- The plan editor cannot give two success criteria the same id.
+- Terminals of a project that is not in front keep their status up to date, and the split button's tooltip names the right shortcut.
+- A Claude session key that cannot be saved shows the error.
+
+### Tests
+- Component tests for the desktop with jsdom and Testing Library (`src/components/__tests__/*.dom.test.tsx`), and `pnpm -C apps/desktop test:coverage`. Desktop frontend line coverage: 34% → 96%.
+
 ---
 
 ## [v1.1.3] — 2026-12-26

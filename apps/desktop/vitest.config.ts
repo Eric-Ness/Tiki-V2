@@ -1,16 +1,23 @@
 import { defineConfig } from 'vitest/config';
 
 /**
- * Vitest config for `apps/desktop`. Uses the `node` test environment because
- * the tests target pure store helpers (split-tree ops, fuzzy match, command
- * routing, status getters) — no DOM or React rendering is exercised. If a
- * DOM-dependent test is ever added, switch that single file to a `// @vitest-environment jsdom` annotation rather than flipping the global default.
+ * Vitest config for `apps/desktop`. Most tests target pure helpers, so the
+ * default environment is `node`. Tests that mount components are named
+ * `*.dom.test.tsx`, start with `// @vitest-environment jsdom` and use the
+ * helpers in `src/components/__tests__/dom.tsx`.
  */
 export default defineConfig({
   test: {
     environment: 'node',
     globals: false,
+    // Component tests load lazy chunks; the default 5 s is tight on a busy CI runner.
+    testTimeout: 20_000,
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     exclude: ['node_modules', 'dist', 'src-tauri'],
+    coverage: {
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['src/**/__tests__/**', 'src/**/*.d.ts'],
+      reporter: ['text-summary', 'html'],
+    },
   },
 });

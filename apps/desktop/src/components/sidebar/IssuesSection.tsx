@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { CollapsibleSection } from "../ui/CollapsibleSection";
 import { IssueFormModal } from "../ui/IssueFormModal";
 import { Skeleton } from "../ui/Skeleton";
 import { IssueCard } from "./IssueCard";
-import { useIssuesStore, useDetailStore, useProjectsStore, useTikiStateStore, useTerminalStore, useLayoutStore, useSettingsStore, filterIssuesBySearch, type GitHubIssue, type IssueFilter } from "../../stores";
+import { useIssuesStore, useDetailStore, useProjectsStore, useTikiStateStore, useTerminalStore, useLayoutStore, useSettingsStore, useToastStore, filterIssuesBySearch, type GitHubIssue, type IssueFilter } from "../../stores";
 import { terminalFocusRegistry } from "../../stores/terminalStore";
 import { useActiveWorkSources, useActiveWorkSourcesStore } from "../../hooks/useActiveWorkSources";
 import { deriveIssueListBadge } from "../../utils/workDisplay";
@@ -85,7 +86,11 @@ export function IssuesSection() {
     console.log('[IssuesSection] activeProject changed:', activeProject?.name ?? 'NONE', activeProject?.id ?? 'no-id');
   }, [activeProject]);
 
+  const beginRequest = useLatestRequest(activeProject?.path);
+
   const fetchIssues = useCallback(async () => {
+    const isCurrent = beginRequest();
+    if (!isCurrent()) return;
     console.log('[IssuesSection] fetchIssues called, activeProject:', activeProject?.name ?? 'NONE');
     // Don't fetch if no project is selected
     if (!activeProject) {
@@ -102,6 +107,7 @@ export function IssuesSection() {
     try {
       // First check if gh is authenticated
       const isAuthenticated = await invoke<boolean>("check_gh_auth");
+      if (!isCurrent()) return;
 
       if (!isAuthenticated) {
         setError("Not authenticated with GitHub. Run 'gh auth login' in your terminal.");
@@ -116,18 +122,20 @@ export function IssuesSection() {
         limit: useSettingsStore.getState().github.issueFetchLimit,
         projectPath: activeProject.path,
       });
+      if (!isCurrent()) return;
 
       console.log('[IssuesSection] Fetched', fetchedIssues.length, 'issues:', fetchedIssues.map(i => i.number));
       setIssues(fetchedIssues);
       setLastFetched(new Date().toISOString());
     } catch (err) {
+      if (!isCurrent()) return;
       const errorMessage = String(err);
       setError(errorMessage);
       setIssues([]);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [filter, activeProject, refetchCounter, setIssues, setLoading, setError, clearError, setLastFetched]);
+  }, [filter, activeProject, refetchCounter, beginRequest, setIssues, setLoading, setError, clearError, setLastFetched]);
 
   // Fetch issues on mount and when filter changes
   useEffect(() => {
@@ -184,15 +192,17 @@ export function IssuesSection() {
     });
   }, []);
 
+  // Closes an open issue, reopens a closed one (the menu names which).
   const handleCloseIssue = useCallback(async (issue: GitHubIssue) => {
+    const action = issue.state === "OPEN" ? "close" : "reopen";
     try {
-      await invoke("close_github_issue", {
+      await invoke(action === "close" ? "close_github_issue" : "reopen_github_issue", {
         number: issue.number,
         projectPath: activeProject?.path,
       });
       fetchIssues();
     } catch (err) {
-      console.error("Failed to close issue:", err);
+      useToastStore.getState().addToast(`Could not ${action} #${issue.number}: ${String(err)}`, "error", 6000);
     }
   }, [activeProject, fetchIssues]);
 

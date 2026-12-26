@@ -65,7 +65,7 @@ export function ProjectCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.path]);
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Enter" || event.key === " ") {
+    if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
       onSelect();
     }
