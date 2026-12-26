@@ -5,6 +5,7 @@ import {
   createLeaf,
   firstLeafId,
   getTerminalIds,
+  findLeafByTerminalId,
   regenerateLeafIds,
   removeFromTree,
   replaceInTree,
@@ -343,7 +344,11 @@ export const useTerminalStore = create<TerminalStore>()(
             type: 'split',
             id: generateSplitId(),
             direction,
-            children: [createLeaf(terminalId), createLeaf(newTerminalId)],
+            // Keep the leaf itself: it holds the command to resume after a restart.
+            children: [
+              findLeafByTerminalId(tab.splitRoot, terminalId) ?? createLeaf(terminalId),
+              createLeaf(newTerminalId),
+            ],
             sizes: [50, 50],
           };
 

@@ -11,6 +11,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 ### Fixed
 Desktop bugs found while writing the component tests:
 - Splitting a terminal pane that already has a neighbour no longer crashes the terminal view ("Previous layout not found for panel index 2").
+- Splitting a terminal pane, or closing the pane next to it, no longer restarts its shell. A Claude session running there was killed. The pane also keeps its scrollback and its "Resume Conversation" command.
 - "Reopen Issue" reopens the issue. It ran the close command. A failed close or reopen now shows an error.
 - An armed "Confirm Close", a half-written comment and an open plan editor no longer carry over to the next issue you select.
 - The detail panel no longer shows the previously fetched issue while another one loads, or for good when that load fails.

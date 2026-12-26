@@ -1,11 +1,21 @@
-import { Fragment } from 'react';
+import { Fragment, useLayoutEffect, useRef } from 'react';
 import { Panel, Group, Separator, type Layout } from 'react-resizable-panels';
 import { useTerminalStore, useProjectsStore, EMPTY_TABS, type SplitTreeNode, type SplitDirection } from '../../stores';
-import { Terminal } from './Terminal';
 
 interface TerminalSplitProps {
   tabId: string;
   node: SplitTreeNode;
+  /** The element a terminal is rendered into (see TerminalPane). */
+  hostFor: (terminalId: string) => HTMLElement;
+}
+
+/** Shows a terminal by placing its host element here. Moving it keeps it running. */
+function TerminalSlot({ host }: { host: HTMLElement }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    ref.current?.appendChild(host);
+  }, [host]);
+  return <div ref={ref} className="terminal-slot" />;
 }
 
 interface SplitControlsProps {
@@ -62,31 +72,24 @@ const countTerminals = (node: SplitTreeNode): number => {
   return node.children.reduce((sum, child) => sum + countTerminals(child), 0);
 };
 
-export function TerminalSplit({ tabId, node }: TerminalSplitProps) {
+/** The layout of one tab: panes, handles and controls. TerminalPane owns the terminals. */
+export function TerminalSplit({ tabId, node, hostFor }: TerminalSplitProps) {
   const projectId = useProjectsStore((s) => s.activeProjectId) ?? 'default';
   const tabs = useTerminalStore((s) => s.tabsByProject[projectId] ?? EMPTY_TABS);
-  const { updateSplitSizes, updateTabStatus, setActiveTerminal } = useTerminalStore();
-  const activeProject = useProjectsStore((state) => state.getActiveProject());
+  const updateSplitSizes = useTerminalStore((s) => s.updateSplitSizes);
   const tab = tabs.find((t) => t.id === tabId);
   const totalTerminals = tab ? countTerminals(tab.splitRoot) : 1;
 
   if (node.type === 'terminal') {
     const isActive = tab?.activeTerminalId === node.terminalId;
     return (
-      <div
-        className={`terminal-split-leaf ${isActive ? 'terminal-split-active' : ''}`}
-        onClick={() => setActiveTerminal(tabId, node.terminalId)}
-      >
+      <div className={`terminal-split-leaf ${isActive ? 'terminal-split-active' : ''}`}>
         <SplitControls
           tabId={tabId}
           terminalId={node.terminalId}
           showClose={totalTerminals > 1}
         />
-        <Terminal
-          terminalId={node.terminalId}
-          cwd={activeProject?.path}
-          onStatusChange={(status) => updateTabStatus(tabId, status)}
-        />
+        <TerminalSlot host={hostFor(node.terminalId)} />
       </div>
     );
   }
@@ -123,7 +126,7 @@ export function TerminalSplit({ tabId, node }: TerminalSplitProps) {
               minSize={10}
               className="terminal-split-panel"
             >
-              <TerminalSplit tabId={tabId} node={child} />
+              <TerminalSplit tabId={tabId} node={child} hostFor={hostFor} />
             </Panel>
             {index < node.children.length - 1 && (
               <Separator className="terminal-split-handle" />

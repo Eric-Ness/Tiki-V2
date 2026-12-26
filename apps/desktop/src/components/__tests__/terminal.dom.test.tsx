@@ -53,6 +53,7 @@ import { Terminal } from '../terminal/Terminal';
 import { TerminalPane } from '../terminal';
 import { TerminalSearch } from '../terminal/TerminalSearch';
 import { useProjectsStore, useSettingsStore, useTerminalStore, type SplitTreeNode } from '../../stores';
+import { findLeafByTerminalId } from '../../stores/splitTree';
 import { terminalActionsRegistry, terminalFocusRegistry } from '../../stores/terminalStore';
 
 const settle = (ms = 50) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
@@ -277,9 +278,54 @@ describe('TerminalPane', () => {
     fireEvent.click(screen.getAllByTitle('Close split')[0]);
     await settle();
     expect(leaves(tabs()[0].splitRoot)).toBe(2);
+  });
+
+  it('a split, or closing a neighbour, leaves the running shell and its screen alone', async () => {
+    await show();
+    const count = (cmd: string, id: string) => calls(cmd).filter((c) => c!.id === id).length;
+    const paneOf = (screen: FakeXTerm) => (screen.open.mock.calls[0][0] as Element).closest('.terminal-split-leaf');
     const first = tabs()[0].activeTerminalId;
-    for (const leaf of document.querySelectorAll('.terminal-split-leaf')) fireEvent.click(leaf);
-    expect(tabs()[0].activeTerminalId).not.toBe(first === undefined);
+    const [xterm] = FakeXTerm.all;
+    act(() => useTerminalStore.getState().setLastCommand(first, 'claude'));
+    for (const k of ['H', '|']) {
+      key(k, { shiftKey: true });
+      await settle();
+    }
+    act(() => useTerminalStore.getState().splitTerminal(tabs()[0].id, first, 'vertical'));
+    await settle();
+    expect(FakeXTerm.all).toHaveLength(4);
+    expect(calls('destroy_terminal')).toEqual([]);
+    expect(count('create_terminal', first)).toBe(1);
+    // Its screen moved along, into the first pane.
+    const panes = () => [...document.querySelectorAll('.terminal-split-leaf')];
+    expect(panes().map((pane) => FakeXTerm.all.findIndex((x) => paneOf(x) === pane)).sort()).toEqual([0, 1, 2, 3]);
+    expect(paneOf(xterm)).toBe(panes()[0]);
+    expect(findLeafByTerminalId(tabs()[0].splitRoot, first)?.lastCommand).toBe('claude');
+
+    // Close every other pane: each shell ends once, the first one never.
+    while (panes().length > 1) {
+      fireEvent.click(screen.getAllByTitle('Close split')[1]);
+      await settle();
+    }
+    expect(paneOf(xterm)).toBe(panes()[0]);
+    expect(xterm.dispose).not.toHaveBeenCalled();
+    expect(count('destroy_terminal', first)).toBe(0);
+    expect(new Set(calls('destroy_terminal').map((c) => c!.id)).size).toBe(3);
+    act(() => listeners['terminal-output']({ payload: { id: first, data: 'still here' } }));
+    expect(xterm.written).toEqual(['still here']);
+    fireEvent.click(screen.getAllByTitle('Close terminal')[0]);
+    await settle();
+    expect(count('destroy_terminal', first)).toBeGreaterThan(0);
+  });
+
+  it('a click in a pane makes it the active one', async () => {
+    await show();
+    const first = tabs()[0].activeTerminalId;
+    key('H', { shiftKey: true });
+    await settle();
+    expect(tabs()[0].activeTerminalId).not.toBe(first);
+    fireEvent.click(FakeXTerm.all[0].open.mock.calls[0][0] as Element);
+    expect(tabs()[0].activeTerminalId).toBe(first);
   });
 
   it('keeps other projects running, and their status up to date', async () => {
