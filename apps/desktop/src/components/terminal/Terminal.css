@@ -263,6 +263,14 @@
   outline-offset: -1px;
 }
 
+/* A pane's place for a terminal, and the element that carries the terminal */
+.terminal-slot,
+.terminal-host {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+}
+
 /* Split Controls */
 .terminal-split-controls {
   position: absolute;

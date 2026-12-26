@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTerminalStore, useProjectsStore, EMPTY_TABS } from '../../stores';
+import { getTerminalIds } from '../../stores/splitTree';
+import { Terminal } from './Terminal';
 import { TerminalSplit } from './TerminalSplit';
 import { TerminalTabs } from './TerminalTabs';
 import './Terminal.css';
@@ -12,13 +15,35 @@ export function TerminalPane() {
   // stable references from the store, safe to select directly.
   const tabsByProject = useTerminalStore((s) => s.tabsByProject);
   const activeTabByProject = useTerminalStore((s) => s.activeTabByProject);
-  const { addTab, removeTab, setActiveTab, splitTerminal } = useTerminalStore();
+  const { addTab, removeTab, setActiveTab, splitTerminal, setActiveTerminal, updateTabStatus } = useTerminalStore();
+  const activeProject = useProjectsStore((s) => s.getActiveProject());
   const hasInitialized = useRef(false);
 
   // Active project's tabs / active tab — drives the keyboard handler and the
   // "create initial tab if none" effect. The full maps above own rendering.
   const tabs = tabsByProject[projectId] ?? EMPTY_TABS;
   const activeTabId = activeTabByProject[projectId] ?? null;
+
+  // Every terminal is rendered into an element of its own, which the split layout
+  // puts in the right pane. Unmounting a Terminal ends its shell, and changing a
+  // split remounts the panes, so a Terminal must not be a child of its pane.
+  const [hosts] = useState(() => new Map<string, HTMLElement>());
+  const hostFor = useCallback((terminalId: string) => {
+    let host = hosts.get(terminalId);
+    if (!host) {
+      host = document.createElement('div');
+      host.className = 'terminal-host';
+      hosts.set(terminalId, host);
+    }
+    return host;
+  }, [hosts]);
+  const terminals = Object.values(tabsByProject).flatMap((projectTabs) =>
+    projectTabs.flatMap((tab) => getTerminalIds(tab.splitRoot).map((terminalId) => ({ tabId: tab.id, terminalId })))
+  );
+  useEffect(() => {
+    const live = new Set(terminals.map((t) => t.terminalId));
+    for (const id of hosts.keys()) if (!live.has(id)) hosts.delete(id);
+  });
 
   // Create initial tab for the ACTIVE project if it has none (so a freshly
   // activated project gets a terminal) without disturbing other projects' tabs.
@@ -141,13 +166,26 @@ export function TerminalPane() {
                   className="terminal-instance"
                   style={{ display: tab.id === groupActiveTabId ? 'flex' : 'none' }}
                 >
-                  <TerminalSplit tabId={tab.id} node={tab.splitRoot} />
+                  <TerminalSplit tabId={tab.id} node={tab.splitRoot} hostFor={hostFor} />
                 </div>
               ))}
             </div>
           );
         })}
       </div>
+      {terminals.map(({ tabId, terminalId }) =>
+        createPortal(
+          <div className="terminal-host" onClick={() => setActiveTerminal(tabId, terminalId)}>
+            <Terminal
+              terminalId={terminalId}
+              cwd={activeProject?.path}
+              onStatusChange={(status) => updateTabStatus(tabId, status)}
+            />
+          </div>,
+          hostFor(terminalId),
+          terminalId
+        )
+      )}
     </div>
   );
 }
