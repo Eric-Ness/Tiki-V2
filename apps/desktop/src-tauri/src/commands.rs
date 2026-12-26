@@ -544,7 +544,7 @@ pub fn save_tiki_release(
 
         let mut content = match &old_file {
             Some(file) => fs_utils::read_json_resilient::<serde_json::Map<String, serde_json::Value>>(file)?
-                .unwrap_or_default(),
+                .ok_or_else(|| format!("release {} no longer exists", release.version))?,
             None => serde_json::Map::new(),
         };
         if let serde_json::Value::Object(edited) =
@@ -614,7 +614,8 @@ pub fn read_release_changelog(
     Ok(None)
 }
 
-/// Delete a Tiki release file
+/// Delete a Tiki release file, under the lock `save_tiki_release` takes: a delete
+/// in the middle of a save would let the save bring the release back.
 #[tauri::command]
 pub fn delete_tiki_release(version: String, tiki_path: Option<String>) -> Result<(), String> {
     let path = resolve_tiki_path(tiki_path.as_deref())?;
@@ -622,12 +623,13 @@ pub fn delete_tiki_release(version: String, tiki_path: Option<String>) -> Result
     let releases_dir = path.join("releases");
     let file_path = releases_dir.join(release_file_name(&version));
 
-    if file_path.exists() {
-        std::fs::remove_file(&file_path).map_err(|e| e.to_string())?;
-        log::info!("Deleted release {} from {:?}", version, file_path);
-    }
-
-    Ok(())
+    fs_utils::with_state_lock(&path, || {
+        if file_path.exists() {
+            std::fs::remove_file(&file_path).map_err(|e| e.to_string())?;
+            log::info!("Deleted release {} from {:?}", version, file_path);
+        }
+        Ok(())
+    })
 }
 
 /// List all research docs in `.tiki/research/` with metadata parsed from their
@@ -4477,6 +4479,28 @@ mod release_save_tests {
         std::fs::write(&archive, "").unwrap();
         assert!(save(&tiki, "v1.1.0", None).unwrap_err().contains("could not read"));
         assert!(!tiki.join("releases/v1.1.0.json").exists());
+        std::fs::remove_dir_all(&tiki).ok();
+    }
+
+    #[test]
+    fn a_delete_waits_for_a_running_save() {
+        let tiki = temp_tiki("delete-lock");
+        save(&tiki, "v1.0.0", None).unwrap();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                fs_utils::with_state_lock(&tiki, || {
+                    locked.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    assert_eq!(files(&tiki), ["v1.0.0"], "deleted while locked");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            is_locked.recv().unwrap();
+            delete_tiki_release("v1.0.0".into(), Some(tiki.to_string_lossy().into())).unwrap();
+        });
+        assert!(files(&tiki).is_empty());
         std::fs::remove_dir_all(&tiki).ok();
     }
 
