@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 328,
+    "title": "Desktop: nested panes won't close, and two toasts are wrong",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/328"
+  },
+  "notes": "Retrospective plan, written after implementation (PR #326, merged 0ea5efa). Built outside /tiki:execute, so there was no pre-execution AUDIT; 'audited' means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run.",
+  "requirements": [
+    {
+      "id": "R1",
+      "text": "A pane inside a nested split can be closed",
+      "criteria": [
+        "SC1"
+      ]
+    },
+    {
+      "id": "R2",
+      "text": "The phase toast names the finished phase; removed work is not called shipped",
+      "criteria": [
+        "SC2"
+      ]
+    },
+    {
+      "id": "R3",
+      "text": "New tests cover the desktop stores, hooks and cards, and packages/shared",
+      "criteria": [
+        "SC3",
+        "SC4"
+      ]
+    }
+  ],
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "category": "testing",
+      "description": "Closing a terminal in a nested split removes it",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/stores/__tests__/splitTree.test.ts src/stores/__tests__/terminalStore.test.ts",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T16:33:44.175Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/stores/__tests__/splitTree.test.ts src/stores/__tests__/terminalStore.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 4331,
+        "outputHash": "sha256:b0894d45c7135982e68340e520dd44132048f59d8bcecfb399017ae6e15ce2fd",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  2 passed (2)\n      Tests  37 passed (37)\n   Start at  11:33:42\n   Duration  1.20s (transform 414ms, setup 0ms, import 775ms, tests 65ms, environment 1ms)",
+        "commit": "760300588ff3f327c0ddc8b3519c25d26794d43d"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T16:33:44.175Z"
+    },
+    {
+      "id": "SC2",
+      "category": "testing",
+      "description": "State-change toasts are correct",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/detectStateChanges.test.ts",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T16:33:47.240Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/utils/__tests__/detectStateChanges.test.ts",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 3062,
+        "outputHash": "sha256:ec36396d4b68c4977e406f3c6a333ee90b606e729ae0ccca39df464379e01bae",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  1 passed (1)\n      Tests  11 passed (11)\n   Start at  11:33:46\n   Duration  857ms (transform 322ms, setup 0ms, import 440ms, tests 18ms, environment 0ms)",
+        "commit": "760300588ff3f327c0ddc8b3519c25d26794d43d"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T16:33:47.240Z"
+    },
+    {
+      "id": "SC3",
+      "category": "testing",
+      "description": "The whole desktop suite passes",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T16:34:07.371Z",
+        "command": "pnpm -C apps/desktop exec vitest run",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 20131,
+        "outputHash": "sha256:f13d68ae19a22739b032ea1b0897b8fdc02c5a9ed09d3ef0fc6de620c6438ad6",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  54 passed (54)\n      Tests  617 passed (617)\n   Start at  11:33:49\n   Duration  17.27s (transform 25.13s, setup 0ms, import 41.99s, tests 2.63s, environment 25ms)",
+        "commit": "760300588ff3f327c0ddc8b3519c25d26794d43d"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T16:34:07.371Z"
+    },
+    {
+      "id": "SC4",
+      "category": "testing",
+      "description": "The whole shared suite passes",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C packages/shared exec vitest run",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T16:34:23.401Z",
+        "command": "pnpm -C packages/shared exec vitest run",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 16029,
+        "outputHash": "sha256:2a6d3a89e8bf3f6ce29edbbaa7c88043933cb895cb9db83f03ff61a294cc494e",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/packages/shared\n\n\n Test Files  11 passed (11)\n      Tests  205 passed (205)\n   Start at  11:34:17\n   Duration  5.37s (transform 7.42s, setup 0ms, import 11.93s, tests 1.66s, environment 4ms)",
+        "commit": "760300588ff3f327c0ddc8b3519c25d26794d43d"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T16:34:23.401Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Coverage tests and the three fixes",
+      "status": "completed",
+      "content": "removeFromTree passes nested changes up; detectStateChanges uses the old phase pointer and needs a new history record for \"shipped\"; new tests for stores, sync hooks, graph logic, cards and command palette.",
+      "verification": [
+        "Listed tests pass"
+      ],
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3",
+        "SC4"
+      ],
+      "files": [
+        "apps/desktop/src/stores/splitTree.ts",
+        "apps/desktop/src/utils/tikiStateSync.ts"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1
+    ],
+    "SC2": [
+      1
+    ],
+    "SC3": [
+      1
+    ],
+    "SC4": [
+      1
+    ]
+  },
+  "createdAt": "2026-12-26T16:33:38.983Z",
+  "audited": true,
+  "auditedAt": "2026-12-26T16:34:23.881Z"
+}

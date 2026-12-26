@@ -8,6 +8,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+---
+
+## [v1.1.3] — 2026-12-26
+
+Three desktop fixes, a cleaner plugin hook, and many more tests. Full detail: [`.tiki/releases/v1.1.3-changelog.md`](.tiki/releases/v1.1.3-changelog.md).
+
 ### Fixed
 - The plugin's SessionStart hook (`bootstrap-scripts.mjs`) installs its scripts at the project root. It used the session's current folder, so a session started or resumed in a subfolder got a stray `.claude/tiki/scripts/` there. In a subfolder it now prints where to run the scripts from.
 - Desktop: closing a terminal pane inside a nested split now closes it. The close button did nothing there, because the change was dropped one level up the split tree.

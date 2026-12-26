@@ -1,0 +1,15 @@
+{
+  "version": "v1.1.3",
+  "status": "active",
+  "issues": [
+    {
+      "number": 328,
+      "title": "Desktop: nested panes won't close, and two toasts are wrong"
+    },
+    {
+      "number": 329,
+      "title": "Plugin hook installs scripts into subfolders"
+    }
+  ],
+  "createdAt": "2026-12-26T16:34:54.982Z"
+}
