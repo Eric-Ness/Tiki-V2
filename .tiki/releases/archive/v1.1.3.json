@@ -1,6 +1,6 @@
 {
   "version": "v1.1.3",
-  "status": "active",
+  "status": "shipped",
   "issues": [
     {
       "number": 328,
@@ -11,5 +11,7 @@
       "title": "Plugin hook installs scripts into subfolders"
     }
   ],
-  "createdAt": "2026-12-26T16:34:54.982Z"
+  "createdAt": "2026-12-26T16:34:54.982Z",
+  "shipped": true,
+  "completedAt": "2026-12-26T16:48:47.266Z"
 }
