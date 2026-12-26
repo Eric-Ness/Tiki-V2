@@ -289,10 +289,25 @@ describe('ReleasesSection', () => {
     await (await edit('v1.1.0'))();
     await switchTo('p2');
     expect(useReleaseDialogStore.getState().isOpen).toBe(false);
+    // The pending save does not lock the new project's dialog.
+    act(() => useReleaseDialogStore.getState().openDialog());
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(useReleaseDialogStore.getState().isOpen).toBe(false);
     act(() => useReleaseDialogStore.getState().openDialog());
     await act(async () => slow.resolve(null));
     expect(useReleaseDialogStore.getState().isOpen).toBe(true);
     expect(useTikiReleasesStore.getState().releases.map((r) => r.version)).toEqual(['v2.0.0']);
+  });
+
+  it('a save that ends after switching away and back leaves a newer dialog open', async () => {
+    const slow = deferred<null>();
+    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], fetch_github_issues: [], save_tiki_release: () => slow.promise });
+    await (await edit('v1.1.0'))();
+    await switchTo('p2');
+    await switchTo('p1');
+    act(() => useReleaseDialogStore.getState().openDialog());
+    await act(async () => slow.resolve(null));
+    expect(useReleaseDialogStore.getState().isOpen).toBe(true);
   });
 
   it('deletes a release', async () => {
