@@ -8,6 +8,7 @@ export function isPrLinkedToIssue(
   issueNumber: number,
 ): boolean {
   const keyword = new RegExp(`\\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?):?\\s+#${issueNumber}\\b`, "i");
-  const branch = new RegExp(`(?<![\\d.])${issueNumber}(?![\\d.])`);
+  // No lookbehind: WebKit before Safari 16.4 (older macOS) cannot parse it.
+  const branch = new RegExp(`(?:^|[^\\d.])${issueNumber}(?![\\d.])`);
   return keyword.test(pr.body ?? "") || branch.test(pr.headRefName);
 }

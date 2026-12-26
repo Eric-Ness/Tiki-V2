@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { type TikiRelease, type GitHubIssue } from "../../stores";
 import "./ReleaseDialog.css";
@@ -6,7 +6,8 @@ import "./ReleaseDialog.css";
 export interface ReleaseDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (release: Omit<TikiRelease, "createdAt" | "updatedAt">) => void;
+  /** The dialog cannot be submitted or closed until a returned promise settles. */
+  onSave: (release: Omit<TikiRelease, "createdAt" | "updatedAt">) => void | Promise<void>;
   editingRelease?: TikiRelease;
   suggestedVersion?: string;
   projectPath?: string;
@@ -20,7 +21,7 @@ export interface ReleaseDialogProps {
 
 export function ReleaseDialog({
   isOpen,
-  onClose,
+  onClose: onCloseProp,
   onSave,
   editingRelease,
   suggestedVersion,
@@ -32,6 +33,13 @@ export function ReleaseDialog({
   const [selectedIssues, setSelectedIssues] = useState<
     Array<{ number: number; title: string }>
   >([]);
+
+  // The ref blocks a second click that lands before the disabled state renders.
+  const savingRef = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const onClose = useCallback(() => {
+    if (!savingRef.current) onCloseProp();
+  }, [onCloseProp]);
 
   const isEditing = !!editingRelease;
 
@@ -125,7 +133,8 @@ export function ReleaseDialog({
   };
 
   // Handle save
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (savingRef.current) return;
     if (!version.trim()) {
       setError("Version is required");
       return;
@@ -141,11 +150,18 @@ export function ReleaseDialog({
       return;
     }
 
-    onSave({
-      version: version.trim(),
-      status: editingRelease?.status || "active",
-      issues: selectedIssues,
-    });
+    savingRef.current = true;
+    setIsSaving(true);
+    try {
+      await onSave({
+        version: version.trim(),
+        status: editingRelease?.status || "active",
+        issues: selectedIssues,
+      });
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
+    }
   };
 
   if (!isOpen) return null;
@@ -332,7 +348,7 @@ export function ReleaseDialog({
             className="release-dialog-btn release-dialog-btn-save"
             onClick={handleSave}
             type="button"
-            disabled={!version.trim() || !isValidVersion || selectedIssues.length === 0}
+            disabled={isSaving || !version.trim() || !isValidVersion || selectedIssues.length === 0}
           >
             {isEditing ? "Save" : "Create"}
           </button>

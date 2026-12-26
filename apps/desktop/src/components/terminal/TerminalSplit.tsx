@@ -94,7 +94,9 @@ export function TerminalSplit({ tabId, node }: TerminalSplitProps) {
   // A panel is named by its place in the split, not by what it shows. Splitting
   // a pane swaps a terminal for a nested split in the same place, and
   // react-resizable-panels throws ("Previous layout not found") when a panel is
-  // replaced by one with another id. The Group is keyed, because closing a pane
+  // replaced by one with another id; React keys that follow the content cause the
+  // same error. A split always has two children (closing one collapses it), so no
+  // pane ever moves to another place. The Group is keyed, because closing a pane
   // can put a different split in this position.
   const getPanelId = (index: number) => `${node.id}-${index}`;
 

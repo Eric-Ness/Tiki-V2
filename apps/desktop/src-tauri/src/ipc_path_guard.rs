@@ -43,7 +43,7 @@ fn ipc_commands_without_a_project_path_return_an_error() {
         "createdAt": "2026-12-15T00:00:00Z"
     }))
     .expect("minimal release");
-    assert_no_path_error("save_tiki_release", commands::save_tiki_release(release, None));
+    assert_no_path_error("save_tiki_release", commands::save_tiki_release(release, None, None));
     assert_no_path_error(
         "read_release_changelog",
         commands::read_release_changelog("v1".into(), None),

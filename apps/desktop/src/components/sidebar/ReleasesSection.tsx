@@ -168,8 +168,6 @@ export function ReleasesSection() {
   // Tiki releases store
   const tikiReleases = useTikiReleasesStore((state) => state.releases);
   const setTikiReleases = useTikiReleasesStore((state) => state.setReleases);
-  const addTikiRelease = useTikiReleasesStore((state) => state.addRelease);
-  const updateTikiRelease = useTikiReleasesStore((state) => state.updateRelease);
 
   // Projects store
   const activeProject = useProjectsStore((state) =>
@@ -206,30 +204,24 @@ export function ReleasesSection() {
     }
   }, [setTikiReleases, activeProject, beginTikiRequest]);
 
-  // Save a release to disk. The file is named after the version, so a rename
-  // writes a new file and then removes the old one. False when nothing changed.
+  // The dialog belongs to one project: a switch closes it.
+  const projectPath = activeProject?.path;
+  useEffect(() => closeDialog, [projectPath, closeDialog]);
+
+  // Save a release to disk, then reload the list from there. The backend decides
+  // (under the state lock) whether the version is free and a rename is allowed.
+  // False when nothing was saved.
   const saveTikiRelease = useCallback(async (release: TikiRelease, oldVersion?: string): Promise<boolean> => {
     const toast = (message: string) => useToastStore.getState().addToast(message, "error", 6000);
-    if (release.version !== oldVersion && tikiReleases.some((r) => r.version === release.version)) {
-      toast(`Release ${release.version} already exists`);
-      return false;
-    }
-    const tikiPath = tikiPathFor(activeProject);
     try {
-      await invoke("save_tiki_release", { release, tikiPath });
+      await invoke("save_tiki_release", { release, oldVersion: oldVersion ?? null, tikiPath: tikiPathFor(activeProject) });
     } catch (err) {
       toast(`Could not save release ${release.version}: ${String(err)}`);
       return false;
     }
-    if (oldVersion && oldVersion !== release.version) {
-      try {
-        await invoke("delete_tiki_release", { version: oldVersion, tikiPath });
-      } catch (err) {
-        toast(`Could not remove the old release ${oldVersion}: ${String(err)}`);
-      }
-    }
+    await loadTikiReleases(); // does nothing if the project changed meanwhile
     return true;
-  }, [activeProject, tikiReleases]);
+  }, [activeProject, loadTikiReleases]);
 
   const fetchReleases = useCallback(async () => {
     const isCurrent = beginGitHubRequest();
@@ -393,7 +385,6 @@ export function ReleasesSection() {
         updatedAt: new Date().toISOString(),
       };
       if (!(await saveTikiRelease(updatedRelease, editingRelease.version))) return;
-      updateTikiRelease(editingRelease.version, updatedRelease);
     } else {
       // Add new release
       const newRelease: TikiRelease = {
@@ -401,9 +392,10 @@ export function ReleasesSection() {
         createdAt: new Date().toISOString(),
       };
       if (!(await saveTikiRelease(newRelease))) return;
-      addTikiRelease(newRelease);
     }
-    handleDialogClose();
+    // After a project switch, an open dialog is the new project's.
+    const { projects, activeProjectId } = useProjectsStore.getState();
+    if (projects.find((p) => p.id === activeProjectId)?.path === projectPath) handleDialogClose();
   };
 
   const releaseIcon = (

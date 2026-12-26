@@ -17,7 +17,7 @@ Desktop bugs found while writing the component tests:
 - After a project switch, a late answer for the previous project is ignored in the issue, pull request, release and research lists, the workflow settings, diagnostics and the greenfield checklist. The workflow settings form could show, and save, another project's values.
 - Shift+click range selection includes the issue you clicked (sidebar and board).
 - Enter and Space work on the buttons and checkboxes inside issue, project, active-work and board cards. The card swallowed them.
-- Renaming a release removes the old file, refuses a version that already exists, and reports a failed save.
+- Renaming a release removes the old file, keeps an archived release archived, and reports a failed save. It is refused when the version already exists or the release is being worked on. The backend checks this under the state lock.
 - The dependency graph no longer stays on "Loading issue data..." when you pick an empty release mid-load, and picks a release again after a project switch.
 - Linked pull requests match the whole issue number: #12 is no longer listed for issue 1.
 - The plan editor cannot give two success criteria the same id.

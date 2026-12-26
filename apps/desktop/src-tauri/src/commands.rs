@@ -449,27 +449,88 @@ fn read_release_dir(dir: &Path, out: &mut Vec<TikiRelease>, archived: bool) {
     }
 }
 
-/// Save a Tiki release to .tiki/releases/{version}.json
+/// File name of a release definition (special characters replaced).
+fn release_file_name(version: &str) -> String {
+    let safe = version.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    format!("{}.json", safe)
+}
+
+/// Create or edit a Tiki release. `old_version` is the version being edited,
+/// `None` for a new release.
+///
+/// Checked here, under the state lock, because the frontend's list can be stale:
+/// - a new or changed version must be free, live and archived, ignoring letter
+///   case (Windows and macOS would write to the same file);
+/// - a release that is being worked on keeps its version, since state.json refers
+///   to it by that name.
+///
+/// An edited release stays where it is (`releases/` or `releases/archive/`).
 #[tauri::command]
-pub fn save_tiki_release(release: TikiRelease, tiki_path: Option<String>) -> Result<(), String> {
+pub fn save_tiki_release(
+    release: TikiRelease,
+    old_version: Option<String>,
+    tiki_path: Option<String>,
+) -> Result<(), String> {
     let path = resolve_tiki_path(tiki_path.as_deref())?;
-
     let releases_dir = path.join("releases");
+    let archive_dir = releases_dir.join("archive");
+    std::fs::create_dir_all(&releases_dir).map_err(|e| e.to_string())?;
 
-    // Create releases directory if it doesn't exist
-    if !releases_dir.exists() {
-        std::fs::create_dir_all(&releases_dir).map_err(|e| e.to_string())?;
-    }
+    fs_utils::with_state_lock(&path, || {
+        let file_name = release_file_name(&release.version);
+        let old_file = old_version.as_deref().and_then(|old| {
+            [&releases_dir, &archive_dir]
+                .into_iter()
+                .map(|dir| dir.join(release_file_name(old)))
+                .find(|file| file.exists())
+        });
 
-    // Sanitize version for filename (replace special chars)
-    let safe_version = release.version.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let file_path = releases_dir.join(format!("{}.json", safe_version));
+        if old_version.as_deref() != Some(release.version.as_str()) {
+            for dir in [&releases_dir, &archive_dir] {
+                // The archive is optional; nothing in it when it is missing.
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.to_lowercase() == file_name.to_lowercase() {
+                        let taken = name.trim_end_matches(".json");
+                        return Err(format!("release {} already exists", taken));
+                    }
+                }
+            }
+            if let Some(old) = &old_version {
+                if release_is_tracked(&path, old)? {
+                    return Err(format!(
+                        "{} is being worked on, so its version cannot change",
+                        old
+                    ));
+                }
+            }
+        }
 
-    let content = serde_json::to_string_pretty(&release).map_err(|e| e.to_string())?;
-    fs_utils::atomic_write(&file_path, &content)?;
+        let dir = old_file.as_deref().and_then(Path::parent).unwrap_or(&releases_dir);
+        let file_path = dir.join(&file_name);
+        let content = serde_json::to_string_pretty(&release).map_err(|e| e.to_string())?;
+        fs_utils::atomic_write(&file_path, &content)?;
 
-    log::info!("Saved release {} to {:?}", release.version, file_path);
-    Ok(())
+        if let Some(old_file) = old_file.filter(|old| *old != file_path) {
+            if let Err(e) = std::fs::remove_file(&old_file) {
+                // Undo, so one release never ends up under two versions.
+                let _ = std::fs::remove_file(&file_path);
+                return Err(format!("could not remove {:?}: {}", old_file, e));
+            }
+        }
+        log::info!("Saved release {} to {:?}", release.version, file_path);
+        Ok(())
+    })
+}
+
+/// True when state.json has active work for the release, or for an issue of it.
+fn release_is_tracked(tiki_path: &Path, version: &str) -> Result<bool, String> {
+    let state = fs_utils::read_json_resilient::<serde_json::Value>(&tiki_path.join("state.json"))?;
+    let Some(work) = state.as_ref().and_then(|s| s["activeWork"].as_object()) else {
+        return Ok(false);
+    };
+    Ok(work.contains_key(&format!("release:{}", version))
+        || work.values().any(|w| w["parentRelease"].as_str() == Some(version)))
 }
 
 /// Read a release's changelog markdown (`{version}-changelog.md`) from
@@ -512,8 +573,7 @@ pub fn delete_tiki_release(version: String, tiki_path: Option<String>) -> Result
     let path = resolve_tiki_path(tiki_path.as_deref())?;
 
     let releases_dir = path.join("releases");
-    let safe_version = version.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let file_path = releases_dir.join(format!("{}.json", safe_version));
+    let file_path = releases_dir.join(release_file_name(&version));
 
     if file_path.exists() {
         std::fs::remove_file(&file_path).map_err(|e| e.to_string())?;
@@ -4293,6 +4353,104 @@ mod ipc_serialization {
         let v = serde_json::to_value(&comment).unwrap();
         assert_keys_present(&v, &["id", "author", "body", "createdAt", "url"]);
         assert_keys_present(&v["author"], &["login"]);
+    }
+}
+
+/// Saving and renaming release definitions from the desktop.
+#[cfg(test)]
+mod release_save_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_tiki(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tiki-release-save-{}-{}", tag, nanos));
+        std::fs::create_dir_all(dir.join("releases/archive")).unwrap();
+        dir
+    }
+
+    fn save(tiki: &Path, version: &str, old: Option<&str>) -> Result<(), String> {
+        let release = serde_json::from_value(json!({
+            "version": version, "status": "active", "issues": [], "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        save_tiki_release(release, old.map(String::from), Some(tiki.to_string_lossy().into()))
+    }
+
+    /// Every definition as "v1" or "archive/v1", sorted.
+    fn files(tiki: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for (dir, prefix) in [("releases", ""), ("releases/archive", "archive/")] {
+            for entry in std::fs::read_dir(tiki.join(dir)).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(v) = name.strip_suffix(".json") {
+                    found.push(format!("{}{}", prefix, v));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn creates_edits_and_renames() {
+        let tiki = temp_tiki("ok");
+        save(&tiki, "v1.0.0", None).unwrap();
+        save(&tiki, "v1.0.0", Some("v1.0.0")).unwrap();
+        save(&tiki, "v1.1.0", Some("v1.0.0")).unwrap();
+        assert_eq!(files(&tiki), ["v1.1.0"]);
+        assert!(!tiki.join("state.json.lock").exists(), "lock released");
+        std::fs::remove_dir_all(&tiki).ok();
+    }
+
+    #[test]
+    fn an_archived_release_stays_archived() {
+        let tiki = temp_tiki("archived");
+        std::fs::write(tiki.join("releases/archive/v0.9.0.json"), "{}").unwrap();
+        save(&tiki, "v0.9.0", Some("v0.9.0")).unwrap();
+        assert_eq!(files(&tiki), ["archive/v0.9.0"]);
+        save(&tiki, "v0.9.1", Some("v0.9.0")).unwrap();
+        assert_eq!(files(&tiki), ["archive/v0.9.1"]);
+        std::fs::remove_dir_all(&tiki).ok();
+    }
+
+    #[test]
+    fn never_overwrites_another_release_or_differs_only_in_case() {
+        let tiki = temp_tiki("taken");
+        save(&tiki, "v1.0.0-beta", None).unwrap();
+        save(&tiki, "v2.0.0", None).unwrap();
+        std::fs::write(tiki.join("releases/archive/v0.9.0.json"), "{}").unwrap();
+        for (version, old) in [
+            ("v2.0.0", None),
+            ("v0.9.0", None),
+            ("v2.0.0", Some("v1.0.0-beta")),
+            ("v0.9.0", Some("v1.0.0-beta")),
+            ("v1.0.0-Beta", Some("v1.0.0-beta")),
+        ] {
+            let err = save(&tiki, version, old).unwrap_err();
+            assert!(err.contains("already exists"), "{version}: {err}");
+        }
+        assert_eq!(files(&tiki), ["archive/v0.9.0", "v1.0.0-beta", "v2.0.0"]);
+        std::fs::remove_dir_all(&tiki).ok();
+    }
+
+    #[test]
+    fn a_tracked_release_keeps_its_version() {
+        for (tag, work) in [
+            ("release", json!({ "release:v1.0.0": { "type": "release" } })),
+            ("child", json!({ "issue:1": { "type": "issue", "parentRelease": "v1.0.0" } })),
+        ] {
+            let tiki = temp_tiki(tag);
+            save(&tiki, "v1.0.0", None).unwrap();
+            std::fs::write(tiki.join("state.json"), json!({ "activeWork": work }).to_string()).unwrap();
+            assert!(save(&tiki, "v1.1.0", Some("v1.0.0")).unwrap_err().contains("being worked on"));
+            save(&tiki, "v1.0.0", Some("v1.0.0")).expect("other edits are fine");
+            assert_eq!(files(&tiki), ["v1.0.0"]);
+            std::fs::remove_dir_all(&tiki).ok();
+        }
     }
 }
 

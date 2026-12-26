@@ -227,48 +227,72 @@ describe('ReleasesSection', () => {
     expect(window.open).toHaveBeenCalledWith('https://gh/r/v1.0.0', '_blank');
   });
 
-  it('suggests the next version and saves a new release', async () => {
-    backend({ load_tiki_releases: [local('v1.2.9')], fetch_github_releases: [], fetch_github_issues: [issue(5)] });
+  /** Open the edit dialog of v1.0.0, set the version and return a function that clicks Save. */
+  const edit = async (version: string) => {
+    await show('v1.0.0');
+    menu(card('v1.0.0'), 'Edit Release');
+    type(screen.getByLabelText(/^Version/), version);
+    return () => act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+  };
+
+  it('suggests the next version, saves a new release and reloads the list', async () => {
+    const onDisk = [local('v1.2.9')];
+    backend({
+      load_tiki_releases: () => [...onDisk], fetch_github_releases: [], fetch_github_issues: [issue(5)],
+      save_tiki_release: ({ release }: { release: never }) => void onDisk.push(release),
+    });
     await show('v1.2.9');
     fireEvent.click(label('Add release'));
     expect(screen.getByLabelText<HTMLInputElement>(/^Version/).value).toBe('v1.2.10');
     fireEvent.click(await screen.findByLabelText('Add issue #5'));
     await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Create' })));
-    expect(calls('save_tiki_release')).toMatchObject([{ tikiPath: '/p1/.tiki', release: { version: 'v1.2.10', issues: [{ number: 5 }] } }]);
+    expect(calls('save_tiki_release')).toMatchObject([{ tikiPath: '/p1/.tiki', oldVersion: null, release: { version: 'v1.2.10', issues: [{ number: 5 }] } }]);
     expect(text('v1.2.10')).not.toBeNull();
     expect(useReleaseDialogStore.getState().isOpen).toBe(false);
   });
 
-  it('renaming a release removes the file under the old name', async () => {
+  it('a rename names the old version, so the backend can replace its file', async () => {
     backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], fetch_github_issues: [] });
-    await show('v1.0.0');
-    menu(card('v1.0.0'), 'Edit Release');
-    type(screen.getByLabelText(/^Version/), 'v1.1.0');
-    await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-    expect(invoke.mock.calls.map(([c]) => c).filter((c) => /_tiki_release$/.test(c))).toEqual(['save_tiki_release', 'delete_tiki_release']);
-    expect(calls('delete_tiki_release')).toEqual([{ version: 'v1.0.0', tikiPath: '/p1/.tiki' }]);
+    await (await edit('v1.1.0'))();
+    expect(calls('save_tiki_release')).toMatchObject([{ oldVersion: 'v1.0.0', release: { version: 'v1.1.0' } }]);
   });
 
-  it('keeps the old file when saving under the new name failed, or the name is unchanged', async () => {
-    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], fetch_github_issues: [], save_tiki_release: fail('disk full') });
-    await show('v1.0.0');
-    menu(card('v1.0.0'), 'Edit Release');
-    await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-    expect(toasts()).toEqual(['Could not save release v1.0.0: disk full']);
-    // The dialog is still open, with nothing lost.
-    type(screen.getByLabelText(/^Version/), 'v1.1.0');
-    await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-    expect(calls('delete_tiki_release')).toEqual([]);
+  it('a refused save says why and keeps the dialog open', async () => {
+    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], fetch_github_issues: [], save_tiki_release: fail('release v0.9.0 already exists') });
+    await (await edit('v0.9.0'))();
+    expect(toasts()).toEqual(['Could not save release v0.9.0: release v0.9.0 already exists']);
+    expect(screen.getByLabelText<HTMLInputElement>(/^Version/).value).toBe('v0.9.0');
   });
 
-  it('refuses a version another release already has', async () => {
-    backend({ load_tiki_releases: [local('v1.0.0'), local('v0.9.0', { archived: true })], fetch_github_releases: [], fetch_github_issues: [] });
-    await show('v1.0.0');
-    menu(card('v1.0.0'), 'Edit Release');
-    type(screen.getByLabelText(/^Version/), 'v0.9.0');
-    await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-    expect(toasts()).toEqual(['Release v0.9.0 already exists']);
-    expect(calls('save_tiki_release')).toEqual([]);
+  it('saves once, however often Save is clicked, and cannot be closed meanwhile', async () => {
+    const slow = deferred<null>();
+    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], fetch_github_issues: [], save_tiki_release: () => slow.promise });
+    await edit('v1.1.0');
+    act(() => {
+      const save = screen.getByRole('button', { name: 'Save' });
+      save.click();
+      save.click();
+    });
+    expect(calls('save_tiki_release')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(useReleaseDialogStore.getState().isOpen).toBe(true);
+    await act(async () => slow.resolve(null));
+    expect(useReleaseDialogStore.getState().isOpen).toBe(false);
+  });
+
+  it('a save that ends after a project switch leaves the new project alone', async () => {
+    const slow = deferred<null>();
+    backend({
+      load_tiki_releases: ({ tikiPath }: { tikiPath: string }) => [local(tikiPath === '/p1/.tiki' ? 'v1.0.0' : 'v2.0.0')],
+      fetch_github_releases: [], fetch_github_issues: [], save_tiki_release: () => slow.promise,
+    });
+    await (await edit('v1.1.0'))();
+    await switchTo('p2');
+    expect(useReleaseDialogStore.getState().isOpen).toBe(false);
+    act(() => useReleaseDialogStore.getState().openDialog());
+    await act(async () => slow.resolve(null));
+    expect(useReleaseDialogStore.getState().isOpen).toBe(true);
+    expect(useTikiReleasesStore.getState().releases.map((r) => r.version)).toEqual(['v2.0.0']);
   });
 
   it('deletes a release', async () => {

@@ -4,7 +4,7 @@
  *
  *   vi.mock('@tauri-apps/api/core', async () => ({ invoke: (await import('./dom')).invoke }));
  */
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
 import {
   useProjectsStore,
@@ -13,6 +13,9 @@ import {
   type GitHubPullRequest,
   type TerminalTab,
 } from '../../stores';
+
+// The default wait of 1 s is too short on a busy machine; a passing wait ends at once.
+configure({ asyncUtilTimeout: 10_000 });
 
 type Handler = (args: Record<string, unknown>) => unknown;
 let handlers: Record<string, unknown> = {};

@@ -10,6 +10,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     globals: false,
+    setupFiles: ['src/components/__tests__/setup.ts'],
     // Component tests load lazy chunks; the default 5 s is tight on a busy CI runner.
     testTimeout: 20_000,
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
