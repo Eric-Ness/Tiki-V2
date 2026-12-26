@@ -8,6 +8,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+---
+
+## [v1.1.4] — 2026-12-26
+
+Desktop fixes: splitting a terminal keeps its shell running, and component tests cover 96% of the frontend's lines. Full detail: [`.tiki/releases/v1.1.4-changelog.md`](.tiki/releases/v1.1.4-changelog.md).
+
 ### Fixed
 Desktop bugs found while writing the component tests:
 - Splitting a terminal pane that already has a neighbour no longer crashes the terminal view ("Previous layout not found for panel index 2").

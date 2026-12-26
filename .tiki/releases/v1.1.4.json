@@ -1,0 +1,15 @@
+{
+  "version": "v1.1.4",
+  "status": "active",
+  "issues": [
+    {
+      "number": 332,
+      "title": "Desktop: component tests, and the bugs they found"
+    },
+    {
+      "number": 333,
+      "title": "Desktop: splitting a terminal pane restarts its shell"
+    }
+  ],
+  "createdAt": "2026-12-26T21:34:19.612Z"
+}

@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 1,
+  "issue": {
+    "number": 332,
+    "title": "Desktop: component tests, and the bugs they found",
+    "url": "https://github.com/Eric-Ness/Tiki-V2/issues/332"
+  },
+  "notes": "Retrospective plan, written after implementation (PR #330, merged 1d427f7). Built outside /tiki:execute, so there was no pre-execution AUDIT; 'audited' means the criteria below passed plan.mjs audit-check, and their evidence comes from verify-criteria --run.",
+  "requirements": [
+    {
+      "id": "R1",
+      "text": "Component tests render the desktop UI and pass",
+      "criteria": [
+        "SC1",
+        "SC2"
+      ]
+    },
+    {
+      "id": "R2",
+      "text": "Saving, renaming and deleting a release is safe",
+      "criteria": [
+        "SC3"
+      ]
+    }
+  ],
+  "successCriteria": [
+    {
+      "id": "SC1",
+      "category": "testing",
+      "description": "The component tests pass",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run src/components/__tests__",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T21:32:44.685Z",
+        "command": "pnpm -C apps/desktop exec vitest run src/components/__tests__",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 32119,
+        "outputHash": "sha256:b5ee390ac423395437f8fd8153fa21ac9b95143d9c9e5bd40c01f5ffe595a7f8",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  15 passed (15)\n      Tests  223 passed (223)\n   Start at  16:32:14\n   Duration  29.67s (transform 13.61s, setup 885ms, import 45.22s, tests 48.57s, environment 77.57s)",
+        "commit": "dda8ace8c1fd50eb29399cb209e2a68998f15523"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T21:32:44.685Z"
+    },
+    {
+      "id": "SC2",
+      "category": "testing",
+      "description": "The whole desktop suite passes",
+      "kind": "auto",
+      "check": {
+        "command": "pnpm -C apps/desktop exec vitest run",
+        "expect": "/Tests\\s+[1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T21:33:25.542Z",
+        "command": "pnpm -C apps/desktop exec vitest run",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 40855,
+        "outputHash": "sha256:12c484f28b00b01de6a0e3251eb2774af8401867700bb926fd6e90569cedf4dd",
+        "tail": "\n RUN  v4.1.6 C:/Users/ericn/Documents/Github/Tiki-V2/apps/desktop\n\n\n Test Files  63 passed (63)\n      Tests  805 passed (805)\n   Start at  16:32:46\n   Duration  38.65s (transform 22.86s, setup 1.67s, import 65.99s, tests 54.14s, environment 77.33s)",
+        "commit": "dda8ace8c1fd50eb29399cb209e2a68998f15523"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T21:33:25.542Z"
+    },
+    {
+      "id": "SC3",
+      "category": "testing",
+      "description": "Release saves refuse unsafe renames, keep unknown fields and share the lock with deletes",
+      "kind": "auto",
+      "check": {
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib release_save_tests",
+        "expect": "/test result: ok\\. [1-9]\\d* passed/"
+      },
+      "evidence": {
+        "method": "check",
+        "passed": true,
+        "ts": "2026-12-26T21:33:47.296Z",
+        "command": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib release_save_tests",
+        "exitCode": 0,
+        "matched": true,
+        "timedOut": false,
+        "durationMs": 21754,
+        "outputHash": "sha256:93fca679fc9e1fcbc1247f27d3f91b8612842d50ae568d8083851e9b3fb89dbb",
+        "tail": "   Compiling tiki-desktop v1.1.3 (C:\\Users\\ericn\\Documents\\Github\\Tiki-V2\\apps\\desktop\\src-tauri)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.87s\n     Running unittests src\\lib.rs (apps\\desktop\\src-tauri\\target\\debug\\deps\\tiki_desktop_lib-9c2d5412c8619689.exe)\n\nrunning 8 tests\ntest commands::release_save_tests::a_stale_edit_does_not_bring_a_release_back ... ok\ntest commands::release_save_tests::an_unreadable_folder_stops_the_save_but_a_missing_one_does_not ... ok\ntest commands::release_save_tests::an_archived_release_stays_archived_under_its_version ... ok\ntest commands::release_save_tests::an_edit_keeps_fields_the_desktop_does_not_know ... ok\ntest commands::release_save_tests::creates_edits_and_renames ... ok\ntest commands::release_save_tests::never_overwrites_another_release_or_differs_only_in_case ... ok\ntest commands::release_save_tests::a_tracked_release_keeps_its_version ... ok\ntest commands::release_save_tests::a_delete_waits_for_a_running_save ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 157 filtered out; finished in 0.38s",
+        "commit": "dda8ace8c1fd50eb29399cb209e2a68998f15523"
+      },
+      "verified": true,
+      "verifiedAt": "2026-12-26T21:33:47.296Z"
+    }
+  ],
+  "phases": [
+    {
+      "number": 1,
+      "title": "Component tests and the fixes they led to",
+      "status": "completed",
+      "content": "jsdom and Testing Library setup with a fake backend; release saves under the state lock; fixes in detail, sidebar, release, terminal and dependency views.",
+      "verification": [
+        "Listed tests pass"
+      ],
+      "addressesCriteria": [
+        "SC1",
+        "SC2",
+        "SC3"
+      ],
+      "files": [
+        "apps/desktop/src/components/__tests__/dom.tsx",
+        "apps/desktop/src-tauri/src/commands.rs"
+      ]
+    }
+  ],
+  "coverageMatrix": {
+    "SC1": [
+      1
+    ],
+    "SC2": [
+      1
+    ],
+    "SC3": [
+      1
+    ]
+  },
+  "createdAt": "2026-12-26T21:31:56.558Z",
+  "audited": true,
+  "auditedAt": "2026-12-26T21:33:47.562Z"
+}
