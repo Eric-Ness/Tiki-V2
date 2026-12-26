@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useMemo } from "react";
+import { useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useLatestRequest } from "../../hooks/useLatestRequest";
 import { compareSemver } from "@tiki/shared";
@@ -204,9 +204,14 @@ export function ReleasesSection() {
     }
   }, [setTikiReleases, activeProject, beginTikiRequest]);
 
-  // The dialog belongs to one project: a switch closes it.
+  // The dialog belongs to one project: a switch closes it. The counter tells a
+  // save that ends later that its dialog is gone, even after switching back.
   const projectPath = activeProject?.path;
-  useEffect(() => closeDialog, [projectPath, closeDialog]);
+  const projectVisit = useRef(0);
+  useEffect(() => {
+    projectVisit.current += 1;
+    return closeDialog;
+  }, [projectPath, closeDialog]);
 
   // Save a release to disk, then reload the list from there. The backend decides
   // (under the state lock) whether the version is free and a rename is allowed.
@@ -377,6 +382,7 @@ export function ReleasesSection() {
   };
 
   const handleDialogSave = async (release: Omit<TikiRelease, "createdAt" | "updatedAt">) => {
+    const visit = projectVisit.current;
     if (editingRelease) {
       // Update existing release
       const updatedRelease: TikiRelease = {
@@ -393,9 +399,7 @@ export function ReleasesSection() {
       };
       if (!(await saveTikiRelease(newRelease))) return;
     }
-    // After a project switch, an open dialog is the new project's.
-    const { projects, activeProjectId } = useProjectsStore.getState();
-    if (projects.find((p) => p.id === activeProjectId)?.path === projectPath) handleDialogClose();
+    if (visit === projectVisit.current) handleDialogClose();
   };
 
   const releaseIcon = (
@@ -572,6 +576,8 @@ export function ReleasesSection() {
       </CollapsibleSection>
 
       <ReleaseDialog
+        // Fresh state per project: a pending save must not lock the next one's dialog.
+        key={projectPath}
         isOpen={isDialogOpen}
         onClose={handleDialogClose}
         onSave={handleDialogSave}
