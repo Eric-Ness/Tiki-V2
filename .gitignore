@@ -33,6 +33,8 @@ entities.json
 
 # Tiki local runtime artifacts (per-machine, generated)
 .claude/worktrees/
+# Marker the plugin's SessionStart hook writes; the scripts beside it stay tracked
+.claude/tiki/scripts/.version
 .tiki/backups/
 .tiki/issues/
 # Tiki runtime state (#307): per-machine, written by the shims, the reconciler
