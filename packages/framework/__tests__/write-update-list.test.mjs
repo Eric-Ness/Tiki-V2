@@ -18,12 +18,16 @@ const FILES = [
   "Tiki_aarch64.app.tar.gz",
 ];
 
-/** A `gh` for a release with `names` as assets; records its calls and the uploaded list. */
-function fakeGh(names, isPrerelease = true) {
+/**
+ * A `gh` for release v2.0.0 with `names` as assets, next to `others`; records
+ * its calls and the uploaded list.
+ */
+function fakeGh(names, isPrerelease = true, others = [{ tagName: "v1.9.0", isLatest: true }]) {
   const assets = names.map((name) => ({ name, url: `https://dl/${name}` }));
   const calls = [];
   const gh = (args) => {
-    calls.push(args.slice(1, 3).join(" ") + (args[1] === "edit" ? ` ${args.slice(3).join(" ")}` : ""));
+    calls.push((args[1] === "list" ? "list" : args.slice(1, 3).join(" ")) + (args[1] === "edit" ? ` ${args.slice(3).join(" ")}` : ""));
+    if (args[1] === "list") return JSON.stringify([{ tagName: "v2.0.0", isPrerelease }, ...others]);
     if (args[1] === "view") return JSON.stringify({ assets, body: "Notes", isPrerelease });
     if (args[1] === "download") {
       for (const n of names) if (n.endsWith(".sig")) fs.writeFileSync(path.join(args.at(-1), n), `signed ${n}`);
@@ -48,7 +52,27 @@ test("the list names every platform with its file and signature, then the releas
     "darwin-x86_64": intel, "darwin-x86_64-app": intel, "darwin-aarch64": apple, "darwin-aarch64-app": apple,
   });
   for (const [name, { signature }] of Object.entries(platforms)) assert.equal(signature, `signed ${files[name]}.sig`);
-  assert.deepEqual(gh.calls, ["view v2.0.0", "download v2.0.0", "upload v2.0.0", "edit v2.0.0 --prerelease=false --latest"]);
+  assert.deepEqual(gh.calls, ["view v2.0.0", "download v2.0.0", "upload v2.0.0", "list", "edit v2.0.0 --prerelease=false --latest=true"]);
+});
+
+test("only the newest version becomes the latest release", () => {
+  for (const [others, latest] of [[[{ tagName: "v2.0.1", isLatest: true }], false], [[], true]]) {
+    const gh = fakeGh(complete, true, others);
+    main(["v2.0.0"], gh);
+    assert.equal(gh.calls.at(-1), `edit v2.0.0 --prerelease=false --latest=${latest}`);
+  }
+});
+
+test("--hide hides an existing release only until it has its list", () => {
+  const hide = (gh, tag = "v2.0.0") => main([tag, "--hide"], gh);
+  const fresh = fakeGh([], false);
+  assert.equal(hide(fresh), "v2.0.0: hidden until it is complete");
+  assert.deepEqual(fresh.calls, ["list", "view v2.0.0", "edit v2.0.0 --prerelease"]);
+  const done = fakeGh(["latest.json"], false);
+  assert.equal(hide(done), "v2.0.0: already complete, left public");
+  assert.deepEqual(done.calls, ["list", "view v2.0.0"]);
+  assert.equal(hide(fakeGh([], true)), "v2.0.0: nothing to hide");
+  assert.equal(hide(fakeGh([]), "v3.0.0"), "v3.0.0: nothing to hide");
 });
 
 test("a release that misses a platform or a signature is neither given a list nor published", () => {
@@ -85,7 +109,7 @@ test("the command line explains itself, and prints what it did", () => {
   }
   const names = complete.map((name) => ({ name, url: name }));
   const view = JSON.stringify({ assets: names, body: "", isPrerelease: true });
-  const faults = { spawn: [{ match: "release view", stdout: view }, { match: "release" }], fs: [{ fn: "readFileSync", match: "\\.sig$", returns: "signed" }] };
+  const faults = { spawn: [{ match: "release view", stdout: view }, { match: "release list", stdout: "[]" }, { match: "release" }], fs: [{ fn: "readFileSync", match: "\\.sig$", returns: "signed" }] };
   const r = run(SCRIPT, ["v2.0.0"], { faults });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^v2\.0\.0: update list written/);
@@ -93,7 +117,13 @@ test("the command line explains itself, and prints what it did", () => {
 
 test("release.yml: only the job after all builds writes the list and publishes", () => {
   const yml = fs.readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf-8").replace(/\r\n/g, "\n");
-  const [builds, publish] = yml.split("\n  publish:\n");
+  const [before, rest] = yml.split("\n  release:\n");
+  const [builds, publish] = rest.split("\n  publish:\n");
+  const hide = before.split("\n  hide:\n")[1];
+  assert.match(hide, /write-update-list\.mjs "\$TAG" --hide/);
+  assert.doesNotMatch(hide, /needs:/, "hiding must not wait for the tests");
+  assert.match(builds, /needs: \[test, hide\]\n/);
+  assert.match(builds, /"\$TAG" --hide[\s\S]*tauri-action/);
   assert.match(builds, /includeUpdaterJson: false/);
   assert.match(builds, /prerelease: true/);
   assert.match(publish, /needs: release\n/);

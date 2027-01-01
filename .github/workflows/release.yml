@@ -108,8 +108,24 @@ jobs:
         env:
           VERSION: ${{ github.event.inputs.tag || github.ref_name }}
 
+  # /tiki:release creates a full release right after the tag. The builds leave an
+  # existing release as it is, so hide it at once, without waiting for the tests.
+  hide:
+    name: Hide the release until it is complete
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make an existing release a pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/write-update-list.mjs "$TAG" --hide
+
   release:
-    needs: test
+    needs: [test, hide]
     permissions:
       contents: write
     strategy:
@@ -189,6 +205,14 @@ jobs:
             fi
             echo "TIKI_RELEASE_BODY_EOF"
           } >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      # Again, in case the release was created after the hide job had run.
+      - name: Hide the release until it is complete
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/write-update-list.mjs "$TAG" --hide
         shell: bash
 
       - name: Build and release

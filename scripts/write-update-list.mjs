@@ -4,13 +4,16 @@
 // build: when the builds each added their own entry, one could overwrite
 // another's (v1.1.5 came out without Apple Silicon).
 //
-// Usage: node scripts/write-update-list.mjs <tag> [--print]
+// Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]
 //   --print  show the list; upload and publish nothing
+//   --hide   before the builds: make a release that already exists (/tiki:release
+//            creates a full one) a pre-release, until its list is written
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { compareVersions } from "../packages/framework/scripts/update-framework.mjs";
 
 /** How each platform's update file ends, and the entries that point to it. */
 const FILES = [
@@ -46,8 +49,22 @@ function runGh(args) {
   return r.stdout;
 }
 
+const listReleases = (gh) => JSON.parse(gh(["release", "list", "--limit", "100", "--json", "tagName,isLatest,isPrerelease"]));
+
+function hide(tag, gh) {
+  const release = listReleases(gh).find((r) => r.tagName === tag);
+  if (!release || release.isPrerelease) return `${tag}: nothing to hide`;
+  const { assets } = JSON.parse(gh(["release", "view", tag, "--json", "assets"]));
+  if (assets.some((a) => a.name === "latest.json")) return `${tag}: already complete, left public`;
+  gh(["release", "edit", tag, "--prerelease"]);
+  return `${tag}: hidden until it is complete`;
+}
+
 export function main([tag, option], gh = runGh) {
-  if (!tag || (option && option !== "--print")) throw new Error("Usage: node scripts/write-update-list.mjs <tag> [--print]");
+  if (!tag || ![undefined, "--print", "--hide"].includes(option)) {
+    throw new Error("Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]");
+  }
+  if (option === "--hide") return hide(tag, gh);
   const release = JSON.parse(gh(["release", "view", tag, "--json", "assets,body,isPrerelease"]));
   const dir = mkdtempSync(join(tmpdir(), "tiki-update-list-"));
   try {
@@ -58,8 +75,12 @@ export function main([tag, option], gh = runGh) {
     if (option) return json;
     writeFileSync(join(dir, "latest.json"), json);
     gh(["release", "upload", tag, join(dir, "latest.json"), "--clobber"]);
-    // Already public when a build of an older release is repeated: leave "latest" alone.
-    if (release.isPrerelease) gh(["release", "edit", tag, "--prerelease=false", "--latest"]);
+    if (release.isPrerelease) {
+      // A late retry of an older release must not take "latest" from a newer one.
+      const latest = listReleases(gh).find((r) => r.isLatest);
+      const newest = !latest || compareVersions(tag, latest.tagName) > 0;
+      gh(["release", "edit", tag, "--prerelease=false", `--latest=${newest}`]);
+    }
     return `${tag}: update list written for ${Object.keys(list.platforms).join(", ")}`;
   } finally {
     rmSync(dir, { recursive: true, force: true });
