@@ -81,12 +81,12 @@ pub fn unique_tmp_path(path: &Path) -> PathBuf {
 /// because a reader has the target open (PermissionDenied / sharing violation).
 const RENAME_BACKOFF_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
 
-/// Rename with a short retry on the transient Windows errors a concurrent
+/// Run `rename`, with a short retry on the transient Windows errors a concurrent
 /// reader causes. Other errors fail at once.
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_with_retry(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
-        match std::fs::rename(from, to) {
+        match rename() {
             Ok(()) => return Ok(()),
             Err(e) => {
                 // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION
@@ -123,7 +123,7 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     }
 
     // Atomic rename (overwrites target on Windows via MoveFileEx internally)
-    if let Err(e) = rename_with_retry(&tmp_path, path) {
+    if let Err(e) = rename_with_retry(|| std::fs::rename(&tmp_path, path)) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to rename {:?} -> {:?}: {}", tmp_path, path, e));
     }
@@ -913,6 +913,22 @@ mod tests {
         let err = atomic_write(&dir.mkdir("state.json"), "{}").unwrap_err();
         assert!(err.starts_with("Failed to rename"), "{err}");
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_rename_is_retried_only_while_a_reader_is_in_the_way() {
+        let attempts = |failures: usize, kind: std::io::ErrorKind| {
+            let mut tries = 0;
+            let result = rename_with_retry(|| {
+                tries += 1;
+                if tries <= failures { Err(kind.into()) } else { Ok(()) }
+            });
+            (tries, result.is_ok())
+        };
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        assert_eq!(attempts(2, PermissionDenied), (3, true));
+        assert_eq!(attempts(99, PermissionDenied), (RENAME_BACKOFF_MS.len() + 1, false));
+        assert_eq!(attempts(1, NotFound), (1, false));
     }
 
     #[test]

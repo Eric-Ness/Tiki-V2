@@ -183,6 +183,9 @@ describe('KanbanBoard', () => {
     expect(el.className).not.toContain('--dragging');
   });
 
+  /** dnd-kit swallows clicks for 50 ms after a pointer drag, also in the next test. */
+  const clicksWorkAgain = () => act(async () => new Promise((r) => setTimeout(r, 80)));
+
   it('the pointer drags the card, but not from its checkbox', async () => {
     await show();
     const el = card(1);
@@ -197,6 +200,7 @@ describe('KanbanBoard', () => {
     };
     expect(await drag(screen.getByLabelText('Select issue #1'))).toBe(false);
     expect(await drag(el)).toBe(true);
+    await clicksWorkAgain();
   });
 
   it('marks the empty column under a dragged card', async () => {
@@ -213,6 +217,7 @@ describe('KanbanBoard', () => {
     await act(async () => void fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' }));
     await waitFor(() => expect(column('shipping').className).not.toContain('--drop-target'));
     rect.mockRestore();
+    await clicksWorkAgain();
   });
 
   it('the card menu opens the detail and starts an issue', async () => {

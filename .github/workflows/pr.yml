@@ -77,16 +77,21 @@ jobs:
 
       # The test steps also fail when any code is left untested.
       - name: Vitest (packages/shared)
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: pnpm -C packages/shared test:coverage
 
       - name: Vitest (apps/desktop)
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: pnpm -C apps/desktop test:coverage
 
       - name: Tests (packages/framework)
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: pnpm -C packages/framework test:coverage
 
       - name: Cargo test
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: pnpm test:coverage:rust
 
       - name: Cargo clippy
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- --deny warnings
