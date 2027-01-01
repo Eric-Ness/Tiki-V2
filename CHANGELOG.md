@@ -8,6 +8,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+---
+
+## [v1.1.5] — 2026-12-31
+
+Terminal and state fixes, and 100% test coverage. Full detail: [`.tiki/releases/v1.1.5-changelog.md`](.tiki/releases/v1.1.5-changelog.md).
+
 ### Fixed
 Bugs found while testing the code that had no tests yet:
 - The last piece of a burst of terminal output shows at once. It could stay hidden until the shell printed something else.
