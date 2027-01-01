@@ -1,0 +1,101 @@
+/** scripts/write-update-list.mjs (latest.json for the desktop's updater), with a fake `gh`. */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fakeSpawn, run, SCRIPTS } from "./helpers.mjs";
+import { main } from "../../../scripts/write-update-list.mjs";
+
+const ROOT = path.resolve(SCRIPTS, "../../..");
+const SCRIPT = path.join(ROOT, "scripts/write-update-list.mjs");
+const FILES = [
+  "Tiki_2.0.0_amd64.AppImage",
+  "Tiki_2.0.0_amd64.deb",
+  "Tiki-2.0.0-1.x86_64.rpm",
+  "Tiki_2.0.0_x64_en-US.msi",
+  "Tiki_2.0.0_x64-setup.exe",
+  "Tiki_x64.app.tar.gz",
+  "Tiki_aarch64.app.tar.gz",
+];
+
+/** A `gh` for a release with `names` as assets; records its calls and the uploaded list. */
+function fakeGh(names, isPrerelease = true) {
+  const assets = names.map((name) => ({ name, url: `https://dl/${name}` }));
+  const calls = [];
+  const gh = (args) => {
+    calls.push(args.slice(1, 3).join(" ") + (args[1] === "edit" ? ` ${args.slice(3).join(" ")}` : ""));
+    if (args[1] === "view") return JSON.stringify({ assets, body: "Notes", isPrerelease });
+    if (args[1] === "download") {
+      for (const n of names) if (n.endsWith(".sig")) fs.writeFileSync(path.join(args.at(-1), n), `signed ${n}`);
+    }
+    if (args[1] === "upload") gh.uploaded = JSON.parse(fs.readFileSync(args[3], "utf-8"));
+    return "";
+  };
+  return Object.assign(gh, { calls });
+}
+const complete = ["Tiki_x64.dmg", ...FILES.flatMap((f) => [f, `${f}.sig`])];
+
+test("the list names every platform with its file and signature, then the release is published", () => {
+  const gh = fakeGh(complete);
+  assert.match(main(["v2.0.0"], gh), /^v2\.0\.0: update list written for .*darwin-aarch64/);
+  const { version, notes, pub_date, platforms } = gh.uploaded;
+  assert.deepEqual([version, notes, new Date(pub_date).toISOString()], ["2.0.0", "Notes", pub_date]);
+  const files = Object.fromEntries(Object.entries(platforms).map(([k, v]) => [k, v.url.slice("https://dl/".length)]));
+  const [appImage, deb, rpm, msi, exe, intel, apple] = FILES;
+  assert.deepEqual(files, {
+    "linux-x86_64": appImage, "linux-x86_64-appimage": appImage, "linux-x86_64-deb": deb, "linux-x86_64-rpm": rpm,
+    "windows-x86_64": msi, "windows-x86_64-msi": msi, "windows-x86_64-nsis": exe,
+    "darwin-x86_64": intel, "darwin-x86_64-app": intel, "darwin-aarch64": apple, "darwin-aarch64-app": apple,
+  });
+  for (const [name, { signature }] of Object.entries(platforms)) assert.equal(signature, `signed ${files[name]}.sig`);
+  assert.deepEqual(gh.calls, ["view v2.0.0", "download v2.0.0", "upload v2.0.0", "edit v2.0.0 --prerelease=false --latest"]);
+});
+
+test("a release that misses a platform or a signature is neither given a list nor published", () => {
+  const gh = fakeGh(complete.filter((n) => !n.startsWith("Tiki_aarch64") && n !== "Tiki_2.0.0_amd64.deb.sig"));
+  assert.throws(() => main(["v2.0.0"], gh), /v2\.0\.0 is incomplete, missing: Tiki_2\.0\.0_amd64\.deb\.sig, \*_aarch64\.app\.tar\.gz$/);
+  assert.deepEqual(gh.calls, ["view v2.0.0", "download v2.0.0"]);
+});
+
+test("a release that is already public keeps its place, and --print changes nothing", () => {
+  const again = fakeGh(complete, false);
+  main(["v2.0.0"], again);
+  assert.deepEqual(again.calls, ["view v2.0.0", "download v2.0.0", "upload v2.0.0"]);
+  const print = fakeGh(complete);
+  assert.equal(JSON.parse(main(["v2.0.0", "--print"], print)).version, "2.0.0");
+  assert.deepEqual(print.calls, ["view v2.0.0", "download v2.0.0"]);
+});
+
+test("a failing gh stops it with gh's message", (t) => {
+  const answers = [
+    { status: 0, stdout: JSON.stringify({ assets: [], body: "", isPrerelease: true }) },
+    { status: 1, stderr: "no assets match" },
+    { status: null, error: new Error("gh not found") },
+  ];
+  fakeSpawn(t, () => answers.shift());
+  assert.throws(() => main(["v2.0.0"]), /gh release download failed: no assets match/);
+  assert.throws(() => main(["v2.0.0"]), /gh release view failed: gh not found/);
+});
+
+test("the command line explains itself, and prints what it did", () => {
+  for (const args of [[], ["v2.0.0", "--what"]]) {
+    const r = run(SCRIPT, args);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /^Usage: /);
+  }
+  const names = complete.map((name) => ({ name, url: name }));
+  const view = JSON.stringify({ assets: names, body: "", isPrerelease: true });
+  const faults = { spawn: [{ match: "release view", stdout: view }, { match: "release" }], fs: [{ fn: "readFileSync", match: "\\.sig$", returns: "signed" }] };
+  const r = run(SCRIPT, ["v2.0.0"], { faults });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^v2\.0\.0: update list written/);
+});
+
+test("release.yml: only the job after all builds writes the list and publishes", () => {
+  const yml = fs.readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf-8").replace(/\r\n/g, "\n");
+  const [builds, publish] = yml.split("\n  publish:\n");
+  assert.match(builds, /includeUpdaterJson: false/);
+  assert.match(builds, /prerelease: true/);
+  assert.match(publish, /needs: release\n/);
+  assert.match(publish, /write-update-list\.mjs/);
+});
