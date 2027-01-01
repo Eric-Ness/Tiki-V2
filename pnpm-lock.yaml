@@ -156,6 +156,9 @@ importers:
         specifier: ^3.0.1
         version: 3.0.1(ajv@8.17.1)
     devDependencies:
+      '@vitest/coverage-v8':
+        specifier: ^4.1.6
+        version: 4.1.6(vitest@4.1.6)
       rimraf:
         specifier: ^6.0.1
         version: 6.1.2

@@ -50,4 +50,6 @@ The invariants live in [`scripts/invariants.mjs`](../scripts/invariants.mjs), so
 
 - `cli` runs a framework script with `--tiki-path` pointed at a temp copy of the fixture; `exit` defaults to 0.
 - `reconcile` runs the reconciler in-process. GitHub and git are injected (`githubClosed`, `tags`), so evals never touch the network.
+- `reconcile` with `"stateWriteFails": true` makes the replacement of `state.json` fail during that pass.
+- `{ "unremovableLock": true }` leaves a stale `state.json.lock` that cannot be deleted.
 - `desktop` mirrors the desktop's writes (`pause`, `reset`, `remove`) from `apply_work_action` in `apps/desktop/src-tauri/src/commands.rs`. Keep the two in step.

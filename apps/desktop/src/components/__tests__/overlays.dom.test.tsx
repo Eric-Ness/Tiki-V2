@@ -13,6 +13,7 @@ import { LabelPickerPopover } from '../LabelPickerPopover';
 import { CollapsibleSection } from '../ui/CollapsibleSection';
 import { CommandPalette } from '../ui/CommandPalette';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from '../ui/ContextMenu';
+import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { KeyboardShortcuts } from '../ui/KeyboardShortcuts';
 import { ToastContainer } from '../ui/ToastContainer';
 import { dispatchNextBulkYolo } from '../../utils/bulkYoloDispatch';
@@ -99,6 +100,46 @@ describe('ContextMenu', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
+  it.each([
+    ['right', { left: 5000, top: 30 }, () => [`${window.innerWidth - 8}px`, '30px']],
+    ['bottom', { left: 20, top: 5000 }, () => ['20px', `${window.innerHeight - 8}px`]],
+  ])('moves in from the %s edge only', async (_name, at, expected) => {
+    render(<Host />);
+    const host = screen.getByText('host');
+    host.getBoundingClientRect = () => ({ ...at, width: 0, height: 0 }) as DOMRect;
+    fireEvent.keyDown(host, { key: 'F10', shiftKey: true });
+    await waitFor(() => {
+      const { left, top } = screen.getByRole('menu').style;
+      expect([left, top]).toEqual(expected());
+    });
+  });
+
+  it('with every item disabled, no key focuses or runs one', () => {
+    const close = vi.fn();
+    const off = items.slice(0, 1);
+    render(<ContextMenu isOpen position={{ x: 0, y: 0 }} items={off} onClose={close} />);
+    ran.length = 0;
+    for (const k of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', 'x']) {
+      key(k);
+      expect(focused()).toBeUndefined();
+    }
+    expect(ran).toEqual([]);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('Enter does not run an item that was disabled after it got the focus', () => {
+    const close = vi.fn();
+    const one = (disabled: boolean) => [{ key: 'a', label: 'Alpha', onClick: () => ran.push('a'), disabled }];
+    const position = { x: 0, y: 0 };
+    ran.length = 0;
+    const { rerender } = render(<ContextMenu isOpen position={position} items={one(false)} onClose={close} />);
+    key('ArrowDown');
+    expect(focused()).toBe('Alpha');
+    rerender(<ContextMenu isOpen position={position} items={one(true)} onClose={close} />);
+    key('Enter');
+    expect(ran).toEqual([]);
+  });
+
   it('opens from the keyboard and stays inside the window', async () => {
     render(<Host />);
     const host = screen.getByText('host');
@@ -122,11 +163,12 @@ describe('CommandPalette', () => {
   ];
   const selected = () => screen.getAllByRole('option').find((o) => o.getAttribute('aria-selected') === 'true')?.textContent;
   const input = () => screen.getByPlaceholderText('Type a command...');
+  let view: ReturnType<typeof render>;
 
   beforeEach(() => {
     ran.length = 0;
     useCommandPaletteStore.setState({ isOpen: false, query: '', selectedIndex: 0, recentCommandIds: ['two'] });
-    render(<CommandPalette actions={actions} />);
+    view = render(<CommandPalette actions={actions} />);
     act(() => useCommandPaletteStore.getState().open());
   });
 
@@ -144,6 +186,24 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(input(), { key: 'Enter' });
     expect(ran).toEqual(['one']);
     expect(useCommandPaletteStore.getState()).toMatchObject({ isOpen: false, recentCommandIds: ['one', 'two'] });
+  });
+
+  it('ArrowUp moves one up, and a click runs the command', () => {
+    fireEvent.keyDown(input(), { key: 'ArrowDown' });
+    fireEvent.keyDown(input(), { key: 'ArrowDown' });
+    fireEvent.keyDown(input(), { key: 'ArrowUp' });
+    expect(selected()).toContain('First thing');
+    fireEvent.click(screen.getByText('Other'));
+    expect(ran).toEqual(['three']);
+    expect(useCommandPaletteStore.getState().isOpen).toBe(false);
+  });
+
+  it('selects the first command again when the list shrinks; only recents need no second heading', () => {
+    fireEvent.keyDown(input(), { key: 'ArrowUp' });
+    view.rerender(<CommandPalette actions={[actions[1]]} />);
+    expect(selected()).toContain('Second thing');
+    expect(text('Recent')).not.toBeNull();
+    expect(text('All Commands')).toBeNull();
   });
 
   it('filters while typing, and Enter with no match does nothing', () => {
@@ -174,6 +234,8 @@ describe('small overlays', () => {
     render(<KeyboardShortcuts isOpen onClose={close} />);
     expect(text('Keyboard Shortcuts')).not.toBeNull();
     fireEvent.click(screen.getByTitle('Close (Esc)'));
+    fireEvent.keyDown(document.querySelector('.keyboard-shortcuts-overlay')!, { key: 'x' });
+    expect(close).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(document.querySelector('.keyboard-shortcuts-overlay')!, { key: 'Escape' });
     fireEvent.click(document.querySelector('.keyboard-shortcuts-overlay')!);
     expect(close).toHaveBeenCalledTimes(3);
@@ -223,6 +285,34 @@ describe('small overlays', () => {
     }
   });
 
+  it('CreateRepoDialog: other keys keep it open, and a nameless project has a plain title', async () => {
+    render(<CreateRepoDialog />);
+    let result: Promise<unknown>;
+    act(() => void (result = requestRepoVisibility('')));
+    fireEvent.keyDown(document.querySelector('.create-repo-dialog-overlay')!, { key: 'x' });
+    expect(text('Create GitHub repo')).not.toBeNull();
+    click('Close');
+    expect(await result!).toBeNull();
+  });
+
+  it.each([
+    ['an error', new Error('boom'), { label: 'graph' }, 'graph', 'Error', 'boom'],
+    ['something that is not an error', 'boom', {}, '<unlabeled>', 'Error', 'An unexpected error occurred.'],
+  ])('ErrorBoundary contains %s, logs it and can retry', (_name, thrown, props, label, title, message) => {
+    let broken = true;
+    const Child = () => {
+      if (broken) throw thrown;
+      return <p>fine</p>;
+    };
+    render(<ErrorBoundary {...props}><Child /></ErrorBoundary>);
+    expect(text(title)).not.toBeNull();
+    expect(text(message)).not.toBeNull();
+    expect(console.error).toHaveBeenCalledWith('[ErrorBoundary]', label, thrown, expect.anything());
+    broken = false;
+    click('Reload');
+    expect(text('fine')).not.toBeNull();
+  });
+
   it('toasts run their action, close, and hide when notifications are off', async () => {
     render(<ToastContainer />);
     const onClick = vi.fn(() => {
@@ -269,6 +359,26 @@ describe('LabelPickerPopover', () => {
     render(<LabelPickerPopover projectPath="/p1" mode="remove" selectedIssueNumbers={[1, 2]} onPick={() => {}} onClose={() => {}} />);
     await screen.findByText('bug');
     expect(calls('fetch_github_labels')).toEqual([]);
+  });
+
+  it('ignores labels of a project that is no longer shown', async () => {
+    const slow = deferred<unknown>();
+    backend({ fetch_github_labels: ({ projectPath }: { projectPath: string }) => (projectPath === '/p1' ? slow.promise : [{ name: 'two', color: '0' }]) });
+    const props = { onPick: () => {}, onClose: () => {} };
+    const { rerender } = render(<LabelPickerPopover projectPath="/p1" {...props} />);
+    rerender(<LabelPickerPopover projectPath="/p2" {...props} />);
+    await screen.findByText('two');
+    await act(async () => slow.resolve([{ name: 'one', color: '0' }]));
+    expect(text('one')).toBeNull();
+    expect(text('two')).not.toBeNull();
+  });
+
+  it('remove mode says when the selection has no labels', async () => {
+    backend({ fetch_github_issue_by_number: issue(1) });
+    render(<LabelPickerPopover projectPath="/p1" mode="remove" selectedIssueNumbers={[1]} onPick={() => {}} onClose={() => {}} />);
+    await screen.findByText('No labels currently applied to selection.');
+    fireEvent.change(screen.getByPlaceholderText('Filter labels...'), { target: { value: 'x' } });
+    expect(text('No labels currently applied to selection.')).not.toBeNull();
   });
 
   it('shows an empty list when the lookup fails', async () => {
@@ -336,6 +446,42 @@ describe('BulkActionToolbar', () => {
     await waitFor(() => expect(toasts()).toContain(bad));
   });
 
+  it('Cancel closes either label picker', async () => {
+    backend({ fetch_github_labels: [], fetch_github_issue_by_number: issue(1) });
+    select(1);
+    for (const name of ['Add label', 'Remove label']) {
+      click(name);
+      await screen.findByText(/^No labels/);
+      click('Cancel');
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
+  });
+
+  it('a label picked while the selection is being closed is not applied', async () => {
+    const wait = deferred<null>();
+    const labels = [{ name: 'bug', color: 'f00' }];
+    backend({ fetch_github_labels: labels, fetch_github_issue_by_number: issue(1, { labels: labels as never }), close_github_issue: () => wait.promise });
+    for (const name of ['Add label', 'Remove label']) {
+      const { unmount } = render(<BulkActionToolbar />);
+      act(() => useSelectionStore.getState().selectMany([1]));
+      click(name);
+      await screen.findByRole('button', { name: 'bug' });
+      click('Close (1)');
+      click('bug');
+      unmount();
+    }
+    expect(calls('edit_github_issue')).toEqual([]);
+    await act(async () => wait.resolve(null));
+  });
+
+  it('reports several issues in the plural, also without a project', async () => {
+    setProjects(null, []);
+    select(1, 2);
+    click('Close (2)');
+    await waitFor(() => expect(toasts()).toEqual(['success: Closed 2 issues.']));
+    expect(calls('close_github_issue')).toEqual([{ number: 1, projectPath: null }, { number: 2, projectPath: null }]);
+  });
+
   it('Add to release opens the dialog with the selected issues', () => {
     select(2);
     click('Add to release');
@@ -386,5 +532,39 @@ describe('BulkYoloDialog', () => {
     expect(text('1 failure')).not.toBeNull();
     expect(text('#1: tests')).not.toBeNull();
     expect(text('Dispatching to: (terminal closed)')).not.toBeNull();
+  });
+});
+
+describe('BulkYoloDialog: progress marks', () => {
+  const icons = () => [...document.querySelectorAll('.bulk-yolo-dialog__icon')].map((e) => e.textContent);
+
+  it('marks done, failed and waiting issues, and goes away when everything shipped', () => {
+    setProjects(null, []);
+    render(<BulkYoloDialog />);
+    const store = useBulkYoloStore.getState();
+    act(() => store.startRun([1, 2, 3], ''));
+    expect(text('Dispatching to: (terminal closed)')).not.toBeNull();
+    act(() => store.advance());
+    expect(icons()).toEqual(['✓', '▶', '○']);
+    act(() => store.recordFailure('first try'));
+    act(() => store.recordFailure('second try'));
+    expect(icons()).toEqual(['✓', '✗', '○']);
+    expect(text('2 failures')).not.toBeNull();
+    act(() => store.startRun([1], ''));
+    act(() => store.advance());
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('stays up after the last issue when one failed', () => {
+    render(<BulkYoloDialog />);
+    const store = useBulkYoloStore.getState();
+    act(() => {
+      store.startRun([1], 'term-1');
+      store.recordFailure('tests');
+      store.resume();
+      store.advance();
+    });
+    expect(text('idle')).not.toBeNull();
+    expect(text('#1: tests')).not.toBeNull();
   });
 });

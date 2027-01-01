@@ -4,7 +4,7 @@
 // mutates nothing. Wired into release.md (pre-tag) and release.yml (pre-deploy
 // gate); guarded by release-readiness-guard.test.mjs so the call can't be dropped.
 //
-// Usage: node scripts/check-release-readiness.mjs <version>   (exit 0 pass / 1 fail / 2 usage)
+// Usage: node scripts/check-release-readiness.mjs <version> [repo root]   (exit 0 pass / 1 fail / 2 usage)
 import { readFileSync, existsSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -164,7 +164,7 @@ export async function checkReleaseReadiness(tikiPath, version) {
       pathToFileURL(resolve(root, "packages/framework/scripts/reconcile-state.mjs")).href
     );
     const result = mod.reconcile(tikiPath, { dryRun: true });
-    if (result && Array.isArray(result.changes) && result.changes.length > 0) {
+    if (result.changes.length > 0) {
       failures.push(`reconcile drift: ${result.changes.length} active issue(s) have recorded≠derived state`);
     }
   } catch (e) {
@@ -189,12 +189,12 @@ export async function checkReleaseReadiness(tikiPath, version) {
 // CLI entry point.
 const isMain = import.meta.url === pathToFileURL(process.argv[1] || "").href;
 if (isMain) {
-  const version = process.argv[2];
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const [version, root = repoRoot] = process.argv.slice(2);
   if (!version) {
     console.error("Usage: node scripts/check-release-readiness.mjs <version>");
     process.exit(2);
   }
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const tikiPath = resolve(root, ".tiki");
   checkReleaseReadiness(tikiPath, version)
     .then(({ ok, failures, warnings }) => {

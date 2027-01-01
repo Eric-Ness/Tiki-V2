@@ -72,7 +72,7 @@ export function IssuesSection() {
         planPhases: plans[issue.number] ?? null,
       });
       map.set(issue.number, {
-        label: badge.trackedLabel ?? badge.display.label,
+        label: badge.display.label,
         anomaly: badge.display.anomaly,
         currentPhase: badge.progress?.done,
         totalPhases: badge.progress?.total,
@@ -170,7 +170,7 @@ export function IssuesSection() {
   }, []);
 
   const handleRunYolo = useCallback((issue: GitHubIssue) => {
-    const projectId = useProjectsStore.getState().activeProjectId ?? 'default';
+    const projectId = useProjectsStore.getState().activeProjectId!;
     const termState = useTerminalStore.getState();
     const tabs = termState.tabsByProject[projectId] ?? [];
     const activeTabId = termState.activeTabByProject[projectId] ?? null;

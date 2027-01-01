@@ -40,7 +40,6 @@ export function WorkflowConfigSection() {
 
   const load = useCallback(async () => {
     const isCurrent = beginRequest();
-    if (!isCurrent()) return;
     setLoading(true);
     setLoadError(null);
     try {
@@ -68,20 +67,19 @@ export function WorkflowConfigSection() {
   }, [load]);
 
   const update = useCallback((patch: Partial<WorkflowFormState>) => {
-    setForm((prev) => (prev ? { ...prev, ...patch } : prev));
+    setForm((prev) => ({ ...prev!, ...patch }));
     setDirty(true);
   }, []);
 
   const toggleCategory = useCallback(
     (cat: AutoHealCategory, checked: boolean) => {
       setForm((prev) => {
-        if (!prev) return prev;
-        const set = new Set(prev.autoHealCategories);
+        const set = new Set(prev!.autoHealCategories);
         if (checked) set.add(cat);
         else set.delete(cat);
         // Preserve canonical ordering.
         const next = AUTO_HEAL_CATEGORIES.filter((c) => set.has(c));
-        return { ...prev, autoHealCategories: next };
+        return { ...prev!, autoHealCategories: next };
       });
       setDirty(true);
     },
@@ -89,11 +87,10 @@ export function WorkflowConfigSection() {
   );
 
   const handleSave = useCallback(async () => {
-    if (!form) return;
     const isCurrent = beginRequest();
     setSaving(true);
     try {
-      const payload = formToConfig(form, rawConfig);
+      const payload = formToConfig(form!, rawConfig);
       const result = await invoke<ConfigReadResult>("save_tiki_config", {
         config: payload,
         tikiPath,

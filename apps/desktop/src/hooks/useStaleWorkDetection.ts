@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { WorkContext } from '../components/work/WorkCard';
+import type { IssueContext, WorkContext } from '../components/work/WorkCard';
 import { useToastStore } from '../stores/toastStore';
 
 /**
@@ -59,17 +59,15 @@ export function useStaleWorkDetection(
       const addToast = useToastStore.getState().addToast;
 
       for (const [key, isStale] of Object.entries(nextFlags)) {
-        if (isStale && !notified.has(key)) {
-          const work = activeWork[key];
-          if (work && work.type === 'issue') {
-            const timestamp = work.lastActivity ?? work.createdAt;
-            const elapsedHours = (Date.now() - new Date(timestamp).getTime()) / 3_600_000;
-            const msg = `Issue #${work.issue.number} has been executing for ${Math.floor(elapsedHours)}h with no activity`;
-            addToast(msg, 'warning', 8000);
-            notified.add(key);
-          }
-        } else if (!isStale && notified.has(key)) {
+        if (!isStale) {
           notified.delete(key);
+        } else if (!notified.has(key)) {
+          const work = activeWork[key] as IssueContext; // only issues get a flag
+          const timestamp = work.lastActivity ?? work.createdAt;
+          const elapsedHours = (Date.now() - new Date(timestamp).getTime()) / 3_600_000;
+          const msg = `Issue #${work.issue.number} has been executing for ${Math.floor(elapsedHours)}h with no activity`;
+          addToast(msg, 'warning', 8000);
+          notified.add(key);
         }
       }
 

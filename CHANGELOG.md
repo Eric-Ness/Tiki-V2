@@ -8,6 +8,29 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+Bugs found while testing the code that had no tests yet:
+- The last piece of a burst of terminal output shows at once. It could stay hidden until the shell printed something else.
+- On Windows, a shell that ends by itself (`exit`, a crash) is reported as exited, with its exit code. Nothing noticed before. The pane no longer shows "Connecting..." over a shell that has ended, and says so when a shell could not start.
+- A terminal hidden just as it opens no longer stays on "Connecting...", one closed just as it opens no longer leaves a shell running, and a shell that failed to start is no longer marked ready.
+- The "Resume Conversation" banner waits until the shell exists. Its command could be lost.
+- Splitting a terminal that is no longer there does not move the focus to a pane that does not exist.
+- Pressing Escape during a keyboard drag on the board puts the card back. It stayed "in the air".
+- The dependency graph no longer draws a line to an issue that is still loading.
+- The issue form shows "Loading..." while it looks up the branch.
+- Saving a Claude session key that contains a line break shows an error. It crashed the command.
+- Restoring a state backup reads it before old backups are cleaned up, which could delete the one being restored.
+- `state.mjs` gives up with an error on an old lock file it cannot delete. It tried forever.
+- The reconciler keeps the journal when it cannot save the state. The record of those steps was lost.
+- `plan.mjs verify-criteria --run` reports a check it cannot start as failed. It crashed.
+- `pnpm evals --json` exits with 1 when something fails, and `pnpm version-bump` no longer reports success after a failure.
+
+### Removed
+- Desktop components that nothing used: `Header`, `RateLimitIndicator`, `AppLayout`, `MainContent`, `Sidebar`, `DetailPanel` and the sidebar `ReleaseCard`.
+
+### Tests
+- Every line, branch and function of the desktop frontend, `packages/shared` and the framework scripts is tested, and every line of the Rust backend except `app.rs`, which needs a running window. `pnpm test:coverage` measures all four. CI fails below 100%, or 99% for Rust, where a compiler update can change what counts as a line.
+
 ---
 
 ## [v1.1.4] — 2026-12-26

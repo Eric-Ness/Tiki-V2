@@ -67,3 +67,17 @@ describe('detectGithubRefreshTriggers', () => {
     expect(out.releasesRefresh).toBe(false);
   });
 });
+
+describe('detectGithubRefreshTriggers: nothing to refresh', () => {
+  const none = { issuesRefresh: false, prsRefresh: false, releasesRefresh: false };
+  const work = (...keys: string[]) => Object.fromEntries(keys.map((k) => [k, {}]));
+
+  it.each<[string, TikiStateLike, TikiStateLike]>([
+    ['states without activeWork', {}, {}],
+    ['a key that is not an issue number', { activeWork: work('issue:x') }, { activeWork: {} }],
+    ['a release still running', { activeWork: work('release:v1') }, { activeWork: work('release:v1') }],
+    ['a release removed by hand', { activeWork: work('release:v1') }, { activeWork: {} }],
+  ])('%s', (_name, prev, next) => {
+    expect(detectGithubRefreshTriggers(prev, next)).toEqual(none);
+  });
+});

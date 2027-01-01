@@ -168,15 +168,8 @@ function main() {
   process.stdout.write(JSON.stringify({ findings: found }, null, 2) + "\n");
 }
 
-const isCliEntry = (() => {
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : null;
-    return entryFile !== null && path.resolve(thisFile) === entryFile;
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   main();

@@ -88,6 +88,38 @@ describe('tabs', () => {
     expect(active()).toBe(tabs()[0].id);
   });
 
+  it('an active tab id that no longer exists falls back to the first tab', () => {
+    const a = store().addTab();
+    store().addTab();
+    useTerminalStore.setState({ activeTabByProject: { p1: 'gone' } });
+    store().removeTab('gone');
+    expect(active()).toBe(a);
+  });
+
+  it('works in a project that has no tabs yet', () => {
+    const clear = () => useTerminalStore.setState({ tabsByProject: {}, activeTabByProject: {} });
+    for (const act of [
+      () => store().setActiveTab('x'),
+      () => store().setActiveTerminal('x', 't'),
+      () => store().updateTabTitle('x', 'title'),
+      () => store().updateTabCwd('x', 'C:/'),
+      () => store().updateTabStatus('x', 'busy'),
+      () => store().splitTerminal('x', 't', 'vertical'),
+      () => store().closeSplit('x', 't'),
+      () => store().updateSplitSizes('x', 't', [1, 99]),
+    ]) {
+      clear();
+      act();
+      expect(tabs()).toEqual([]);
+    }
+    clear();
+    store().addTabInBackground();
+    expect(tabs()).toHaveLength(1);
+    clear();
+    store().removeTab('x');
+    expect(active()).toBe(tabs()[0].id);
+  });
+
   it('status, title and cwd updates touch only the named tab', () => {
     const a = store().addTab();
     store().addTab();
@@ -109,6 +141,28 @@ describe('splits', () => {
     expect(first).toBe(old);
     expect(tabs()[0].activeTerminalId).toBe(second);
     expect(tabs()[0].splitRoot).toMatchObject({ type: 'split', direction: 'vertical', sizes: [50, 50] });
+  });
+
+  it('splitting a terminal the tab does not hold changes nothing', () => {
+    const tab = store().addTab();
+    const before = store().tabsByProject;
+    store().splitTerminal(tab, 'elsewhere', 'vertical');
+    expect(store().tabsByProject).toBe(before);
+  });
+
+  it('pane changes leave the other tabs alone', () => {
+    store().addTab();
+    const other = tabs()[0];
+    const tab = store().addTab();
+    const a = tabs()[1].activeTerminalId;
+    store().splitTerminal(tab, a, 'vertical');
+    store().setActiveTerminal(tab, a);
+    store().updateSplitSizes(tab, (tabs()[1].splitRoot as SplitNode).id, [30, 70]);
+    expect((tabs()[1].splitRoot as SplitNode).sizes).toEqual([30, 70]);
+    store().closeSplit(tab, ids(tabs()[1])[1]);
+    store().closeSplit(tab, a);
+    expect(ids(tabs()[1])).not.toContain(a);
+    expect(tabs()[0]).toBe(other);
   });
 
   it('closing the active split moves focus to a terminal that still exists', () => {
@@ -182,6 +236,17 @@ describe('per-terminal records', () => {
     expect(store().tabsByProject).toBe(before);
   });
 
+  it('setLastCommand reaches into splits; an unknown terminal leaves split tabs untouched', () => {
+    const tab = store().addTab();
+    const a = tabs()[0].activeTerminalId;
+    store().splitTerminal(tab, a, 'vertical');
+    store().setLastCommand(a, 'claude');
+    expect((tabs()[0].splitRoot as SplitNode).children[0]).toEqual({ type: 'terminal', terminalId: a, lastCommand: 'claude' });
+    const before = store().tabsByProject;
+    store().setLastCommand('unknown', 'claude');
+    expect(store().tabsByProject).toBe(before);
+  });
+
   it('cleanupProject drops every trace of one project', () => {
     store().addTab();
     store().associateWorkTerminal(42, 'term');
@@ -237,5 +302,38 @@ describe('persistence', () => {
     expect(active()).toBe('t1');
     expect(tabs()[0]).toMatchObject({ title: 'Old', activeTerminalId: 'term-1' });
     expect(ids(tabs()[0])).toEqual(['term-1']);
+  });
+});
+
+describe('migration of damaged or foreign data', () => {
+  const load = async (version: number, state: unknown) => {
+    storage.set('tiki-terminals', JSON.stringify({ version, state }));
+    await useTerminalStore.persist.rehydrate();
+  };
+
+  it('v1 tabs without an active terminal focus one that is in their tree', async () => {
+    useProjectsStore.setState({ activeProjectId: null });
+    await load(1, {
+      tabs: [
+        { id: 'a', title: 'A' },
+        { id: 'b', title: 'B', splitRoot: { type: 'terminal', terminalId: 'term-b' } },
+      ],
+    });
+    const [a, b] = tabs('default');
+    expect(ids(a)).toEqual([a.activeTerminalId]);
+    expect(a.activeTerminalId).toBeTruthy();
+    expect(b.activeTerminalId).toBe('term-b');
+    expect(active('default')).toBeNull();
+  });
+
+  it('v1 state without tabs gives an empty project', async () => {
+    await load(0, {});
+    expect(store().tabsByProject).toEqual({ p1: [] });
+  });
+
+  it('state from a newer version is taken as it is', async () => {
+    await load(99, { tabsByProject: { p9: [] }, activeTabByProject: { p9: 'x' } });
+    expect(store().tabsByProject).toEqual({ p9: [] });
+    expect(active('p9')).toBe('x');
   });
 });

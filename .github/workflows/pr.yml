@@ -48,7 +48,7 @@ jobs:
       - name: Install Rust stable + clippy
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -75,17 +75,24 @@ jobs:
       - name: Build
         run: pnpm build
 
+      # The test steps also fail when any code is left untested.
       - name: Vitest (packages/shared)
-        run: pnpm -C packages/shared test
+        if: ${{ !cancelled() }} # show every failing suite in one run
+        run: pnpm -C packages/shared test:coverage
 
       - name: Vitest (apps/desktop)
-        run: pnpm -C apps/desktop test
+        if: ${{ !cancelled() }} # show every failing suite in one run
+        run: pnpm -C apps/desktop test:coverage
 
       - name: Tests (packages/framework)
-        run: pnpm -C packages/framework test
+        if: ${{ !cancelled() }} # show every failing suite in one run
+        run: pnpm -C packages/framework test:coverage
 
       - name: Cargo test
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        if: ${{ !cancelled() }} # show every failing suite in one run
+        # 99, not 100: this uses the newest compiler, and those change what counts as a line.
+        run: pnpm test:coverage:rust 99
 
       - name: Cargo clippy
+        if: ${{ !cancelled() }} # show every failing suite in one run
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- --deny warnings

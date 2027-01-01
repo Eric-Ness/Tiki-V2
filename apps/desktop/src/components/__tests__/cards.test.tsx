@@ -8,7 +8,6 @@ import { PipelineTimeline } from '../detail/PipelineTimeline';
 import { KanbanCard } from '../kanban/KanbanCard';
 import { IssueCard } from '../sidebar/IssueCard';
 import { PullRequestCard } from '../sidebar/PullRequestCard';
-import { ReleaseCard } from '../sidebar/ReleaseCard';
 import { StateSection } from '../sidebar/StateSection';
 import { WorkProgressCard } from '../sidebar/WorkProgressCard';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
@@ -165,6 +164,9 @@ describe('sidebar cards', () => {
     expect(out).toContain('background-color:#ffffff;color:#000000');
     expect(out).toContain('background-color:#000000;color:#ffffff');
     expect(out).not.toContain('Edit issue');
+    const uncounted = html(<IssueCard issue={issue()} work={{ label: 'Planning', totalPhases: 3 }} surfaceIssueNumbers={[7]} />);
+    expect(uncounted).toContain('>0/3<');
+    expect(uncounted).toContain('0 of 3 phases done');
   });
 
   const pr = (extra: Partial<GitHubPullRequest>): GitHubPullRequest => ({
@@ -180,13 +182,6 @@ describe('sidebar cards', () => {
     expect(html(<PullRequestCard pr={pr({ reviewDecision: 'SOMETHING_NEW' })} />)).not.toContain('pr-card-review');
   });
 
-  it('ReleaseCard hides a name that repeats the tag', () => {
-    const rel = { tagName: 'v1', isDraft: false, isPrerelease: true };
-    expect(html(<ReleaseCard release={{ ...rel, name: 'v1' }} />)).not.toContain('release-card-name');
-    const out = html(<ReleaseCard release={{ ...rel, name: 'Big one' }} />);
-    expect(out).toContain('Big one');
-    expect(out).toContain('Pre-release');
-  });
 });
 
 describe('ErrorBoundary', () => {

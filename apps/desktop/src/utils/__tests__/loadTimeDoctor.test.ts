@@ -103,3 +103,7 @@ describe("diagnosticsSummary: tracked runtime state (#307)", () => {
     expect(diagnosticsSummary(report()).status).toBe("healthy");
   });
 });
+
+it("accepts a report from an older backend that lacks trackedRuntimeState", () => {
+  expect(loadTimeFindings(report({ trackedRuntimeState: undefined }))).toEqual([]);
+});

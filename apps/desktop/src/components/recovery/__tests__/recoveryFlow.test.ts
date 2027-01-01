@@ -56,6 +56,7 @@ describe('formatRelativeAge', () => {
 
   it('formats months and years', () => {
     expect(formatRelativeAge(new Date('2026-03-11T16:30:00.000Z'), now)).toBe('2 months ago');
+    expect(formatRelativeAge(new Date('2026-04-06T16:30:00.000Z'), now)).toBe('1 month ago');
     expect(formatRelativeAge(new Date('2025-05-11T16:30:00.000Z'), now)).toBe('1 year ago');
     expect(formatRelativeAge(new Date('2023-05-11T16:30:00.000Z'), now)).toBe('3 years ago');
   });

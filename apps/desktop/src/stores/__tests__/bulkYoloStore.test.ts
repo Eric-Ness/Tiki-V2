@@ -68,3 +68,48 @@ describe('bulkYoloStore', () => {
     expect(s.isActive()).toBe(false);
   });
 });
+
+describe('bulkYoloStore guards', () => {
+  const s = () => useBulkYoloStore.getState();
+  const run = () => s().runByProject['p1'];
+
+  it('an empty selection starts nothing', () => {
+    s().startRun([], 'term-A');
+    expect(run()).toBeUndefined();
+  });
+
+  it('without a run every action is a no-op', () => {
+    const before = s().runByProject;
+    s().advance();
+    s().recordFailure('x');
+    s().pause();
+    s().resume();
+    expect(s().runByProject).toBe(before);
+    expect(s().remaining()).toEqual([]);
+    expect(s().isActive()).toBe(false);
+  });
+
+  it('only a paused or failed run resumes, and both count as active', () => {
+    s().startRun([1, 2], 'term-A');
+    const running = run();
+    s().resume();
+    expect(run()).toBe(running);
+    s().pause();
+    expect(s().isActive()).toBe(true);
+    s().resume();
+    s().recordFailure('boom');
+    expect(s().isActive()).toBe(true);
+    s().resume();
+    expect(run()?.status).toBe('running');
+  });
+
+  it('a saved run whose index is past its queue ends without inventing an issue', () => {
+    s().startRun([1], 'term-A');
+    useBulkYoloStore.setState({ runByProject: { p1: { ...run()!, currentIndex: 5 } } });
+    const before = run();
+    s().recordFailure('late');
+    expect(run()).toBe(before);
+    s().advance();
+    expect(run()).toMatchObject({ status: 'idle', completed: [] });
+  });
+});

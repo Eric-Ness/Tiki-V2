@@ -41,7 +41,6 @@ export function TerminalSearch({ searchAddon, onClose, onQueryChange }: Terminal
   const [found, setFound] = useState(true);
   const [regexError, setRegexError] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Focus the input on mount
   useEffect(() => {
@@ -50,10 +49,7 @@ export function TerminalSearch({ searchAddon, onClose, onQueryChange }: Terminal
 
   // Debounced search-as-you-type
   useEffect(() => {
-    if (debounceRef.current !== null) {
-      clearTimeout(debounceRef.current);
-    }
-    debounceRef.current = setTimeout(() => {
+    const timer = setTimeout(() => {
       onQueryChange(query);
       if (query === "") {
         // Clear highlights by searching for empty
@@ -77,11 +73,7 @@ export function TerminalSearch({ searchAddon, onClose, onQueryChange }: Terminal
       setFound(result);
     }, DEBOUNCE_MS);
 
-    return () => {
-      if (debounceRef.current !== null) {
-        clearTimeout(debounceRef.current);
-      }
-    };
+    return () => clearTimeout(timer);
   }, [query, caseSensitive, useRegex, searchAddon, onQueryChange]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {

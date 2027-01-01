@@ -15,6 +15,7 @@ vi.mock('@dnd-kit/core', async (original) => {
 
 import { backend, calls, fail, issue, openTerminal, setProjects } from './dom';
 import { KanbanBoard } from '../kanban';
+import { KanbanCard } from '../kanban/KanbanCard';
 import {
   useDetailStore, useIssuesStore, useKanbanStore, useLayoutStore, useSelectionStore, useTerminalStore, useTikiReleasesStore,
   useTikiStateStore, useToastStore,
@@ -151,6 +152,127 @@ describe('KanbanBoard', () => {
     fireEvent.contextMenu(card(3));
     fireEvent.click(screen.getByText('Ship', { selector: '[role=menu] *' }));
     expect(screen.queryByText('Ship Issue #3?')).not.toBeNull();
+  });
+
+  it('dropping on a card that left the board does nothing', async () => {
+    await show();
+    await drop(1, 99);
+    expect(useKanbanStore.getState().orderByColumnByProject).toEqual({});
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it('a card being dragged is marked and has no menu until it is dropped', async () => {
+    await show();
+    await act(async () => dnd.onDragStart!({ active: { id: 1 } } as unknown as DragStartEvent));
+    expect(card(1).className).toContain('--dragging');
+    fireEvent.contextMenu(card(1));
+    expect(screen.queryByRole('menu')).toBeNull();
+    await act(async () => dnd.onDragEnd!({ active: { id: 1 }, over: null } as unknown as DragEndEvent));
+    expect(card(1).className).not.toContain('--dragging');
+    fireEvent.contextMenu(card(1));
+    expect(screen.queryByRole('menu')).not.toBeNull();
+  });
+
+  it('Space picks a card up, and Escape puts it back as it was', async () => {
+    await show();
+    const el = card(1);
+    await act(async () => void fireEvent.keyDown(el, { key: ' ', code: 'Space' }));
+    await waitFor(() => expect(el.style.opacity).toBe('0'));
+    await act(async () => void fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' }));
+    await waitFor(() => expect(el.style.opacity).toBe(''));
+    expect(el.className).not.toContain('--dragging');
+  });
+
+  /** dnd-kit swallows clicks for 50 ms after a pointer drag, also in the next test. */
+  const clicksWorkAgain = () => act(async () => new Promise((r) => setTimeout(r, 80)));
+
+  it('the pointer drags the card, but not from its checkbox', async () => {
+    await show();
+    const el = card(1);
+    const drag = async (from: Element) => {
+      const at = (x: number) => ({ clientX: x, clientY: 0, isPrimary: true, button: 0, pointerId: 1 });
+      await act(async () => void fireEvent.pointerDown(from, at(0)));
+      await act(async () => void fireEvent.pointerMove(document, at(50)));
+      await act(async () => new Promise((r) => setTimeout(r, 50)));
+      const dragging = el.className.includes('--dragging');
+      await act(async () => void fireEvent.pointerUp(document, at(50)));
+      return dragging;
+    };
+    expect(await drag(screen.getByLabelText('Select issue #1'))).toBe(false);
+    expect(await drag(el)).toBe(true);
+    await clicksWorkAgain();
+  });
+
+  it('marks the empty column under a dragged card', async () => {
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const x = this.classList.contains('kanban-column--shipping') ? 1050 : this.classList.contains('kanban-card') ? 1000 : 0;
+      return { x, y: 0, left: x, right: x, top: 0, bottom: 0, width: 0, height: 0 } as DOMRect;
+    });
+    await show();
+    await act(async () => void fireEvent.pointerDown(card(1), { clientX: 0, clientY: 0, isPrimary: true, button: 0 }));
+    await act(async () => void fireEvent.pointerMove(document, { clientX: 20, clientY: 0, isPrimary: true }));
+    await act(async () => void fireEvent.pointerMove(document, { clientX: 50, clientY: 0, isPrimary: true }));
+    await waitFor(() => expect(column('shipping').className).toContain('--drop-target'));
+    expect(within(column('shipping')).queryByText('No issues')).toBeNull();
+    await act(async () => void fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' }));
+    await waitFor(() => expect(column('shipping').className).not.toContain('--drop-target'));
+    rect.mockRestore();
+    await clicksWorkAgain();
+  });
+
+  it('the card menu opens the detail and starts an issue', async () => {
+    openTerminal();
+    await show();
+    const pick = async (label: string) => {
+      fireEvent.contextMenu(card(1));
+      await act(async () => void fireEvent.click(screen.getByText(label, { selector: '[role=menu] *' })));
+    };
+    await pick('View Detail');
+    expect(useDetailStore.getState().selectionByProject.p1.selectedIssue).toBe(1);
+    await pick('Execute');
+    expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: expect.stringMatching(/^\/tiki:\w+ 1\n$/) }]);
+  });
+
+  it('shipping without a terminal closes the question and remembers no terminal', async () => {
+    await show();
+    await drop(3, 'shipping');
+    fireEvent.click(document.querySelector('.kanban-dialog')!);
+    expect(screen.queryByText('Ship Issue #3?')).not.toBeNull();
+    await act(async () => void fireEvent.click(screen.getByText('Ship', { selector: 'button' })));
+    expect(calls('write_terminal')).toEqual([]);
+    expect(useTerminalStore.getState().terminalByWorkIdByProject).toEqual({});
+    expect(screen.queryByText('Ship Issue #3?')).toBeNull();
+  });
+
+  it('shows labels and names what is wrong with a card', async () => {
+    useIssuesStore.setState({
+      issues: [issue(1, { labels: [{ id: 'l', name: 'bug', color: 'f00' }] as never }), issue(6), issue(3, { state: 'CLOSED' })],
+    });
+    useTikiStateStore.setState({
+      activeWork: { 'issue:3': work(3, 'executing', 'EXECUTE'), 'issue:6': work(6, 'shipping', 'SHIP') } as never,
+    });
+    await show();
+    expect(within(card(1)).queryByTitle('bug')).not.toBeNull();
+    expect(within(card(3)).queryByText('CLOSED ON GITHUB')).not.toBeNull();
+    expect(within(card(6)).getByLabelText(/GitHub still open/).textContent).toBe('\u26A0');
+  });
+
+  it('without a project it uses the default group; a nameless release shows its version', async () => {
+    setProjects(null, []);
+    useTikiReleasesStore.setState({ releases: [{ version: 'v1', status: 'active', issues: [], createdAt: '' }] as never });
+    useKanbanStore.setState({ releaseFilterByProject: { default: 'gone' } });
+    await show();
+    expect(titles('open').sort()).toEqual(['Issue 1', 'Issue 2']); // an unknown release filters nothing
+    expect(screen.queryByRole('option', { name: 'v1' })).not.toBeNull();
+  });
+
+  it('a card without board data goes by the GitHub state', () => {
+    const run = vi.fn();
+    const props = { columnId: 'open', surfaceIssueNumbers: [], onExecute: run };
+    render(<><KanbanCard issue={issue(1)} {...props} /><KanbanCard issue={issue(2, { state: 'CLOSED' })} {...props} /></>);
+    expect(within(card(1)).queryByTitle('Start execution')).not.toBeNull();
+    expect(within(card(2)).queryByTitle('Start execution')).toBeNull();
+    expect(card(2).className).toContain('--completed');
   });
 
   it('says so when nothing is loaded', async () => {

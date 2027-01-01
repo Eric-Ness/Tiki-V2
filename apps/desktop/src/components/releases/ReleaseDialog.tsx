@@ -29,7 +29,6 @@ export function ReleaseDialog({
   initialIssues,
 }: ReleaseDialogProps) {
   const [version, setVersion] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const [selectedIssues, setSelectedIssues] = useState<
     Array<{ number: number; title: string }>
   >([]);
@@ -92,7 +91,6 @@ export function ReleaseDialog({
         // empty when not provided.
         setSelectedIssues(initialIssues ? [...initialIssues] : []);
       }
-      setError(null);
     }
   }, [isOpen, editingRelease, suggestedVersion, initialIssues]);
 
@@ -124,7 +122,6 @@ export function ReleaseDialog({
   // Handle adding an issue to the release
   const handleAddIssue = (issueNumber: number, issueTitle: string) => {
     setSelectedIssues((prev) => [...prev, { number: issueNumber, title: issueTitle }]);
-    setError(null);
   };
 
   // Handle removing an issue from the release
@@ -135,21 +132,6 @@ export function ReleaseDialog({
   // Handle save
   const handleSave = async () => {
     if (savingRef.current) return;
-    if (!version.trim()) {
-      setError("Version is required");
-      return;
-    }
-
-    if (!isValidVersion) {
-      setError("Please enter a valid version (e.g., v1.0, v1.0.0)");
-      return;
-    }
-
-    if (selectedIssues.length === 0) {
-      setError("Please select at least one issue");
-      return;
-    }
-
     savingRef.current = true;
     setIsSaving(true);
     try {
@@ -215,7 +197,6 @@ export function ReleaseDialog({
               value={version}
               onChange={(e) => {
                 setVersion(e.target.value);
-                setError(null);
               }}
               placeholder="v1.0.0"
               autoFocus
@@ -316,23 +297,6 @@ export function ReleaseDialog({
               )}
             </div>
           </div>
-
-          {/* Error */}
-          {error && (
-            <div className="release-dialog-error">
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 14 14"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <circle cx="7" cy="7" r="6" stroke="currentColor" strokeWidth="1.2" />
-                <path d="M9 5L5 9M5 5L9 9" stroke="currentColor" strokeWidth="1.2" />
-              </svg>
-              <span>{error}</span>
-            </div>
-          )}
         </div>
 
         {/* Footer */}

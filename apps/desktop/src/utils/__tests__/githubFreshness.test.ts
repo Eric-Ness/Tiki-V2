@@ -5,7 +5,7 @@ import {
   effectiveIntervalMs,
   MIN_POLL_SECONDS,
 } from '../githubFreshness';
-import type { RateLimitStatus } from '../../components/RateLimitIndicator';
+import type { RateLimitStatus } from '../rateLimit';
 
 function mkStatus(remaining: number, limit: number): RateLimitStatus {
   const bucket = { limit, used: limit - remaining, remaining, reset: 0 };

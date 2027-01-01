@@ -152,3 +152,18 @@ describe('in-flight work outranks history (#55, #304)', () => {
     expect(collectHistoryOnlyIssueNumbers(completed, collectInFlightIssueNumbers(null))).toEqual(completed);
   });
 });
+
+describe('damaged history entries', () => {
+  const bad = [null, { number: 'x' }, { number: 7, completedAt: '2026-01-01' }, { number: 7, title: 'again', completedAt: '2026-02-01' }];
+  const releases = [null, { version: 'v1' }, { version: 'v2', issues: ['x', 8], completedAt: '2026-01-02' }];
+
+  it('are skipped, and the first record of a number wins', () => {
+    expect([...collectCompletedIssueNumbers(bad as never, releases as never)]).toEqual([7, 8]);
+    expect(buildCompletedCards(bad as never, releases as never).map((c) => c.title)).toEqual(['Issue #8', 'Issue #7']);
+  });
+
+  it('an activeWork entry without a usable number is not in flight', () => {
+    const work = { 'issue:x': { type: 'issue', status: 'executing' }, 'issue:4': { type: 'issue', status: 'executing' } };
+    expect([...collectInFlightIssueNumbers(work)]).toEqual([4]);
+  });
+});

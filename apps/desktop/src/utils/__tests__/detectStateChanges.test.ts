@@ -86,3 +86,14 @@ describe('normalizeRecentReleases', () => {
     expect(normalizeRecentReleases([])).toBe(EMPTY_RECENT_RELEASES);
   });
 });
+
+describe('detectStateChanges: other moves', () => {
+  it('says nothing about a pause, a step without a message or a release', () => {
+    detectStateChanges(state([issue(1)]), state([issue(1, { status: 'paused' })]));
+    detectStateChanges(state([issue(1, { pipelineStep: 'PLAN' })]), state([issue(1, { pipelineStep: 'AUDIT' })]));
+    const release = (status: string) =>
+      ({ ...state([]), activeWork: { 'release:v1': { type: 'release', release: { version: 'v1' }, status } as unknown as WorkContext } });
+    detectStateChanges(release('executing'), release('completed'));
+    expect(toasts()).toEqual([]);
+  });
+});

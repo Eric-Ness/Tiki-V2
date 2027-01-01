@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::process::Stdio;
 
-use super::{hidden_command, resolve_claude_cli, run_gh_with_retry};
+use super::{gh_write, hidden_command, resolve_claude_cli, run_gh_with_retry};
 
 /// A GitHub label attached to an issue
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,37 +92,8 @@ pub fn create_github_issue(
         args.push(label);
     }
 
-    let mut cmd = hidden_command("gh");
-    cmd.args(&args);
-
-    if let Some(ref path) = project_path {
-        cmd.current_dir(path);
-    }
-
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                .to_string()
-        } else {
-            format!("Failed to run gh CLI: {}", e)
-        }
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("not logged in") || stderr.contains("authentication") {
-            return Err(
-                "Not authenticated with GitHub. Run 'gh auth login' to authenticate.".to_string(),
-            );
-        }
-        if stderr.contains("not a git repository") || stderr.contains("no git remotes") {
-            return Err(
-                "Not in a GitHub repository. Please open a project with a GitHub remote."
-                    .to_string(),
-            );
-        }
-        return Err(format!("Failed to create issue: {}", stderr));
-    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = gh_write(&args, project_path.as_deref(), "create issue")?;
 
     // gh issue create outputs the issue URL on success
     // Parse the issue number from the URL and fetch full issue data
@@ -224,39 +195,8 @@ pub fn post_issue_comment(
     body: String,
     project_path: Option<String>,
 ) -> Result<(), String> {
-    let mut cmd = hidden_command("gh");
-    cmd.args([
-        "issue",
-        "comment",
-        &number.to_string(),
-        "--body",
-        &body,
-    ]);
-
-    if let Some(path) = project_path {
-        cmd.current_dir(path);
-    }
-
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                .to_string()
-        } else {
-            format!("Failed to run gh CLI: {}", e)
-        }
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("not logged in") || stderr.contains("authentication") {
-            return Err(
-                "Not authenticated with GitHub. Run 'gh auth login' to authenticate.".to_string(),
-            );
-        }
-        return Err(format!("Failed to post comment: {}", stderr));
-    }
-
-    Ok(())
+    let args = ["issue", "comment", &number.to_string(), "--body", &body];
+    gh_write(&args, project_path.as_deref(), "post comment").map(|_| ())
 }
 
 /// Enhance an issue description using Claude AI
@@ -305,17 +245,12 @@ pub fn enhance_issue_description(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            format!(
-                "Failed to run Claude CLI ({}): {}. Make sure Claude CLI is properly installed and configured.",
-                cli.program, e
-            )
-        })?;
+        .map_err(|e| format!("Failed to run Claude CLI ({}): {}. Make sure Claude CLI is properly installed and configured.", cli.program, e))?;
 
     // Write prompt to stdin and close it
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes()).map_err(|e| format!("Failed to write to Claude CLI stdin: {}", e))?;
-    }
+    let mut stdin = child.stdin.take().ok_or("Claude CLI has no stdin")?;
+    stdin.write_all(prompt.as_bytes()).map_err(|e| format!("Failed to write to Claude CLI stdin: {}", e))?;
+    drop(stdin);
 
     let output = child.wait_with_output().map_err(|e| format!("Failed to wait for Claude CLI: {}", e))?;
 
@@ -344,39 +279,8 @@ pub fn reopen_github_issue(number: u32, project_path: Option<String>) -> Result<
 
 /// Run `gh issue <action> <number>`; `action` is `close` or `reopen`.
 fn set_issue_state(action: &str, number: u32, project_path: Option<String>) -> Result<(), String> {
-    let mut cmd = hidden_command("gh");
-    cmd.args(["issue", action, &number.to_string()]);
-
-    if let Some(path) = project_path {
-        cmd.current_dir(path);
-    }
-
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                .to_string()
-        } else {
-            format!("Failed to run gh CLI: {}", e)
-        }
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("not logged in") || stderr.contains("authentication") {
-            return Err(
-                "Not authenticated with GitHub. Run 'gh auth login' to authenticate.".to_string(),
-            );
-        }
-        if stderr.contains("not a git repository") || stderr.contains("no git remotes") {
-            return Err(
-                "Not in a GitHub repository. Please open a project with a GitHub remote."
-                    .to_string(),
-            );
-        }
-        return Err(format!("Failed to {} issue: {}", action, stderr));
-    }
-
-    Ok(())
+    let args = ["issue", action, &number.to_string()];
+    gh_write(&args, project_path.as_deref(), &format!("{} issue", action)).map(|_| ())
 }
 
 /// Edit an existing GitHub issue
@@ -416,39 +320,8 @@ pub fn edit_github_issue(
         args.push(label);
     }
 
-    let mut cmd = hidden_command("gh");
-    cmd.args(&args);
-
-    if let Some(path) = project_path {
-        cmd.current_dir(path);
-    }
-
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                .to_string()
-        } else {
-            format!("Failed to run gh CLI: {}", e)
-        }
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("not logged in") || stderr.contains("authentication") {
-            return Err(
-                "Not authenticated with GitHub. Run 'gh auth login' to authenticate.".to_string(),
-            );
-        }
-        if stderr.contains("not a git repository") || stderr.contains("no git remotes") {
-            return Err(
-                "Not in a GitHub repository. Please open a project with a GitHub remote."
-                    .to_string(),
-            );
-        }
-        return Err(format!("Failed to edit issue: {}", stderr));
-    }
-
-    Ok(())
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_write(&args, project_path.as_deref(), "edit issue").map(|_| ())
 }
 
 #[cfg(test)]

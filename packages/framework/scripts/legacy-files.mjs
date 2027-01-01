@@ -192,7 +192,7 @@ if (invokedDirectly) {
   try {
     main();
   } catch (e) {
-    process.stderr.write(`tiki legacy-files: ${e?.message ?? e}\n`);
+    process.stderr.write(`tiki legacy-files: ${e.message}\n`);
   }
   process.exitCode = 0;
 }

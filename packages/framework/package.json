@@ -16,7 +16,8 @@
   "scripts": {
     "install-commands": "node install.js",
     "state": "node ./scripts/state.mjs",
-    "test": "node --test __tests__/*.test.mjs"
+    "test": "node --test __tests__/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"**/__tests__/**\" --test-coverage-exclude=\"**/shared/dist/**\" --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 \"__tests__/*.test.mjs\""
   },
   "dependencies": {
     "@tiki/shared": "workspace:*"

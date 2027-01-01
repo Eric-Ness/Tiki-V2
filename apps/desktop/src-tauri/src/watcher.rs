@@ -30,53 +30,28 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use tauri::{AppHandle, Emitter};
 
-/// Global state for the watcher - allows switching projects
-static WATCHER_STATE: OnceLock<Arc<Mutex<WatcherState>>> = OnceLock::new();
+/// Counts project switches. A watcher runs only while its own number is the
+/// latest, so the previous one stops however the threads interleave (#224).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-struct WatcherState {
-    current_path: Option<PathBuf>,
-    stop_signal: Option<Sender<()>>,
-}
-
-/// Get or initialize the watcher state
-fn get_watcher_state() -> Arc<Mutex<WatcherState>> {
-    WATCHER_STATE
-        .get_or_init(|| {
-            Arc::new(Mutex::new(WatcherState {
-                current_path: None,
-                stop_signal: None,
-            }))
-        })
-        .clone()
-}
-
-/// Switch the watcher to a new project path. The new path does not need a
-/// `.tiki` directory yet: the watcher waits for one to appear.
-pub fn switch_watch_path(app_handle: AppHandle, new_path: PathBuf) -> Result<(), String> {
-    let state = get_watcher_state();
-
-    // Stop current watcher if running
-    {
-        let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if let Some(stop_tx) = guard.stop_signal.take() {
-            let _ = stop_tx.send(());
-        }
-        guard.current_path = Some(new_path.clone());
-    }
-
-    // Start new watcher in a separate thread
+/// Watch `new_path` (a project root) on its own thread and stop the previous
+/// watcher. The path does not need a `.tiki` directory yet: the watcher waits
+/// for one to appear.
+pub fn switch_watch_path(emit: impl Fn(TikiFileEvent) + Send + 'static, new_path: PathBuf) {
+    let mine = GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     std::thread::spawn(move || {
-        if let Err(e) = start_watcher_internal(app_handle, new_path) {
-            log::error!("Failed to start watcher for new path: {}", e);
-        }
+        let emit = |file_event: TikiFileEvent| {
+            log::info!("Tiki file changed: {:?}", file_event);
+            emit(file_event);
+        };
+        let replaced = || GENERATION.load(AtomicOrdering::SeqCst) != mine;
+        run_watch_loop(&new_path, &LoopConfig::PRODUCTION, notify_watch, emit, replaced);
+        log::info!("Stopped watching {:?}", new_path);
     });
-
-    Ok(())
 }
 
 /// Events emitted to the frontend when files change
@@ -91,67 +66,6 @@ pub enum TikiFileEvent {
     /// notify rescan, `.tiki` or one of its folders replaced, watcher restart):
     /// re-read everything.
     Rescan,
-}
-
-/// Start watching the .tiki directory for changes (initial startup)
-pub fn start_watcher(app_handle: AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-
-    // current_path holds the project ROOT (start_watcher_internal appends
-    // `.tiki` itself). switch_watch_path stores the project root too, so the
-    // supersede check can compare like-for-like (#224).
-    {
-        let state = get_watcher_state();
-        let mut guard = state.lock().map_err(|e| e.to_string())?;
-        guard.current_path = Some(cwd.clone());
-    }
-
-    start_watcher_internal(app_handle, cwd)
-}
-
-/// Wire the generic watch loop to the app: real notify watchers, Tauri emit,
-/// and the global stop / supersede checks.
-fn start_watcher_internal(
-    app_handle: AppHandle,
-    project_path: PathBuf,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Create stop channel
-    let (stop_tx, stop_rx) = channel::<()>();
-    {
-        let state = get_watcher_state();
-        if let Ok(mut guard) = state.lock() {
-            guard.stop_signal = Some(stop_tx);
-        };
-    }
-
-    let should_stop = || {
-        if stop_rx.try_recv().is_ok() {
-            log::info!("Received stop signal, stopping watcher for {:?}", project_path);
-            return true;
-        }
-        // Self-terminate if a newer switch_watch_path has superseded us. The
-        // stop_signal hand-off races with thread startup, so we ALSO consult
-        // the authoritative current_path here (#224).
-        let state = get_watcher_state();
-        let superseded = state
-            .lock()
-            .map(|guard| is_superseded(guard.current_path.as_ref(), &project_path))
-            .unwrap_or(false);
-        if superseded {
-            log::info!("Watcher for {:?} superseded by a project switch; stopping", project_path);
-        }
-        superseded
-    };
-
-    let emit = |file_event: TikiFileEvent| {
-        log::info!("Tiki file changed: {:?}", file_event);
-        if let Err(e) = app_handle.emit("tiki-file-changed", file_event) {
-            log::error!("Failed to emit event: {}", e);
-        }
-    };
-
-    run_watch_loop(&project_path, &LoopConfig::PRODUCTION, notify_watch, emit, should_stop);
-    Ok(())
 }
 
 /// A raw notify message as delivered on the channel.
@@ -324,12 +238,8 @@ pub(crate) fn run_watch_loop<W, E, S>(
                 next_attach_attempt = Instant::now();
                 queue(&mut pending, TikiFileEvent::Rescan);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // Can't happen while we hold `tx`, but don't spin if it does.
-                log::error!("Watcher channel disconnected");
-                break;
-            }
+            // Nothing new. The channel cannot be closed: we hold `tx`.
+            Err(_) => {}
         }
 
         flush_quiet_events(&mut pending, cfg.debounce, &mut emit);
@@ -379,20 +289,7 @@ fn flush_quiet_events<E: FnMut(TikiFileEvent)>(
         return;
     }
     for key in quiet_keys(pending, Instant::now(), debounce) {
-        if let Some((file_event, _)) = pending.remove(&key) {
-            emit(file_event);
-        }
-    }
-}
-
-/// A watcher is superseded when the authoritative `current_path` no longer
-/// points at the project this watcher was started for (a newer
-/// `switch_watch_path` won). `None` means no active path is recorded yet — don't
-/// self-terminate. Pure and unit-testable (the threaded race-fix for #224).
-fn is_superseded(current: Option<&PathBuf>, mine: &PathBuf) -> bool {
-    match current {
-        Some(p) => p != mine,
-        None => false,
+        pending.remove(&key).into_iter().for_each(|(file_event, _)| emit(file_event));
     }
 }
 
@@ -576,6 +473,7 @@ mod tests {
     use notify::event::{CreateKind, DataChange, Flag, RemoveKind, RenameMode};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::Receiver;
+    use std::sync::Arc;
 
     #[test]
     fn quiet_keys_excludes_active_and_includes_aged() {
@@ -597,15 +495,6 @@ mod tests {
         );
         let ready = quiet_keys(&pending, now, debounce);
         assert_eq!(ready, vec!["state".to_string()]);
-    }
-
-    #[test]
-    fn is_superseded_detects_project_switch() {
-        let a = PathBuf::from("/proj/a");
-        let b = PathBuf::from("/proj/b");
-        assert!(!is_superseded(Some(&a), &a));
-        assert!(is_superseded(Some(&b), &a));
-        assert!(!is_superseded(None, &a));
     }
 
     #[test]
@@ -1007,5 +896,68 @@ mod tests {
         let _ = t.join();
         assert!(got, "events flow once .tiki appears");
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn a_watch_that_cannot_be_made_is_tried_again() {
+        let proj = temp_project("retry");
+        let mut failures = 4;
+        let live = spawn_loop(&proj, move |path: &Path, mode: RecursiveMode, tx: Sender<RawEvent>| {
+            if failures > 0 {
+                failures -= 1;
+                return Err("no more watches".to_string());
+            }
+            notify_watch(path, mode, tx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live.attaches.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        live.settle();
+        write_state(&proj.join(".tiki"), "{\"after\":1}");
+        live.wait_for("state change", |e| *e == TikiFileEvent::StateChanged);
+        drop(live);
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn a_rename_onto_the_same_file_is_one_event() {
+        let tiki = Path::new("/p/.tiki");
+        let state = tiki.join("state.json");
+        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(state.clone()).add_path(state);
+        assert_eq!(classify_event(tiki, &event), [TikiFileEvent::StateChanged]);
+    }
+
+    #[test]
+    fn each_target_is_debounced_on_its_own() {
+        let keys = [
+            TikiFileEvent::StateChanged,
+            TikiFileEvent::PlanChanged { issue_number: 4 },
+            TikiFileEvent::ReleaseChanged { version: "v1".into() },
+            TikiFileEvent::ResearchChanged { filename: "a.md".into() },
+            TikiFileEvent::Rescan,
+        ]
+        .map(|e| debounce_key(&e));
+        assert_eq!(keys, ["state", "plan-4", "release-v1", "research-a.md", "rescan"]);
+    }
+
+    #[test]
+    fn a_replaced_folder_means_a_rescan_and_odd_paths_mean_nothing() {
+        let tiki = Path::new("/p/.tiki");
+        let classify = |rel: &str, structural| classify_path(tiki, &tiki.join(rel), structural);
+        for folder in ["plans", "plans/archive", "releases", "releases/archive", "research"] {
+            assert_eq!(classify(folder, true), Some(TikiFileEvent::Rescan));
+            assert_eq!(classify(folder, false), None, "{folder}");
+        }
+        assert_eq!(classify("plans/../state.json", true), None);
+    }
+
+    #[test]
+    fn the_fingerprint_command_reads_a_project_without_a_state_file() {
+        let dir = crate::test_support::TempDir::new("fingerprint");
+        let before = get_tiki_fingerprint(dir.arg()).unwrap();
+        assert!(before.exists);
+        dir.write("state.json", "{}");
+        assert_ne!(get_tiki_fingerprint(dir.arg()).unwrap().state, before.state);
     }
 }

@@ -2,8 +2,8 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import * as shared from '../index.js';
 import {
-  assertValidPlan, assertValidState, compilePlanValidator, compileStateValidator,
-  formatValidationErrors, validatePlan, validateState,
+  assertValidPlan, assertValidState, compileConfigValidator, compilePlanValidator, compileStateValidator,
+  formatValidationErrors, validateConfig, validatePlan, validateState,
 } from '../validation/index.js';
 
 const schema = (name: string) =>
@@ -86,5 +86,53 @@ describe('plan helpers', () => {
     expect(shared.buildCoverageMatrix(plan().phases)).toEqual({ SC1: [1, 3] });
     expect(shared.getUnverifiedCriteria(plan()).map((c) => c.id)).toEqual(['SC1']);
     expect(shared.getPlanPath(7)).toBe('.tiki/plans/issue-7.json');
+  });
+});
+
+describe('config validation against unusual schemas', () => {
+  const check = (schema: object, data: unknown) => {
+    compileConfigValidator({ type: 'object', additionalProperties: false, ...schema });
+    return validateConfig(data);
+  };
+
+  it('reports an error at the root and keeps unknown keys as warnings', () => {
+    expect(check({}, 7)).toEqual({ valid: false, errors: ['/: must be object'], unknownKeys: [] });
+    expect(check({}, { extra: 1 })).toEqual({ valid: true, errors: [], unknownKeys: [] });
+    expect(check({ properties: { a: {} } }, { extra: 1 }).unknownKeys).toEqual(['extra']);
+  });
+
+  it('relaxes the schema of extra properties too, and allows them where declared', () => {
+    const map = { type: 'object', properties: { n: { type: 'number' } }, additionalProperties: false };
+    const schema = { properties: { known: { type: 'string' } }, additionalProperties: map };
+    expect(check(schema, { other: { n: 1, odd: 2 } })).toEqual({ valid: true, errors: [], unknownKeys: [] });
+    expect(check(schema, { other: { n: 'x' } }).errors).toEqual(['/other/n: must be number']);
+  });
+
+  it('looks for unknown keys only behind references it can follow', () => {
+    const item = { type: 'object', properties: { a: {} }, additionalProperties: false };
+    const behind = ($ref: string, $defs: object) =>
+      check({ properties: { item: { $ref } }, $defs }, { item: { a: 1, odd: 2 } });
+    expect(behind('#/$defs/item', { item }).unknownKeys).toEqual(['item.odd']);
+    // Ajv decodes a pointer, the walk does not: nothing is reported, nothing fails.
+    expect(behind('#/$defs/my%20item', { 'my item': item })).toEqual({ valid: true, errors: [], unknownKeys: [] });
+    expect(behind('#', {})).toEqual({ valid: true, errors: [], unknownKeys: [] });
+  });
+});
+
+describe('fallbacks', () => {
+  it('formats an error that has no path or message', () => {
+    expect(formatValidationErrors([{} as never])).toBe('  /: unknown error');
+  });
+
+  it('treats absent criteria as none', () => {
+    const p = plan();
+    delete p.successCriteria;
+    expect(shared.getUnverifiedCriteria(p)).toEqual([]);
+    expect(shared.buildCoverageMatrix([shared.createPhase(1, 'One', 'a')])).toEqual({});
+  });
+
+  it('allows nothing from an unknown status or at an unknown step', () => {
+    expect(shared.canTransition('nope' as never, 'pending')).toBe(false);
+    expect(shared.stepAllowsStatus('NOPE' as never, 'pending')).toBe(false);
   });
 });

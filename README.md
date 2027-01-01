@@ -232,6 +232,9 @@ pnpm test:ts
 # Rust only (cargo test for apps/desktop/src-tauri)
 pnpm test:rust
 
+# The same tests, failing below 100% coverage (once: rustup component add llvm-tools)
+pnpm test:coverage
+
 # Watch mode (desktop frontend)
 pnpm -C apps/desktop test:watch
 ```

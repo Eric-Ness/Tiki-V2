@@ -432,7 +432,7 @@ export function deriveWorkCardView(input: WorkCardInput): WorkCardView {
 
   return {
     display,
-    statusClass: LABEL_TO_CLASS[display.label] ?? 'pending',
+    statusClass: LABEL_TO_CLASS[display.label],
     statusText,
     progress: isIssue ? deriveExecuteProgress(input.planPhases ?? null, work.phase ?? null) : null,
     fix: isIssue ? anomalyFix(display, issueNumber) : null,

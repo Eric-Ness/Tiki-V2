@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', async () => ({ invoke: (await import('./dom')).invoke }));
@@ -15,6 +15,7 @@ import { ReleasesSection } from '../sidebar/ReleasesSection';
 import { ResearchSection } from '../sidebar/ResearchSection';
 import { StateSection } from '../sidebar/StateSection';
 import { TikiSyncStatus } from '../sidebar/TikiSyncStatus';
+import { useActiveWorkSourcesStore } from '../../hooks/useActiveWorkSources';
 import type { WorkContext } from '../work/WorkCard';
 import {
   useDetailStore, useIssuesStore, useLayoutStore, useProjectsStore, usePullRequestsStore, useReleaseDialogStore,
@@ -106,6 +107,30 @@ describe.each([
     expect(text(title(1))).toBeNull();
     expect(text(title(2))).not.toBeNull();
   });
+
+  it('a slow sign-in check or a late failure of the previous project changes nothing', async () => {
+    const auth = deferred<boolean>();
+    backend({ check_gh_auth: () => auth.promise, [cmd]: [row(2)] });
+    render(<Section />);
+    backend({ check_gh_auth: true });
+    await switchTo('p2');
+    await act(async () => auth.resolve(false));
+    expect(text(/gh auth login/)).toBeNull();
+    const late = deferred<void>();
+    backend({ [cmd]: ({ projectPath }: { projectPath: string }) => (projectPath === '/p1' ? late.promise.then(() => Promise.reject('late failure')) : [row(2)]) });
+    await switchTo('p1');
+    await switchTo('p2');
+    await act(async () => late.resolve());
+    expect(text('late failure')).toBeNull();
+    expect(text(title(2))).not.toBeNull();
+  });
+
+  it('names no filter when all of them are shown', async () => {
+    backend({ [cmd]: [] });
+    render(<Section />);
+    await act(async () => type(document.querySelector('select')!, 'all'));
+    expect(document.querySelector('[class$="-section-empty"]')!.textContent!.replace(/ +/g, ' ')).toBe(`No ${name} found`);
+  });
 });
 
 describe('IssuesSection cards', () => {
@@ -130,6 +155,44 @@ describe('IssuesSection cards', () => {
     expect(fireEvent.keyDown(label('Select issue #1'), { key: ' ' })).toBe(true);
     expect(fireEvent.keyDown(screen.getAllByLabelText('Edit issue')[0], { key: 'Enter' })).toBe(true);
     expect(selection()?.selectedIssue ?? null).toBeNull();
+  });
+
+  it('opens by Space, edits by its button, and a press on the checkbox does not start a drag', async () => {
+    const onPointerDown = vi.fn();
+    backend({ fetch_github_issues: [issue(1), issue(2)] });
+    render(<div onPointerDown={onPointerDown}><IssuesSection /></div>);
+    await screen.findByText('Issue 1');
+    fireEvent.pointerDown(label('Select issue #1'));
+    expect(onPointerDown).not.toHaveBeenCalled();
+    fireEvent.keyDown(card(), { key: ' ' });
+    expect(selection()?.selectedIssue).toBe(1);
+    fireEvent.click(screen.getAllByLabelText('Edit issue')[1]);
+    expect(text('Edit Issue #2')).not.toBeNull();
+    expect(selection()?.selectedIssue).toBe(1);
+  });
+
+  it('closing an issue while switching projects does not reload the old project', async () => {
+    await show();
+    const slow = deferred<null>();
+    backend({ close_github_issue: () => slow.promise });
+    menu(card(), 'Close Issue');
+    await switchTo('p2');
+    const before = calls('fetch_github_issues').length;
+    await act(async () => slow.resolve(null));
+    expect(calls('fetch_github_issues')).toHaveLength(before);
+    expect(text('Issue 1')).not.toBeNull();
+  });
+
+  it('a blocked clipboard or a closed terminal is logged', async () => {
+    await show();
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValue('denied');
+    backend({ write_terminal: fail('closed') });
+    act(() => void openTerminal());
+    menu(card(), 'Copy URL');
+    menu(card(), 'Run YOLO');
+    await act(async () => {});
+    expect(console.error).toHaveBeenCalledWith('Failed to copy URL:', 'denied');
+    expect(console.error).toHaveBeenCalledWith('Failed to write to terminal:', 'closed');
   });
 
   it('selects one issue, then a range with shift', async () => {
@@ -197,6 +260,23 @@ describe('PullRequestsSection', () => {
     render(<PullRequestsSection />);
     fireEvent.click(await screen.findByText('PR 4'));
     expect(selection()?.selectedPr).toBe(4);
+  });
+
+  it('shows labels and reviews, and opens by Enter or Space only', async () => {
+    const tag = (id: string, color: string, description?: string) => ({ id, name: id, color, description });
+    backend({ fetch_github_prs: [
+      pr(4, { reviewDecision: 'APPROVED', labels: [tag('light', 'ffffff', 'easy'), tag('dark', '000000')] as never }), pr(5, { reviewDecision: 'REVIEW_REQUIRED' }), pr(6),
+    ] });
+    render(<PullRequestsSection />);
+    const card = (await screen.findByText('PR 4')).closest('[role=button]')!;
+    expect([text('Approved'), text('Review required')]).not.toContain(null);
+    expect([text('light')!, text('dark')!].map((l) => [l.style.color, l.title])).toEqual([['rgb(0, 0, 0)', 'easy'], ['rgb(255, 255, 255)', 'dark']]);
+    fireEvent.keyDown(card, { key: 'x' });
+    expect(selection()?.selectedPr ?? null).toBeNull();
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(selection()?.selectedPr).toBe(4);
+    fireEvent.keyDown(screen.getByText('PR 5').closest('[role=button]')!, { key: ' ' });
+    expect(selection()?.selectedPr).toBe(5);
   });
 });
 
@@ -320,6 +400,52 @@ describe('ReleasesSection', () => {
     expect(text(/No releases found/)).not.toBeNull();
   });
 
+  it('opens by Space but not by other keys', async () => {
+    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [] });
+    await show('v1.0.0');
+    fireEvent.keyDown(card('v1.0.0'), { key: 'x' });
+    expect(selection()?.selectedTikiRelease ?? null).toBeNull();
+    fireEvent.keyDown(card('v1.0.0'), { key: ' ' });
+    expect(selection()?.selectedTikiRelease).toBe('v1.0.0');
+  });
+
+  it('a release whose file cannot be deleted still leaves the list', async () => {
+    backend({ load_tiki_releases: [local('v1.0.0')], fetch_github_releases: [], delete_tiki_release: fail('locked') });
+    await show('v1.0.0');
+    menu(card('v1.0.0'), 'Delete Release');
+    await act(async () => {});
+    expect(text('v1.0.0')).toBeNull();
+    expect(console.error).toHaveBeenCalledWith('Failed to delete Tiki release:', 'locked');
+  });
+
+  it('a refused new release keeps the dialog open', async () => {
+    backend({ load_tiki_releases: [local('v1.2.9')], fetch_github_releases: [], fetch_github_issues: [issue(5)], save_tiki_release: fail('disk full') });
+    await show('v1.2.9');
+    fireEvent.click(label('Add release'));
+    fireEvent.click(await screen.findByLabelText('Add issue #5'));
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Create' })));
+    expect(toasts()).toEqual(['Could not save release v1.2.10: disk full']);
+    expect(useReleaseDialogStore.getState().isOpen).toBe(true);
+  });
+
+  it('GitHub answers and failures for the previous project are ignored', async () => {
+    const slow = deferred<unknown[]>();
+    const late = deferred<void>();
+    backend({ load_tiki_releases: [], fetch_github_releases: () => slow.promise });
+    render(<ReleasesSection />);
+    await waitFor(() => expect(calls('fetch_github_releases')).toHaveLength(1));
+    backend({ fetch_github_releases: ({ projectPath }: { projectPath: string }) => (projectPath === '/p1' ? late.promise.then(() => Promise.reject('late failure')) : [gh('v2.0.0')]) });
+    await switchTo('p2');
+    await screen.findByText('v2.0.0');
+    await act(async () => slow.resolve([gh('v1.0.0')]));
+    expect(text('v1.0.0')).toBeNull();
+    await switchTo('p1');
+    await switchTo('p2');
+    await act(async () => late.resolve());
+    expect(text('late failure')).toBeNull();
+    expect(text('v2.0.0')).not.toBeNull();
+  });
+
   it('never shows the previous project, even when it answers late', async () => {
     const slow = deferred<unknown[]>();
     backend({
@@ -351,14 +477,16 @@ describe('ResearchSection', () => {
 
   it('lists docs with their age and opens one', async () => {
     backend({
-      list_research_docs: [doc('now', ago(0)), doc('mins', ago(120_000)), doc('hour', ago(3_600_000)), doc('days', ago(3 * 86_400_000)), doc('old', '2020-01-05T12:00:00'), doc('odd', 'unknown-day')],
+      list_research_docs: [doc('now', ago(0)), doc('min', ago(60_000)), doc('mins', ago(120_000)), doc('hour', ago(3_600_000)), doc('hours', ago(7_200_000)), doc('day', ago(86_400_000)), doc('days', ago(3 * 86_400_000)), doc('old', '2020-01-05T12:00:00'), doc('odd', 'unknown-day')],
     });
     render(<ResearchSection />);
     await screen.findByText('mins');
     expect([...document.querySelectorAll('.research-section-date')].map((d) => d.textContent)).toEqual([
-      'just now', '2 minutes ago', '1 hour ago', '3 days ago', '2020-01-05', 'unknown-da',
+      'just now', '1 minute ago', '2 minutes ago', '1 hour ago', '2 hours ago', '1 day ago', '3 days ago', '2020-01-05', 'unknown-da',
     ]);
     fireEvent.click(screen.getByText('mins'));
+    expect(selection()?.selectedResearchDoc).toBe('mins.md');
+    fireEvent.keyDown(screen.getByText('hour').closest('[role=button]')!, { key: 'x' });
     expect(selection()?.selectedResearchDoc).toBe('mins.md');
     fireEvent.keyDown(screen.getByText('hour').closest('[role=button]')!, { key: ' ' });
     expect(selection()?.selectedResearchDoc).toBe('hour.md');
@@ -382,6 +510,13 @@ describe('ResearchSection', () => {
     await screen.findByText('new');
     await act(async () => slow.resolve([doc('stale', ago(0))]));
     expect(text('stale')).toBeNull();
+    const late = deferred<void>();
+    backend({ list_research_docs: ({ tikiPath }: { tikiPath: string }) => (tikiPath === '/p1/.tiki' ? late.promise.then(() => Promise.reject('late failure')) : [doc('new', ago(0))]) });
+    await switchTo('p1');
+    await switchTo('p2');
+    await act(async () => late.resolve());
+    expect(text('late failure')).toBeNull();
+    expect(text('new')).not.toBeNull();
   });
 });
 
@@ -426,6 +561,91 @@ describe('ProjectsSection', () => {
     fireEvent.click(await screen.findByText('Private'));
     await waitFor(() => expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: 'gh repo create --source=. --remote=origin --private\n' }]));
     expect(useLayoutStore.getState().activeView).toBe('terminal');
+  });
+
+  describe('the GitHub repo offer', () => {
+    /** Initialize a new folder; returns the new project's id. */
+    const create = async () => {
+      backend({ select_project_directory: '/new', validate_tiki_directory: false, init_tiki_project: [], read_framework_version: '1.2.3' });
+      render(<><ProjectsSection /><CreateRepoDialog /></>);
+      await add();
+      return useProjectsStore.getState().activeProjectId!;
+    };
+
+    it('waits until the new project is shown, and is made once', async () => {
+      const id = await create();
+      await switchTo('p1');
+      act(() => void openTerminal(id));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      await switchTo(id);
+      expect(screen.queryByRole('dialog')).not.toBeNull();
+      act(() => void openTerminal(id, 'term-2'));
+      expect(calls('git_remote_get')).toHaveLength(1);
+      await act(async () => void fireEvent.click(screen.getByText('Cancel')));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(calls('write_terminal')).toEqual([]);
+    });
+
+    it('says what to do when the terminal is gone', async () => {
+      const id = await create();
+      await act(async () => void openTerminal(id));
+      vi.useFakeTimers();
+      act(() => useTerminalStore.setState({ tabsByProject: {}, activeTabByProject: {} }));
+      fireEvent.click(screen.getByText('Public'));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+      expect(toasts()).toEqual([expect.stringMatching(/^Open a terminal in new,/)]);
+      expect(calls('write_terminal')).toEqual([]);
+    });
+
+    it('uses the first tab when none is active, and reports a refused command', async () => {
+      const id = await create();
+      await act(async () => void openTerminal(id));
+      act(() => useTerminalStore.setState({ activeTabByProject: {} }));
+      backend({ write_terminal: fail('closed') });
+      await act(async () => void fireEvent.click(screen.getByText('Public')));
+      expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: 'gh repo create --source=. --remote=origin --public\n' }]);
+      expect(toasts()).toEqual([expect.stringMatching(/^Open a terminal in new,/)]);
+    });
+
+    it('is dropped when the remote cannot be read', async () => {
+      const id = await create();
+      backend({ git_remote_get: fail('no git') });
+      await act(async () => void openTerminal(id));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(console.error).toHaveBeenCalledWith('Failed to offer GitHub repo creation:', 'no git');
+    });
+  });
+
+  it('starts empty, names a drive root, and watches nothing after the last project is removed', async () => {
+    setProjects(null, []);
+    backend({ select_project_directory: 'C:\\', validate_tiki_directory: true, read_framework_version: '1.2.3' });
+    render(<ProjectsSection />);
+    expect(text('No projects added yet')).not.toBeNull();
+    expect(calls('switch_project')).toEqual([]);
+    await add();
+    expect(names()).toEqual(['Unknown']);
+    await act(async () => void fireEvent.click(label('Remove Unknown')));
+    expect(text('No projects added yet')).not.toBeNull();
+    expect(calls('switch_project')).toEqual([{ path: 'C:\\' }]);
+  });
+
+  it('opens by Space, shortens a long path, and installs once', async () => {
+    const path = `/${'deep/'.repeat(12)}end`;
+    useProjectsStore.setState((s) => ({ projects: [s.projects[0], { ...s.projects[1], path }] }));
+    backend({ read_framework_version: '1.2.3' });
+    render(<ProjectsSection />);
+    const shown = document.querySelectorAll('.project-card-path')[1];
+    expect(shown.textContent).toBe(`...${path.slice(-37)}`);
+    expect(shown.getAttribute('title')).toBe(path);
+    await act(async () => void fireEvent.keyDown(screen.getByText('Project p2').closest('.project-card')!, { key: ' ' }));
+    expect(useProjectsStore.getState().activeProjectId).toBe('p2');
+    const slow = deferred<string>();
+    backend({ install_framework: () => slow.promise });
+    const ask = () => act(() => void window.dispatchEvent(new CustomEvent('tiki:install-framework', { detail: { projectPath: path } })));
+    ask();
+    ask();
+    await act(async () => slow.resolve('1.2.3'));
+    expect(calls('install_framework')).toEqual([{ projectPath: path }]);
   });
 
   it('does not offer a repo when a remote exists, and reports a failed init', async () => {
@@ -502,12 +722,17 @@ describe('ClaudeUsageSection', () => {
     type(await screen.findByPlaceholderText('sk-ant-...'), 'k');
     fireEvent.click(screen.getByText('Save'));
     await screen.findByText('keychain locked');
+    type(screen.getByPlaceholderText('sk-ant-...'), 'k2');
+    fireEvent.keyDown(screen.getByPlaceholderText('sk-ant-...'), { key: 'Tab' });
+    expect(calls('save_claude_session_key')).toHaveLength(1);
   });
 
   it('shows a fetch error, refreshes, and keeps the key when clearing fails', async () => {
     backend({ has_claude_session_key: true, get_claude_usage: fail('expired') });
     render(<ClaudeUsageSection />);
     await screen.findByText('expired');
+    fireEvent.click(document.querySelector('.claude-usage-error-dismiss')!);
+    expect(text('expired')).toBeNull();
     backend({ get_claude_usage: { fiveHour: { utilization: 10, resetsAt: '2020-01-01T00:00:00Z' } } });
     await act(async () => void fireEvent.click(screen.getByTitle('Refresh')));
     expect(text('resets in resetting...')).not.toBeNull();
@@ -557,6 +782,61 @@ describe('active work', () => {
     expect(useTerminalStore.getState().tabsByProject.p1).toHaveLength(1);
     await act(async () => void fireEvent.click(resume));
     expect(calls('write_terminal')).toMatchObject([{ data: expect.stringMatching(/^\/tiki:execute 1/) }]);
+  });
+});
+
+describe('active work fixes', () => {
+  const entry = (extra = {}) =>
+    ({ type: 'issue', issue: { number: 1, title: 'Issue 1' }, status: 'executing', pipelineStep: 'EXECUTE', createdAt: new Date().toISOString(), ...extra }) as unknown as WorkContext;
+  const show = async (w: WorkContext, github: Parameters<typeof issue>[1] | null, key = 'issue:1') => {
+    if (github) useIssuesStore.setState({ issues: [issue(1, github)] });
+    useTikiStateStore.setState({ activeWork: { [key]: w } });
+    await act(async () => void render(<StateSection activeWork={{ [key]: w }} />));
+  };
+  const fix = () => act(async () => void fireEvent.click(screen.getByRole('button', { name: 'Fix' })));
+  const card = () => document.querySelector('.work-progress-card')!;
+
+  it('opens GitHub for an issue closed there, or the detail panel without a link', async () => {
+    await show(entry(), { state: 'CLOSED' });
+    await fix();
+    expect(window.open).toHaveBeenCalledWith('https://gh/i/1', '_blank');
+    expect(selection()?.selectedIssue ?? null).toBeNull();
+    await act(async () => useIssuesStore.setState({ issues: [issue(1, { state: 'CLOSED', url: '' })] }));
+    await fix();
+    expect(window.open).toHaveBeenCalledTimes(1);
+    expect(selection()?.selectedIssue).toBe(1);
+  });
+
+  it('finishes shipping in the terminal of the issue, and logs a closed terminal', async () => {
+    openTerminal();
+    useTerminalStore.getState().associateWorkTerminal(1, 'term-1');
+    backend({ write_terminal: fail('closed') });
+    await show(entry({ status: 'completed', pipelineStep: 'SHIP' }), {});
+    await fix();
+    expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: '/tiki:ship 1\r' }]);
+    expect(useLayoutStore.getState().activeView).toBe('terminal');
+    expect(console.error).toHaveBeenCalledWith('write_terminal failed:', 'closed');
+  });
+
+  it('opens by Enter or Space, not by other keys', async () => {
+    await show(entry(), null);
+    fireEvent.keyDown(card(), { key: 'x' });
+    expect(selection()?.selectedIssue ?? null).toBeNull();
+    fireEvent.keyDown(card(), { key: 'Enter' });
+    expect(selection()?.selectedIssue).toBe(1);
+    useDetailStore.setState({ selectionByProject: {} });
+    fireEvent.keyDown(card(), { key: ' ' });
+    expect(selection()?.selectedIssue).toBe(1);
+  });
+
+  it('counts the time of a running phase, and a release without finished issues', async () => {
+    useActiveWorkSourcesStore.getState().reset(null); // forget what earlier tests fetched
+    backend({ get_plan: { phases: [{ number: 1, title: 'a', status: 'executing', startedAt: new Date(Date.now() - 125_000).toISOString() }] } });
+    await show(entry({ phase: { current: 1, total: 1, status: 'executing' } }), null);
+    await waitFor(() => expect(document.querySelector('.work-progress-timer')?.textContent).toMatch(/2m/));
+    cleanup();
+    await show({ type: 'release', release: { version: 'v1', issues: [1, 2] }, status: 'executing', pipelineStep: 'EXECUTE', createdAt: '' } as never, null, 'release:v1');
+    expect(document.querySelector('.work-progress-release')!.textContent).toMatch(/0 ?\/ ?2 issues/);
   });
 });
 

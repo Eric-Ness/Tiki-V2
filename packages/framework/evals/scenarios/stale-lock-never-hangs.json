@@ -1,0 +1,14 @@
+{
+  "id": "stale-lock-never-hangs",
+  "issue": "#224",
+  "description": "A stale state.json.lock that cannot be deleted used to make every writer retry forever with no pause. The step call must give up with exit 2 and leave state.json alone.",
+  "fixture": "mid-execute",
+  "steps": [
+    { "unremovableLock": true },
+    { "cli": "state.mjs", "args": ["step", "issue:42", "SHIP"], "exit": 2 }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [{ "path": ["activeWork", "issue:42", "status"], "equals": "executing" }]
+  }
+}

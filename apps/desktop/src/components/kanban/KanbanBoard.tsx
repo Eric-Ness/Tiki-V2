@@ -184,22 +184,19 @@ export function KanbanBoard() {
 
   // Show ship confirmation dialog
   const requestShipConfirmation = useCallback((issueNumber: number) => {
-    const issue = boardIssues.find((i) => i.number === issueNumber);
-    if (issue) {
-      setShipConfirmation({ issueNumber, title: issue.title });
-    }
+    // Only tracked cards can ship, and those are always on the board.
+    const issue = boardIssues.find((i) => i.number === issueNumber)!;
+    setShipConfirmation({ issueNumber, title: issue.title });
   }, [boardIssues]);
 
   // Actually trigger the ship command
-  const confirmShip = useCallback(async () => {
-    if (!shipConfirmation) return;
-
-    const command = `/tiki:ship ${shipConfirmation.issueNumber}`;
+  const confirmShip = useCallback(async (issueNumber: number) => {
+    const command = `/tiki:ship ${issueNumber}`;
 
     // Record the terminal association for the "Jump to terminal" action (#175).
     const terminalId = getActiveTerminalId();
     if (terminalId) {
-      useTerminalStore.getState().associateWorkTerminal(shipConfirmation.issueNumber, terminalId);
+      useTerminalStore.getState().associateWorkTerminal(issueNumber, terminalId);
     }
 
     // Switch to terminal view
@@ -213,7 +210,7 @@ export function KanbanBoard() {
 
     // Close the confirmation dialog
     setShipConfirmation(null);
-  }, [shipConfirmation, setActiveView, executeInTerminal, getActiveTerminalId]);
+  }, [setActiveView, executeInTerminal, getActiveTerminalId]);
 
   // Cancel ship operation
   const cancelShip = useCallback(() => {
@@ -254,8 +251,7 @@ export function KanbanBoard() {
 
     // Within-column reorder.
     if (sourceColumn === targetColumn) {
-      const column = columns.find((c) => c.id === sourceColumn);
-      if (!column) return;
+      const column = columns.find((c) => c.id === sourceColumn)!;
       const ids = column.issues.map((i) => i.number);
       const fromIdx = ids.indexOf(issueNumber);
       const toIdx = typeof overId === 'number' ? ids.indexOf(overId) : ids.length - 1;
@@ -359,6 +355,7 @@ export function KanbanBoard() {
       collisionDetection={closestCorners}
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
+      onDragCancel={() => setActiveId(null)}
     >
       <div className="kanban-board">
         <KanbanFilters />
@@ -415,7 +412,7 @@ export function KanbanBoard() {
               <button className="kanban-dialog-btn kanban-dialog-btn--cancel" onClick={cancelShip}>
                 Cancel
               </button>
-              <button className="kanban-dialog-btn kanban-dialog-btn--confirm" onClick={confirmShip}>
+              <button className="kanban-dialog-btn kanban-dialog-btn--confirm" onClick={() => void confirmShip(shipConfirmation.issueNumber)}>
                 Ship
               </button>
             </div>

@@ -44,5 +44,7 @@ describe('toastStore', () => {
     expect(s().toasts[0].action?.label).toBe('Undo');
     s().removeToast(b);
     expect(messages()).toEqual(['50%']);
+    s().removeToast('unknown');
+    expect(messages()).toEqual(['50%']);
   });
 });

@@ -128,7 +128,6 @@ export function IssueFormModal({
       setEnhanceDropdownOpen(false);
       setEnhancing(false);
       setCurrentBranchName(null);
-      setLoadingBranch(false);
     }
   }, [isOpen, editingIssue]);
 

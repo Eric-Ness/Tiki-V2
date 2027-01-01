@@ -2,27 +2,25 @@ import type { FC } from "react";
 import "./Skeleton.css";
 
 export interface SkeletonProps {
-  width?: string | number;
+  width?: string;
   height?: number;
   borderRadius?: number;
-  className?: string;
 }
 
 interface SkeletonComponent extends FC<SkeletonProps> {
-  Text: FC<{ lines?: number; className?: string }>;
-  Card: FC<{ className?: string }>;
+  Text: FC<{ lines?: number }>;
+  Card: FC;
 }
 
 const SkeletonBase: FC<SkeletonProps> = ({
   width = "100%",
   height = 16,
   borderRadius = 4,
-  className,
 }) => (
   <div
-    className={`skeleton${className ? " " + className : ""}`}
+    className="skeleton"
     style={{
-      width: typeof width === "number" ? `${width}px` : width,
+      width,
       height: `${height}px`,
       borderRadius: `${borderRadius}px`,
     }}
@@ -32,8 +30,8 @@ const SkeletonBase: FC<SkeletonProps> = ({
 
 const Skeleton = SkeletonBase as SkeletonComponent;
 
-Skeleton.Text = ({ lines = 1, className }) => (
-  <div className={`skeleton-text${className ? " " + className : ""}`}>
+Skeleton.Text = ({ lines = 1 }) => (
+  <div className="skeleton-text">
     {Array.from({ length: lines }, (_, i) => (
       <SkeletonBase
         key={i}
@@ -45,8 +43,8 @@ Skeleton.Text = ({ lines = 1, className }) => (
   </div>
 );
 
-Skeleton.Card = ({ className }) => (
-  <div className={`skeleton-card${className ? " " + className : ""}`}>
+Skeleton.Card = () => (
+  <div className="skeleton-card">
     <SkeletonBase height={14} width="70%" />
     <SkeletonBase height={12} width="40%" />
   </div>

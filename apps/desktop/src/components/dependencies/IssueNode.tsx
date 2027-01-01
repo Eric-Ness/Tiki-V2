@@ -72,7 +72,7 @@ function IssueNodeComponent({ data }: NodeProps<IssueNodeType>) {
           </span>
         )}
         <span className={`issue-node-status issue-node-status-${data.status}`}>
-          {STATUS_LABELS[data.status] ?? data.status}
+          {STATUS_LABELS[data.status]}
         </span>
       </div>
       <div className="issue-node-title">{truncatedTitle}</div>

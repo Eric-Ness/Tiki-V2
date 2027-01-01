@@ -57,14 +57,12 @@ function layoutGraph(
   edges: Edge[],
   heights: Map<string, number>
 ) {
-  if (nodes.length === 0) return { nodes: [], edges: [] };
-
   const g = new dagre.graphlib.Graph();
   g.setDefaultEdgeLabel(() => ({}));
   g.setGraph({ rankdir: 'TB', nodesep: 60, ranksep: 80 });
 
   nodes.forEach((node) => {
-    const h = heights.get(node.id) ?? 60;
+    const h = heights.get(node.id)!;
     g.setNode(node.id, { width: 200, height: h });
   });
 
@@ -76,7 +74,7 @@ function layoutGraph(
 
   const layoutedNodes = nodes.map((node) => {
     const pos = g.node(node.id);
-    const h = heights.get(node.id) ?? 60;
+    const h = heights.get(node.id)!;
     return {
       ...node,
       position: { x: pos.x - 100, y: pos.y - h / 2 },
@@ -206,7 +204,7 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
       setFetchedIssues((prevIssues) =>
         prevIssues.map((fi) => {
           if (!byNum.has(fi.number)) return fi;
-          const plan = byNum.get(fi.number) ?? null;
+          const plan = byNum.get(fi.number);
           const ph = plan?.phases;
           const phases = Array.isArray(ph) ? ph : undefined;
           return {
@@ -285,7 +283,9 @@ export function useDependencyGraph(releaseVersion: string | null, releases: Tiki
       };
     }
 
-    const issueNumbers = new Set(release.issues.map((i) => i.number));
+    // The loaded issues, not release.issues: on a release change those are ahead of
+    // the fetch, and an edge needs both of its nodes.
+    const issueNumbers = new Set(fetchedIssues.map((i) => i.number));
 
     // Plan data keyed by issue number for downstream panels (#257 success-
     // criteria checklist). Only populated when the plan actually carried any

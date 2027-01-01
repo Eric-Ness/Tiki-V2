@@ -1,7 +1,8 @@
 import type { Node, Edge } from '@xyflow/react';
 
 /**
- * Find the critical path (longest path) through a DAG.
+ * Find the critical path (longest path) through a DAG. Every edge must connect
+ * two of the given nodes.
  *
  * Uses topological sort + dynamic programming to find the longest path
  * from any root to any leaf. Returns the set of node IDs and edge IDs
@@ -28,8 +29,8 @@ export function findCriticalPath(
   }
 
   for (const edge of edges) {
-    adj.get(edge.source)?.push({ target: edge.target, edgeId: edge.id });
-    inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
+    adj.get(edge.source)!.push({ target: edge.target, edgeId: edge.id });
+    inDegree.set(edge.target, inDegree.get(edge.target)! + 1);
     edgeMap.set(`${edge.source}->${edge.target}`, edge.id);
   }
 
@@ -44,8 +45,8 @@ export function findCriticalPath(
     const current = queue.shift()!;
     topoOrder.push(current);
 
-    for (const neighbor of adj.get(current) ?? []) {
-      const newDeg = (inDegree.get(neighbor.target) ?? 1) - 1;
+    for (const neighbor of adj.get(current)!) {
+      const newDeg = inDegree.get(neighbor.target)! - 1;
       inDegree.set(neighbor.target, newDeg);
       if (newDeg === 0) queue.push(neighbor.target);
     }
@@ -66,9 +67,9 @@ export function findCriticalPath(
 
   for (const u of topoOrder) {
     const d = dist.get(u)!;
-    for (const neighbor of adj.get(u) ?? []) {
+    for (const neighbor of adj.get(u)!) {
       const v = neighbor.target;
-      if (d + 1 > (dist.get(v) ?? 0)) {
+      if (d + 1 > dist.get(v)!) {
         dist.set(v, d + 1);
         prev.set(v, u);
       }
@@ -85,25 +86,16 @@ export function findCriticalPath(
     }
   }
 
-  if (maxDist <= 0) {
-    return { nodeIds: new Set(), edgeIds: new Set() };
-  }
-
   // Trace back the critical path
   const nodeIds = new Set<string>();
   const edgeIds = new Set<string>();
-  let current = endNode;
+  let current: string | undefined = endNode;
 
   while (current) {
     nodeIds.add(current);
     const predecessor = prev.get(current);
-    if (predecessor) {
-      const eId = edgeMap.get(`${predecessor}->${current}`);
-      if (eId) edgeIds.add(eId);
-      current = predecessor;
-    } else {
-      break;
-    }
+    if (predecessor) edgeIds.add(edgeMap.get(`${predecessor}->${current}`)!);
+    current = predecessor;
   }
 
   return { nodeIds, edgeIds };

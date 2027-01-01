@@ -72,6 +72,18 @@ describe('advanceBulkYoloOnStateChange (#234)', () => {
     expect(useBulkYoloStore.getState().runByProject['default']).toBeUndefined();
   });
 
+  it('ignores a state without activeWork or history, and a saved run past its queue', () => {
+    useBulkYoloStore.getState().startRun([42], 'term-1');
+    const run = () => useBulkYoloStore.getState().runByProject['default']!;
+    const before = run();
+    advanceBulkYoloOnStateChange({ schemaVersion: 1 } as TikiState, { schemaVersion: 1 } as TikiState);
+    expect(run()).toBe(before);
+    useBulkYoloStore.setState({ runByProject: { default: { ...before, currentIndex: 9 } } });
+    advanceBulkYoloOnStateChange(state({ 'issue:42': issueCtx(42, 'executing') }), state({}, [{ number: 42, completedAt: 'x' }]));
+    expect(run().currentIndex).toBe(9);
+    expect(mockDispatch).not.toHaveBeenCalled();
+  });
+
   it('does not advance when a different (non-current) issue moves to history', () => {
     useBulkYoloStore.getState().startRun([42, 43], 'term-1'); // current = 42
     const prev = state({ 'issue:42': issueCtx(42, 'executing') });

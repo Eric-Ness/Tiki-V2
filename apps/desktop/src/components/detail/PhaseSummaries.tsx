@@ -48,7 +48,7 @@ export function PhaseSummaries({ plan }: PhaseSummariesProps) {
       <summary className="phase-summaries__header">
         <span>Phase summaries</span>
         <span className="phase-summaries__count">
-          {rows.length} of {plan?.phases.length ?? 0}
+          {rows.length} of {plan!.phases.length}
         </span>
       </summary>
       <ul className="phase-summaries__list">

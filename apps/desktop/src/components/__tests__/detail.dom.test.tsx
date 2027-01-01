@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', async () => ({ invoke: (await import('./dom')).invoke }));
 
 import { backend, calls, deferred, fail, issue, openTerminal, pr, setProjects } from './dom';
+import { PipelineTimeline } from '../detail/PipelineTimeline';
 import { IssueDetail, PullRequestDetail, ReleaseDetail, ResearchDetail, TikiReleaseDetail } from '../detail';
 import type { WorkContext } from '../work/WorkCard';
 import {
@@ -127,6 +128,47 @@ describe('IssueDetail', () => {
     expect(text(/Plan Editor/)).toBeNull();
   });
 
+  it('shows a placeholder while the plan loads, and no total for phases without times', async () => {
+    const wait = deferred<unknown>();
+    backend({ get_plan: () => wait.promise });
+    await show({}, { ...work, phase: { current: 1, total: 2, status: 'executing' } } as never);
+    expect(document.querySelector('.detail-phase-list')!.getAttribute('aria-busy')).toBe('true');
+    await act(async () => wait.resolve({ ...plan, phases: [{ number: 1, title: 'Untimed', status: 'executing' }, { number: 2, title: 'B', status: 'completed' }] }));
+    expect(document.querySelector('.detail-phase-list')!.hasAttribute('aria-busy')).toBe(false);
+    expect(document.querySelector('.detail-workflow-phase-count')!.textContent!.trim()).toBe('1 / 2 done');
+  });
+
+  it('a plan read that fails after the plan was reloaded does not clear it', async () => {
+    let reject!: (e: string) => void;
+    let n = 0;
+    backend({ get_plan: () => (++n === 1 ? new Promise((_, r) => (reject = r)) : plan) });
+    await show();
+    await act(async () => useTikiStateStore.getState().bumpPlanNonce(1));
+    await act(async () => reject('gone'));
+    expect(text('It works')).not.toBeNull();
+  });
+
+  it('warns about stale work', async () => {
+    await act(async () => void render(<IssueDetail issue={issue(1)} work={work} stale />));
+    const warning = document.querySelector('.detail-state-anomaly')!;
+    expect(warning.getAttribute('title')).toBeTruthy();
+    expect(warning.textContent).toContain(warning.getAttribute('title'));
+  });
+
+  it('works without an open project', async () => {
+    setProjects(null, []);
+    await show({ body: 'text' });
+    expect(text('text')).not.toBeNull();
+    expect(calls('fetch_issue_comments')[0]).toMatchObject({ number: 1 });
+  });
+
+  it('opens links outside the app, and does nothing for a link with an unsafe address', async () => {
+    await show({ body: '[docs](https://x.test/a) [bad](javascript:alert)' });
+    expect(fireEvent.click(screen.getByText('docs'))).toBe(false);
+    expect(fireEvent.click(screen.getByText('bad'))).toBe(false);
+    expect(vi.mocked(window.open).mock.calls).toEqual([['https://x.test/a', '_blank']]);
+  });
+
   describe('comments', () => {
     const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
     const comment = (id: string, createdAt: string) => ({ id, author: { login: 'ann' }, body: `text ${id}`, createdAt, url: '' });
@@ -151,6 +193,20 @@ describe('IssueDetail', () => {
       expect(calls('post_issue_comment')[1]).toEqual({ number: 1, body: 'hello', projectPath: '/p1' });
       expect(box().value).toBe('');
       expect(text('text new')).not.toBeNull();
+    });
+
+    it('plain Enter does not post, and leaving while posting still completes the post', async () => {
+      await show();
+      fireEvent.change(box(), { target: { value: 'hello' } });
+      fireEvent.keyDown(box(), { key: 'Enter' });
+      expect(calls('post_issue_comment')).toEqual([]);
+      const wait = deferred<null>();
+      backend({ post_issue_comment: () => wait.promise });
+      const loads = calls('fetch_issue_comments').length;
+      await click('Comment');
+      cleanup();
+      await act(async () => wait.resolve(null));
+      expect(calls('fetch_issue_comments')).toHaveLength(loads + 1);
     });
 
     it('ignores an empty comment and shows a load error', async () => {
@@ -269,5 +325,119 @@ describe('ResearchDetail', () => {
     backend({ read_research_doc: fail('gone') });
     render(<ResearchDetail filename="x.md" projectPath="/p1" />);
     await screen.findByText('gone');
+  });
+});
+
+describe('PipelineTimeline', () => {
+  const at = '2026-01-01T12:00:00Z';
+  const elapsed = () => document.querySelector('.pipeline-elapsed')?.textContent;
+  const marked = (name: string) => [...document.querySelectorAll(`.${name}`)].map((e) => e.getAttribute('title') ?? 'connector');
+
+  it('animates a step forward for a moment, but not a step back', () => {
+    vi.useFakeTimers();
+    const { rerender } = render(<PipelineTimeline workStatus="planning" currentStep="PLAN" />);
+    rerender(<PipelineTimeline workStatus="planning" currentStep="AUDIT" />);
+    expect([marked('activating'), marked('completing'), marked('filling')]).toEqual([['AUDIT'], ['PLAN'], ['connector']]);
+    act(() => void vi.advanceTimersByTime(500));
+    expect([marked('activating'), marked('completing'), marked('filling')]).toEqual([[], [], []]);
+    rerender(<PipelineTimeline workStatus="planning" currentStep="PLAN" />);
+    expect(marked('activating')).toEqual([]);
+  });
+
+  it('counts elapsed time while running and stops at the last activity', () => {
+    vi.useFakeTimers({ now: new Date('2026-01-01T12:00:30Z') });
+    const { rerender } = render(<PipelineTimeline workStatus="executing" createdAt={at} />);
+    expect(elapsed()).toBe('<1m');
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect(elapsed()).toBe('1m');
+    rerender(<PipelineTimeline workStatus="completed" createdAt={at} lastActivity="2026-01-01T14:05:00Z" />);
+    expect(elapsed()).toBe('2h 5m');
+    rerender(<PipelineTimeline workStatus="failed" createdAt={at} />);
+    expect(elapsed()).toBe('1m');
+    rerender(<PipelineTimeline workStatus="executing" createdAt="2026-01-02T00:00:00Z" />);
+    expect(elapsed()).toBe('<1m'); // started on a machine whose clock is ahead
+    rerender(<PipelineTimeline workStatus="executing" />);
+    expect(elapsed()).toBeUndefined();
+  });
+});
+
+describe('late answers and missing data', () => {
+  const release = (extra = {}) => ({ version: 'v1.0', status: 'active', issues: [], createdAt: '2026-01-01T00:00:00Z', ...extra }) as unknown as TikiRelease;
+
+  it('a pull request ignores the answers for the one shown before', async () => {
+    setProjects(null, []);
+    const first = deferred<unknown>();
+    const data = (additions: number) => ({ ...pr(1), body: '', additions, deletions: 0, files: [], reviews: [], commits: [], statusCheckRollup: [] });
+    backend({ fetch_github_pr_detail: ({ number }: { number: number }) => (number === 1 ? first.promise : data(22)) });
+    const { rerender } = render(<PullRequestDetail pr={pr(1)} />);
+    await act(async () => rerender(<PullRequestDetail pr={pr(2)} />));
+    expect(calls('fetch_github_pr_detail')[0]).toEqual({ number: 1, projectPath: null });
+    await act(async () => first.resolve(data(11)));
+    expect(text('+22')).not.toBeNull();
+    expect(text('in 0 files')).not.toBeNull();
+
+    backend({ fetch_github_pr_detail: async ({ number }: { number: number }) => {
+      if (number !== 3) return data(44);
+      await late.promise;
+      throw 'late failure';
+    } });
+    const late = deferred<void>();
+    await act(async () => rerender(<PullRequestDetail pr={pr(3)} />));
+    await act(async () => rerender(<PullRequestDetail pr={pr(4)} />));
+    await act(async () => late.resolve());
+    expect(text(/late failure/)).toBeNull();
+    expect(text('+44')).not.toBeNull();
+  });
+
+  it('a research document ignores the answers for the one shown before', async () => {
+    const wait = { a: deferred<string>(), b: deferred<void>() };
+    backend({
+      read_research_doc: async ({ filename }: { filename: string }) => {
+        if (filename === 'a.md') return wait.a.promise;
+        if (filename === 'c.md') return 'Text C';
+        await wait.b.promise;
+        throw 'b is gone';
+      },
+    });
+    const { rerender } = render(<ResearchDetail filename="a.md" projectPath="/p1" />);
+    rerender(<ResearchDetail filename="b.md" projectPath="/p1" />);
+    await act(async () => wait.a.resolve('Text A'));
+    expect(text('Loading research...')).not.toBeNull();
+    await act(async () => rerender(<ResearchDetail filename="c.md" projectPath="/p1" />));
+    await act(async () => wait.b.resolve());
+    expect(text('Text C')).not.toBeNull();
+    expect(text('b is gone')).toBeNull();
+  });
+
+  it('a shipped release ignores the notes and link of the one shown before', async () => {
+    const wait = deferred<string>();
+    const answer = ({ version }: { version: string }) => (version === 'v1.0' ? wait.promise : null);
+    backend({ read_release_changelog: answer, fetch_github_release_url: answer });
+    const { rerender } = render(<TikiReleaseDetail release={release({ archived: true })} />);
+    await act(async () => rerender(<TikiReleaseDetail release={release({ archived: true, version: 'v2.0' })} />));
+    await act(async () => wait.resolve('Old notes'));
+    expect(text('Old notes')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'View on GitHub' })).toBeNull();
+  });
+
+  it('a shipped release without dates, notes, link or project still shows', async () => {
+    setProjects(null, []);
+    backend({ read_release_changelog: fail('x'), fetch_github_release_url: fail('y') });
+    await act(async () => void render(<TikiReleaseDetail release={release({ archived: true, createdAt: undefined, updatedAt: undefined })} />));
+    expect(document.querySelector('.detail-state-badge')!.textContent).toBe('Completed');
+    expect(text('Timeline')).toBeNull();
+    expect(calls('fetch_github_release_url')).toEqual([{ version: 'v1.0', projectPath: null }]);
+    expect(console.error).toHaveBeenCalledWith('Failed to read release changelog:', 'x');
+    expect(console.error).toHaveBeenCalledWith('Failed to fetch release url:', 'y');
+  });
+
+  it('shows an unknown release status as it is, and survives a closed terminal', async () => {
+    openTerminal();
+    backend({ write_terminal: fail('closed') });
+    render(<TikiReleaseDetail release={release({ status: 'frozen' })} />);
+    expect(document.querySelector('.detail-state-badge')!.textContent).toBe('frozen');
+    expect(document.querySelector('.detail-state-badge')!.className).toContain('release-status-active');
+    await click('Run Release');
+    expect(console.error).toHaveBeenCalledWith('Failed to write to terminal:', 'closed');
   });
 });

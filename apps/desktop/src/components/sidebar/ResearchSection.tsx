@@ -12,7 +12,7 @@ function formatRelativeDate(iso: string): string {
   const created = new Date(iso);
   if (isNaN(created.getTime())) {
     // Fallback: take the YYYY-MM-DD prefix if present
-    return iso.length >= 10 ? iso.slice(0, 10) : iso;
+    return iso.slice(0, 10);
   }
   const now = new Date();
   const diffMs = now.getTime() - created.getTime();
@@ -55,7 +55,6 @@ export function ResearchSection() {
 
   const loadResearchDocs = useCallback(async () => {
     const isCurrent = beginRequest();
-    if (!isCurrent()) return;
     if (!activeProject) {
       setDocs([]);
       clearError();

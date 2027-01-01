@@ -64,11 +64,8 @@ export const useToastStore = create<ToastStore>()((set) => ({
       if (newToasts.length > maxVisible) {
         const removed = newToasts.slice(0, newToasts.length - maxVisible);
         for (const t of removed) {
-          const timer = toastTimers.get(t.id);
-          if (timer) {
-            clearTimeout(timer);
-            toastTimers.delete(t.id);
-          }
+          clearTimeout(toastTimers.get(t.id));
+          toastTimers.delete(t.id);
         }
         return { toasts: newToasts.slice(-maxVisible) };
       }
@@ -94,11 +91,8 @@ export const useToastStore = create<ToastStore>()((set) => ({
   },
 
   removeToast: (id) => {
-    const timer = toastTimers.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      toastTimers.delete(id);
-    }
+    clearTimeout(toastTimers.get(id));
+    toastTimers.delete(id);
     set((state) => ({
       toasts: state.toasts.filter((t) => t.id !== id),
     }));

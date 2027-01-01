@@ -112,9 +112,8 @@ function parseFrontMatter(raw: string): ParsedDoc {
 }
 
 function formatDate(iso: string): string {
-  if (!iso) return "";
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return iso.length >= 10 ? iso.slice(0, 10) : iso;
+  if (isNaN(d.getTime())) return iso.slice(0, 10);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");

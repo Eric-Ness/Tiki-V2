@@ -47,7 +47,8 @@ src/
   utils/         # Utilities (updater, helpers)
 src-tauri/
   src/
-    lib.rs       # Tauri app setup and plugin registration
+    app.rs       # Tauri app setup, plugin and command registration
+    lib.rs       # Module list
     commands.rs  # IPC commands (load state, read plans, etc.)
     watcher.rs   # File system watcher for .tiki/ changes
     state.rs     # Rust state types (serde deserialization)

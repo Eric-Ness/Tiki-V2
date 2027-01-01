@@ -53,11 +53,7 @@ function DependencyGraphInner() {
 
   // Promote active releases to top; backend already returns descending semver order.
   const sortedReleases = useMemo(() => {
-    return [...releases].sort((a, b) => {
-      if (a.status === 'active' && b.status !== 'active') return -1;
-      if (b.status === 'active' && a.status !== 'active') return 1;
-      return 0;
-    });
+    return [...releases].sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'));
   }, [releases]);
 
   // Auto-select the first active release, or the first release
@@ -230,7 +226,7 @@ function DependencyGraphInner() {
         <select
           className="dependency-graph-select"
           value={selectedVersion ?? ''}
-          onChange={(e) => setSelectedVersion(e.target.value || null)}
+          onChange={(e) => setSelectedVersion(e.target.value)}
         >
           {sortedReleases.map((r) => (
             <option key={r.version} value={r.version}>

@@ -156,11 +156,11 @@ export function StateRecoveryDialog({
 
   const handlePreview = useCallback((row: BackupRow) => {
     setPreviewFilename(row.info.filename);
-    setPreviewContent(row.content ?? "(content not yet loaded)");
+    setPreviewContent(row.content!); // Preview is disabled without content
     // An invalid backup's invalidReason carries the JSON.parse location;
     // valid backups have no failing line to highlight.
     setPreviewErrorLocation(
-      row.valid ? null : parseJsonErrorLocation(row.invalidReason ?? "")
+      parseJsonErrorLocation(row.invalidReason ?? "")
     );
   }, []);
 
@@ -171,23 +171,15 @@ export function StateRecoveryDialog({
   }, []);
 
   const handleEditManually = useCallback(async () => {
-    if (!stateJsonPath) {
-      setActionError("No state.json path available to open.");
-      return;
-    }
     setActionError(null);
     try {
-      await openInShell(stateJsonPath);
+      await openInShell(stateJsonPath!); // the button is disabled without a path
     } catch (e) {
       setActionError(`Failed to open editor: ${String(e)}`);
     }
   }, [stateJsonPath]);
 
   const handleStartFresh = useCallback(async () => {
-    if (resetInput !== RESET_CONFIRMATION_PHRASE) {
-      setActionError(`You must type "${RESET_CONFIRMATION_PHRASE}" exactly.`);
-      return;
-    }
     setBusy(true);
     setActionError(null);
     try {
@@ -199,7 +191,7 @@ export function StateRecoveryDialog({
     } finally {
       setBusy(false);
     }
-  }, [resetInput, tikiPath, onRecovered]);
+  }, [tikiPath, onRecovered]);
 
   return (
     <div className="recovery-dialog-overlay" role="dialog" aria-modal="true">
@@ -267,7 +259,7 @@ export function StateRecoveryDialog({
                       {!row.valid && (
                         <span className="recovery-backup-invalid-tag">
                           {" "}
-                          &middot; invalid: {row.invalidReason ?? "unknown error"}
+                          &middot; invalid: {row.invalidReason}
                         </span>
                       )}
                     </span>

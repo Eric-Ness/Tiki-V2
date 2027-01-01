@@ -78,7 +78,7 @@ interface TerminalProps {
   className?: string;
   cwd?: string;
   shell?: string;
-  terminalId?: string;
+  terminalId: string;
   onStatusChange?: (status: 'ready' | 'busy' | 'idle' | 'exited') => void;
 }
 
@@ -93,7 +93,6 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchQueryRef = useRef<string>("");
   const isSearchOpenRef = useRef(false);
-  const isInitializedRef = useRef(false);
   const idleTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
@@ -110,7 +109,6 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const autoResumeClaude = useSettingsStore((s) => s.terminal.autoResumeClaude);
   useEffect(() => {
-    if (!terminalId) return;
     const state = useTerminalStore.getState();
     for (const tabs of Object.values(state.tabsByProject)) {
       for (const tab of tabs) {
@@ -131,18 +129,17 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
 
   // Callbacks for terminal output and exit
   const handleOutput = useCallback((data: string) => {
-    const xterm = xtermRef.current;
-    if (xterm) {
-      // #254: re-pin to the bottom after output, but ONLY when the user is
-      // already parked there — otherwise reading scrollback would be yanked
-      // away. The buffer is settled inside the write callback. This mirrors the
-      // scrollOnUserInput behavior that made a keystroke "fix" a stranded row.
-      const buffer = xterm.buffer.active;
-      const atBottom = isViewportAtBottom(buffer.viewportY, buffer.baseY);
-      xterm.write(data, () => {
-        if (atBottom) xterm.scrollToBottom();
-      });
-    }
+    // The shell starts after xterm and its output stops before xterm is disposed.
+    const xterm = xtermRef.current!;
+    // #254: re-pin to the bottom after output, but ONLY when the user is
+    // already parked there — otherwise reading scrollback would be yanked
+    // away. The buffer is settled inside the write callback. This mirrors the
+    // scrollOnUserInput behavior that made a keystroke "fix" a stranded row.
+    const buffer = xterm.buffer.active;
+    const atBottom = isViewportAtBottom(buffer.viewportY, buffer.baseY);
+    xterm.write(data, () => {
+      if (atBottom) xterm.scrollToBottom();
+    });
 
     // Signal busy status on output, debounce to idle
     onStatusChangeRef.current?.('busy');
@@ -161,50 +158,43 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
   // refresh() re-sync it immediately. Stable (reads refs) so resize handlers can
   // depend on it without re-subscribing.
   const fitAndSync = useCallback(() => {
-    const xterm = xtermRef.current;
-    const fitAddon = fitAddonRef.current;
-    const container = terminalRef.current;
-    if (!xterm || !fitAddon || !container) return;
+    const xterm = xtermRef.current!;
+    const container = terminalRef.current!;
     if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
-    fitAddon.fit();
+    fitAddonRef.current!.fit();
     xterm.scrollToBottom();
     xterm.refresh(0, xterm.rows - 1);
   }, []);
 
   const handleExit = useCallback((exitCode: number | null) => {
-    const xterm = xtermRef.current;
-    if (xterm) {
-      xterm.writeln("");
-      xterm.writeln(
-        `\x1b[90m[Process exited${exitCode !== null ? ` with code ${exitCode}` : ""}]\x1b[0m`
-      );
-    }
+    const xterm = xtermRef.current!;
+    xterm.writeln("");
+    xterm.writeln(
+      `\x1b[90m[Process exited${exitCode !== null ? ` with code ${exitCode}` : ""}]\x1b[0m`
+    );
     onStatusChangeRef.current?.('exited');
   }, []);
 
   const {
-    isConnected,
+    shellState,
     createTerminal,
     writeTerminal,
     resizeTerminal,
-    destroyTerminal,
   } = useTerminal({
+    id: terminalId,
     onOutput: handleOutput,
     onExit: handleExit,
     cwd,
     shell: shell ?? (terminalSettings.defaultShell || undefined),
-    externalId: terminalId,
   });
 
   // Store functions in refs to avoid stale closures
   const writeTerminalRef = useRef(writeTerminal);
   const resizeTerminalRef = useRef(resizeTerminal);
   const createTerminalRef = useRef(createTerminal);
-  const destroyTerminalRef = useRef(destroyTerminal);
   writeTerminalRef.current = writeTerminal;
   resizeTerminalRef.current = resizeTerminal;
   createTerminalRef.current = createTerminal;
-  destroyTerminalRef.current = destroyTerminal;
 
   const handleResume = useCallback(() => {
     // 500ms grace lets the shell finish init before we type into it.
@@ -217,16 +207,13 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
   }, []);
 
   const handleFresh = useCallback(() => {
-    if (terminalId) {
-      useTerminalStore.getState().setLastCommand(terminalId, '');
-    }
+    useTerminalStore.getState().setLastCommand(terminalId, '');
     setBannerDismissed(true);
   }, [terminalId]);
 
   // Watch for container visibility
   useEffect(() => {
-    const container = terminalRef.current;
-    if (!container) return;
+    const container = terminalRef.current!;
 
     const observer = new ResizeObserver(() => {
       const hasSize = container.offsetWidth > 0 && container.offsetHeight > 0;
@@ -257,16 +244,9 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
 
   // Initialize xterm.js and connect to PTY when visible
   useEffect(() => {
-    if (!terminalRef.current || !isVisible || isInitializedRef.current) return;
+    if (!isVisible) return;
 
-    const container = terminalRef.current;
-
-    // Double-check dimensions
-    if (container.offsetWidth === 0 || container.offsetHeight === 0) {
-      return;
-    }
-
-    isInitializedRef.current = true;
+    const container = terminalRef.current!;
 
     // Use double RAF to ensure DOM is fully laid out
     let cancelled = false;
@@ -289,9 +269,9 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
       requestAnimationFrame(() => {
         if (cancelled) return;
 
-        // Final dimension check
+        // Hidden again before it was laid out: start over once it is back.
         if (container.offsetWidth === 0 || container.offsetHeight === 0) {
-          isInitializedRef.current = false;
+          setIsVisible(false);
           return;
         }
 
@@ -337,10 +317,8 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
         searchAddonRef.current = searchAddon;
 
         // Register focus function so other components can focus this terminal
-        if (terminalId) {
-          terminalFocusRegistry.register(terminalId, () => xterm.focus());
-          terminalActionsRegistry.register(terminalId, { clear: () => xterm.clear() });
-        }
+        terminalFocusRegistry.register(terminalId, () => xterm.focus());
+        terminalActionsRegistry.register(terminalId, { clear: () => xterm.clear() });
 
         // Handle copy/paste keyboard shortcuts. #155 deleted the custom Ctrl+V
         // branches on the premise that xterm.js's native paste-event listener
@@ -349,13 +327,17 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
         // explicitly here and rely on `suppressNativePaste` (registered above)
         // to keep this the single paste path, so a WebView2 that *does* fire the
         // native event can't double-paste (the original #155 bug).
+        /** False when nothing is selected. */
+        const copySelection = (): boolean => {
+          const selection = xterm.getSelection();
+          if (!selection) return false;
+          navigator.clipboard.writeText(selection).catch(() => { /* clipboard write blocked */ });
+          return true;
+        };
         xterm.attachCustomKeyEventHandler((e: KeyboardEvent) => {
           // Ctrl+Shift+C: Copy selection to clipboard
           if (e.ctrlKey && e.shiftKey && e.key === 'C' && e.type === 'keydown') {
-            const selection = xterm.getSelection();
-            if (selection) {
-              navigator.clipboard.writeText(selection);
-            }
+            copySelection();
             return false; // Prevent xterm from processing
           }
 
@@ -364,12 +346,7 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
           // (\x03) to the PTY. Plain Ctrl+C had no binding before #171 — it
           // always sent SIGINT even with an active selection.
           if (e.type === 'keydown' && e.ctrlKey && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
-            const selection = xterm.getSelection();
-            if (selection) {
-              navigator.clipboard.writeText(selection).catch(() => { /* clipboard write blocked */ });
-              return false; // handled — do NOT also send SIGINT
-            }
-            return true; // no selection — let xterm send SIGINT as usual
+            return !copySelection(); // copied: do NOT also send SIGINT
           }
 
           // Ctrl+V / Ctrl+Shift+V: paste from the clipboard. Read it explicitly
@@ -418,7 +395,7 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
           if (e.type === 'keydown' && e.ctrlKey) {
             const FONT_MIN = 8;
             const FONT_MAX = 32;
-            const current = xterm.options.fontSize ?? terminalSettings.fontSize;
+            const current = xterm.options.fontSize!;
             if (e.key === '=' || e.key === '+') {
               xterm.options.fontSize = Math.min(FONT_MAX, current + 1);
               fitAndSync();
@@ -449,7 +426,7 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
           for (const ch of data) {
             if (ch === '\r' || ch === '\n') {
               const cmd = inputBuffer.trim();
-              if (/^claude(\s|$)/.test(cmd) && terminalId) {
+              if (/^claude(\s|$)/.test(cmd)) {
                 useTerminalStore.getState().setLastCommand(terminalId, cmd);
               }
               inputBuffer = '';
@@ -477,8 +454,8 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
         // path, and it routes through fitAndSync().
 
         // Create the PTY session
-        createTerminalRef.current().then(() => {
-          if (cancelled) return;
+        createTerminalRef.current().then((started) => {
+          if (cancelled || !started) return;
           // Send initial size after connection
           const { rows, cols } = xterm;
           resizeTerminalRef.current(rows, cols);
@@ -494,10 +471,8 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
       // Remove the capture-phase paste suppressor. Harmless no-op if the inner
       // RAF was cancelled before xterm.open() ran and the listener was added.
       container.removeEventListener('paste', suppressNativePaste, true);
-      if (terminalId) {
-        terminalFocusRegistry.unregister(terminalId);
-        terminalActionsRegistry.unregister(terminalId);
-      }
+      terminalFocusRegistry.unregister(terminalId);
+      terminalActionsRegistry.unregister(terminalId);
       if (xtermRef.current) {
         xtermRef.current.dispose();
         xtermRef.current = null;
@@ -507,7 +482,6 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
       if (idleTimeoutRef.current) {
         clearTimeout(idleTimeoutRef.current);
       }
-      destroyTerminalRef.current();
     };
   }, [isVisible]);
 
@@ -537,7 +511,7 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
   return (
     <div className={`terminal-container ${className}`.trim()}>
       <div ref={terminalRef} className="terminal-content" />
-      {resumeCmd && !bannerDismissed && (
+      {shellState === "connected" && resumeCmd && !bannerDismissed && (
         <ResumeBanner
           lastCommand={resumeCmd}
           autoResume={autoResumeClaude}
@@ -557,9 +531,8 @@ export function Terminal({ className = "", cwd, shell, terminalId, onStatusChang
           }}
         />
       )}
-      {!isConnected && (
-        <div className="terminal-status">Connecting...</div>
-      )}
+      {shellState === "connecting" && <div className="terminal-status">Connecting...</div>}
+      {shellState === "failed" && <div className="terminal-status">The shell could not start</div>}
     </div>
   );
 }
