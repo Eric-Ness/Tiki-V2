@@ -203,6 +203,31 @@ jobs:
           releaseName: 'Tiki v__VERSION__'
           releaseBody: ${{ steps.release_body.outputs.body }}
           releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
+          # The app looks at the latest full release, so nobody is offered this
+          # one until the publish job has checked that it is complete.
+          prerelease: true
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+  # One job writes latest.json, after all builds: when each build added its own
+  # entry, one could overwrite another's. Fails, and leaves a pre-release, when a
+  # platform is missing. Then re-run the failed jobs; this one runs again too.
+  publish:
+    name: Write the update list and publish
+    needs: release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+
+      - name: Write latest.json and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/write-update-list.mjs "$TAG"

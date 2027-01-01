@@ -8,6 +8,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+- A release can no longer come out without the update entry of one platform, as v1.1.5 first did for Macs with Apple chips. The list is written once, after all builds (`scripts/write-update-list.mjs`), and the release stays a pre-release, which the app does not offer, until every platform is there.
+
 ---
 
 ## [v1.1.5] — 2026-12-31
