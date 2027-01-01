@@ -11,6 +11,11 @@ on:
         required: true
         type: string
 
+# Two runs for one tag would replace each other's files.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # Pre-deploy gate. release.yml fires on a tag push and goes straight to building
   # and publishing platform installers — and most Tiki releases ship direct-to-main
@@ -123,7 +128,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
-        run: node scripts/write-update-list.mjs "$TAG" --hide
+        run: node scripts/write-update-list.mjs "$TAG" --reserve
 
   release:
     needs: [test, hide]

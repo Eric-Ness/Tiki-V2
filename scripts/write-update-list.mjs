@@ -4,10 +4,12 @@
 // build: when the builds each added their own entry, one could overwrite
 // another's (v1.1.5 came out without Apple Silicon).
 //
-// Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]
-//   --print  show the list; upload and publish nothing
-//   --hide   before the builds: make the release a pre-release, which the app does
-//            not offer; creates it when it does not exist yet
+// Usage: node scripts/write-update-list.mjs <tag> [--print | --reserve | --hide]
+//   --print    show the list; upload and publish nothing
+//   --reserve  before the tests: make the release a pre-release, which the app
+//              does not offer; creates it when it does not exist yet, and leaves
+//              a complete one public
+//   --hide     before a build replaces files: the same, also for a complete one
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,9 +60,7 @@ function releaseNotes(tag) {
   return `${notes}\n\n**Downloads:** see the assets below for platform-specific installers.\n`;
 }
 
-// A public release is hidden too: the builds replace its files, which then no
-// longer match its list.
-function hide(tag, gh) {
+function hide(tag, keepComplete, gh) {
   const release = listReleases(gh).find((r) => r.tagName === tag);
   if (release?.isPrerelease) return `${tag}: already hidden`;
   if (!release) {
@@ -71,15 +71,17 @@ function hide(tag, gh) {
       // /tiki:release was faster: hide that one. Any other problem fails here too.
     }
   }
+  const { assets } = JSON.parse(gh(["release", "view", tag, "--json", "assets"]));
+  if (keepComplete && assets.some((a) => a.name === "latest.json")) return `${tag}: complete, left public`;
   gh(["release", "edit", tag, "--prerelease"]);
   return `${tag}: hidden until it is complete`;
 }
 
 export function main([tag, option], gh = runGh) {
-  if (!tag || ![undefined, "--print", "--hide"].includes(option)) {
-    throw new Error("Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]");
+  if (!tag || ![undefined, "--print", "--reserve", "--hide"].includes(option)) {
+    throw new Error("Usage: node scripts/write-update-list.mjs <tag> [--print | --reserve | --hide]");
   }
-  if (option === "--hide") return hide(tag, gh);
+  if (option === "--hide" || option === "--reserve") return hide(tag, option === "--reserve", gh);
   const release = JSON.parse(gh(["release", "view", tag, "--json", "assets,body"]));
   const dir = mkdtempSync(join(tmpdir(), "tiki-update-list-"));
   try {

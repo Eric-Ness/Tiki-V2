@@ -71,26 +71,28 @@ test("a beta stays a pre-release", () => {
   assert.equal(gh.calls.at(-1), "upload v2.0.0-beta.1");
 });
 
-test("--hide makes the release a pre-release, public or complete as it may be", () => {
-  const open = fakeGh(["latest.json"], false);
-  assert.equal(main(["v2.0.0", "--hide"], open), "v2.0.0: hidden until it is complete");
-  assert.deepEqual(open.calls, ["list", "edit v2.0.0 --prerelease"]);
+test("--hide makes a public release a pre-release; --reserve leaves a complete one public", () => {
+  for (const [option, files, hides] of [["--hide", ["latest.json"], true], ["--reserve", [], true], ["--reserve", ["latest.json"], false]]) {
+    const gh = fakeGh(files, false);
+    assert.equal(main(["v2.0.0", option], gh), hides ? "v2.0.0: hidden until it is complete" : "v2.0.0: complete, left public");
+    assert.deepEqual(gh.calls, ["list", "view v2.0.0", ...(hides ? ["edit v2.0.0 --prerelease"] : [])]);
+  }
   const hidden = fakeGh([], true);
   assert.equal(main(["v2.0.0", "--hide"], hidden), "v2.0.0: already hidden");
   assert.deepEqual(hidden.calls, ["list"]);
 });
 
-test("--hide creates a missing release with its changelog, unless someone else just did", (t) => {
+test("--reserve creates a missing release with its changelog, unless someone else just did", (t) => {
   const cwd = process.cwd();
   process.chdir(tmpDir());
   t.after(() => process.chdir(cwd));
   const gh = fakeGh([], null);
-  assert.equal(main(["v2.0.0", "--hide"], gh), "v2.0.0: created, hidden until it is complete");
+  assert.equal(main(["v2.0.0", "--reserve"], gh), "v2.0.0: created, hidden until it is complete");
   assert.deepEqual(gh.created.slice(2, 8), ["v2.0.0", "--verify-tag", "--prerelease", "--title", "Tiki v2.0.0", "--notes"]);
   assert.match(gh.created.at(-1), /^Tiki v2\.0\.0\n\nSee `CHANGELOG\.md`/);
   write(path.resolve(".tiki/releases/v2.0.0-changelog.md"), "# v2.0.0\n\nNews\n");
   const late = Object.assign(fakeGh([], null), { createFails: true });
-  assert.equal(main(["v2.0.0", "--hide"], late), "v2.0.0: hidden until it is complete");
+  assert.equal(main(["v2.0.0", "--reserve"], late), "v2.0.0: hidden until it is complete");
   assert.match(late.created.at(-1), /^# v2\.0\.0\n\nNews\n\n---\n\n\*\*Downloads/);
   assert.equal(late.calls.at(-1), "edit v2.0.0 --prerelease");
 });
@@ -137,7 +139,8 @@ test("release.yml: only the job after all builds writes the list and publishes",
   const [before, rest] = yml.split("\n  release:\n");
   const [builds, publish] = rest.split("\n  publish:\n");
   const hide = before.split("\n  hide:\n")[1];
-  assert.match(hide, /write-update-list\.mjs "\$TAG" --hide/);
+  assert.match(before, /\nconcurrency:\n  group: release-\$\{\{ inputs\.tag \|\| github\.ref_name \}\}\n  cancel-in-progress: false\n/);
+  assert.match(hide, /write-update-list\.mjs "\$TAG" --reserve/);
   assert.doesNotMatch(hide, /needs:/, "hiding must not wait for the tests");
   assert.match(builds, /needs: \[test, hide\]\n/);
   assert.match(builds, /"\$TAG" --hide[\s\S]*tauri-action/);
