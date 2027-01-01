@@ -1,11 +1,13 @@
 {
   "version": "v1.1.5",
-  "status": "active",
+  "status": "shipped",
   "issues": [
     {
       "number": 335,
       "title": "Cover all code with tests, and fix the bugs they found"
     }
   ],
-  "createdAt": "2027-01-01T04:29:58.050Z"
+  "createdAt": "2027-01-01T04:29:58.050Z",
+  "shipped": true,
+  "completedAt": "2027-01-01T04:47:37.303Z"
 }
