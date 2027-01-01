@@ -7,7 +7,7 @@ export default defineConfig({
     coverage: {
       include: ['src/**/*.ts'],
       exclude: ['src/__tests__/**'],
-      reporter: ['text-summary', 'html'],
+      reporter: [['text', { skipFull: true }], 'text-summary', 'html'],
       thresholds: { 100: true },
     },
   },

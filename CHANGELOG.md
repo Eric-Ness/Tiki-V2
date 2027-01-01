@@ -10,6 +10,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Fixed
 Bugs found while testing the code that had no tests yet:
+- The last piece of a burst of terminal output shows at once. It could stay hidden until the shell printed something else.
 - On Windows, a shell that ends by itself (`exit`, a crash) is reported as exited, with its exit code. Nothing noticed before. The pane no longer shows "Connecting..." over a shell that has ended, and says so when a shell could not start.
 - A terminal hidden just as it opens no longer stays on "Connecting...", one closed just as it opens no longer leaves a shell running, and a shell that failed to start is no longer marked ready.
 - The "Resume Conversation" banner waits until the shell exists. Its command could be lost.

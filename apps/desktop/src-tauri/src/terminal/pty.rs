@@ -263,55 +263,46 @@ const FLUSH_SIZE_BYTES: usize = 64 * 1024;
 
 /// Pass everything `reader` yields to `output`, in coalesced chunks, until the
 /// stream ends (true) or `stop` is signalled (false).
-fn pump_output(reader: &mut dyn Read, stop: &Receiver<()>, mut output: impl FnMut(String)) -> bool {
-    let mut buffer = [0u8; 4096];
+///
+/// A PTY read blocks until the shell prints more, so it has a thread of its own:
+/// otherwise the end of a burst would wait here for the next output.
+fn pump_output(mut reader: Box<dyn Read + Send>, stop: &Receiver<()>, mut output: impl FnMut(String)) -> bool {
+    let (bytes_tx, bytes) = mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        // Linux ends the stream with an error, Windows with an empty read.
+        while let Ok(n) = reader.read(&mut buffer) {
+            if n == 0 || bytes_tx.send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
     let mut utf8 = Utf8Stream::default();
     let mut pending = String::new();
     let mut last_flush = Instant::now();
-
-    loop {
+    while let Ok(first) = bytes.recv() {
+        utf8.push(&first, &mut pending);
+        // After a pause the interval is already over, so an echo goes out at once.
+        while pending.len() < FLUSH_SIZE_BYTES {
+            let wait = FLUSH_INTERVAL.saturating_sub(last_flush.elapsed());
+            let Ok(more) = bytes.recv_timeout(wait) else { break };
+            utf8.push(&more, &mut pending);
+        }
         if stop.try_recv().is_ok() {
             return false;
         }
-        let mut would_block = false;
-        let ended = match reader.read(&mut buffer) {
-            Ok(0) => true,
-            Ok(n) => {
-                utf8.push(&buffer[..n], &mut pending);
-                false
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                would_block = true;
-                false
-            }
-            Err(e) => {
-                log::error!("Error reading from PTY: {}", e);
-                true
-            }
-        };
-        if ended {
-            utf8.finish(&mut pending);
-        }
-
-        // MUST run before the WouldBlock sleep, or the final chunk of a burst
-        // would sit waiting for more output.
-        let due = ended || last_flush.elapsed() >= FLUSH_INTERVAL || pending.len() >= FLUSH_SIZE_BYTES;
-        if due && !pending.is_empty() {
+        if !pending.is_empty() {
             output(std::mem::take(&mut pending));
             last_flush = Instant::now();
         }
-        if ended {
-            // Destroying the session also ends the stream.
-            return stop.try_recv().is_err();
-        }
-
-        // Adaptive nap (#264): short when bytes are still pending (keep echo
-        // latency low), longer when idle (keep idle CPU low).
-        if would_block {
-            let nap = if pending.is_empty() { 8 } else { 2 };
-            std::thread::sleep(Duration::from_millis(nap));
-        }
     }
+    utf8.finish(&mut pending);
+    if !pending.is_empty() {
+        output(pending);
+    }
+    // Destroying the session also ends the stream.
+    stop.try_recv().is_err()
 }
 
 /// Start the thread that reports a session's output, and its exit unless the
@@ -324,7 +315,7 @@ pub fn start_output_reader(
     let session = manager
         .get_session_mut(&id)
         .ok_or_else(|| format!("Terminal session '{}' not found", id))?;
-    let mut reader = session.take_reader()?;
+    let reader = session.take_reader()?;
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     session.set_stop_signal(stop_tx);
     let number = session.number;
@@ -344,7 +335,7 @@ pub fn start_output_reader(
 
     std::thread::spawn(move || {
         let output = |data| emit(TerminalEvent::Output(TerminalOutputEvent { id: id.clone(), data }));
-        if pump_output(&mut *reader, &stop_rx, output) {
+        if pump_output(reader, &stop_rx, output) {
             let exit_code = exit_rx.recv().ok().flatten();
             log::info!("Terminal '{}' exited (exit_code: {:?})", id, exit_code);
             emit(TerminalEvent::Exit(TerminalExitEvent { id, exit_code }));
@@ -371,10 +362,10 @@ mod tests {
 
     fn pump(reads: Vec<Result<&[u8], ErrorKind>>) -> String {
         log::set_max_level(log::LevelFilter::Trace);
-        let mut script = Script(reads.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect());
+        let script = Script(reads.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect());
         let (_stop, stopped) = mpsc::channel();
         let mut seen = String::new();
-        assert!(pump_output(&mut script, &stopped, |s| seen.push_str(&s)));
+        assert!(pump_output(Box::new(script), &stopped, |s| seen.push_str(&s)));
         seen
     }
 
@@ -392,9 +383,33 @@ mod tests {
     }
 
     #[test]
-    fn output_is_not_lost_when_the_pty_is_idle_or_fails() {
-        let idle = Err(ErrorKind::WouldBlock);
-        assert_eq!(pump(vec![Ok(b"one"), idle, idle, idle, Ok(b"two"), Err(ErrorKind::Other)]), "onetwo");
+    fn output_before_a_failing_read_is_not_lost() {
+        assert_eq!(pump(vec![Ok(b"one"), Ok(b"two"), Err(ErrorKind::Other)]), "onetwo");
+    }
+
+    /// Blocks until there is something to read, as a PTY does.
+    struct Live(Receiver<&'static [u8]>);
+    impl Read for Live {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.recv().map_or(Ok(0), |mut bytes| bytes.read(buf))
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_burst_does_not_wait_for_more_output() {
+        let (shell, reads) = mpsc::channel::<&[u8]>();
+        let (seen_tx, seen) = mpsc::channel();
+        let (_stop, stopped) = mpsc::channel();
+        let pump = std::thread::spawn(move || pump_output(Box::new(Live(reads)), &stopped, |s| seen_tx.send(s).unwrap()));
+        let mut got = String::new();
+        for burst in ["a", "b", "c"] {
+            shell.send(burst.as_bytes()).unwrap();
+        }
+        while got != "abc" {
+            got += &seen.recv_timeout(Duration::from_secs(10)).expect("output is stuck");
+        }
+        drop(shell);
+        assert!(pump.join().unwrap());
     }
 
     #[test]
@@ -411,7 +426,7 @@ mod tests {
     fn a_stop_signal_ends_the_pump_without_an_exit() {
         let (stop, stopped) = mpsc::channel();
         stop.send(()).unwrap();
-        let mut script = Script(VecDeque::from([Ok(b"late".to_vec())]));
-        assert!(!pump_output(&mut script, &stopped, |_| panic!("no output after stop")));
+        let script = Script(VecDeque::from([Ok(b"late".to_vec())]));
+        assert!(!pump_output(Box::new(script), &stopped, |_| panic!("no output after stop")));
     }
 }

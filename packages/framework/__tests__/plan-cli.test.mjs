@@ -153,6 +153,15 @@ test("outside Windows, and without Git Bash, checks use the platform's default s
   assert.equal(p.plan().successCriteria[0].verified, true);
 });
 
+test("on Windows, checks use the Git Bash that Claude Code is set to use", () => {
+  const criteria = { successCriteria: [auto("SC1", "node --version", "/^v\\d+/")] };
+  const p = planned(planFor(1, criteria));
+  const env = process.platform === "win32" ? {} : { CLAUDE_CODE_GIT_BASH_PATH: "/bin/sh" };
+  const r = p.run(["verify-criteria", "1", "--run"], { faults: { platform: "win32" }, env });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(p.plan().successCriteria[0].verified, true);
+});
+
 const runOptions = (cwd) => ({ cwd, timeoutSeconds: 20, maxOutputBytes: 4096 });
 
 test("runCheck fails the check when its supervisor cannot start", (t) => {
