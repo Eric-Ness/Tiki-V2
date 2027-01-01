@@ -11,6 +11,11 @@ on:
         required: true
         type: string
 
+# Two runs for one tag would replace each other's files.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # Pre-deploy gate. release.yml fires on a tag push and goes straight to building
   # and publishing platform installers — and most Tiki releases ship direct-to-main
@@ -108,8 +113,25 @@ jobs:
         env:
           VERSION: ${{ github.event.inputs.tag || github.ref_name }}
 
+  # Creates the release as a pre-release, or makes the one /tiki:release created a
+  # pre-release. The builds leave its state alone, so the app offers it only after
+  # the publish job.
+  hide:
+    name: Hide the release until it is complete
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make an existing release a pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/write-update-list.mjs "$TAG" --reserve
+
   release:
-    needs: test
+    needs: [test, hide]
     permissions:
       contents: write
     strategy:
@@ -167,28 +189,12 @@ jobs:
           pnpm version-bump "$VERSION"
         shell: bash
 
-      - name: Compose release body from changelog
-        id: release_body
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          CHANGELOG=".tiki/releases/${TAG}-changelog.md"
-          {
-            echo "body<<TIKI_RELEASE_BODY_EOF"
-            if [ -f "$CHANGELOG" ]; then
-              cat "$CHANGELOG"
-              echo ""
-              echo "---"
-              echo ""
-              echo "**Downloads:** see the assets below for platform-specific installers."
-            else
-              echo "Tiki ${TAG}"
-              echo ""
-              echo "Per-release notes were not generated. See \`CHANGELOG.md\` in the repo root for a summary."
-              echo ""
-              echo "**Downloads:** see the assets below for platform-specific installers."
-            fi
-            echo "TIKI_RELEASE_BODY_EOF"
-          } >> "$GITHUB_OUTPUT"
+      # Again, for a build that is re-run after the release was published.
+      - name: Hide the release until it is complete
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node scripts/write-update-list.mjs "$TAG" --hide
         shell: bash
 
       - name: Build and release
@@ -201,7 +207,6 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag || github.ref_name }}
           releaseName: 'Tiki v__VERSION__'
-          releaseBody: ${{ steps.release_body.outputs.body }}
           releaseDraft: false
           # The app looks at the latest full release, so nobody is offered this
           # one until the publish job has checked that it is complete.
@@ -215,6 +220,10 @@ jobs:
   publish:
     name: Write the update list and publish
     needs: release
+    # One at a time, for all tags: each compares itself with the latest release.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write
