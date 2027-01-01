@@ -522,14 +522,11 @@ pub fn save_tiki_release(
 
         let mut content = match &old_file {
             Some(file) => fs_utils::read_json_resilient::<serde_json::Map<String, serde_json::Value>>(file)?
-                .ok_or_else(|| format!("release {} no longer exists", release.version))?,
+                .unwrap_or_default(),
             None => serde_json::Map::new(),
         };
-        if let serde_json::Value::Object(edited) =
-            serde_json::to_value(&release).map_err(|e| e.to_string())?
-        {
-            content.extend(edited);
-        }
+        let edited = serde_json::to_value(&release).map_err(|e| e.to_string())?;
+        content.extend(edited.as_object().cloned().into_iter().flatten());
         fs_utils::write_json(&file_path, &content)?;
 
         if let Some(old_file) = old_file.filter(|old| *old != file_path) {
@@ -1911,9 +1908,7 @@ fn legacy_command_names() -> Vec<String> {
             break;
         } else if inside {
             let name = t.trim_end_matches(',').trim_matches(|c| c == '\'' || c == '"');
-            if !name.is_empty() && !name.starts_with("//") {
-                out.push(name.to_lowercase());
-            }
+            out.push(name.to_lowercase());
         }
     }
     out

@@ -380,6 +380,7 @@ mod tests {
     fn garbage_is_replaced_and_later_text_survives() {
         assert_eq!(pump(vec![Ok(b"a\xffb"), Ok(b"c")]), "a\u{fffd}bc");
         assert_eq!(pump(vec![Ok(b"a\xc3")]), "a\u{fffd}", "cut off at the end");
+        assert_eq!(pump(vec![Ok(b"\xc3")]), "\u{fffd}", "nothing to show until the end");
     }
 
     #[test]

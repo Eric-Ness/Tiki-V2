@@ -904,6 +904,19 @@ mod tests {
     }
 
     #[test]
+    fn a_release_paused_without_a_step_keeps_its_step() {
+        let mut state = fresh_state();
+        let create = serde_json::json!({
+            "workId": "release:v1", "toStatus": "executing", "toStep": "EXECUTE",
+            "release": { "version": "v1", "issues": [] }
+        });
+        apply_transition(&mut state, input(create)).unwrap();
+        apply_transition(&mut state, input(serde_json::json!({ "workId": "release:v1", "toStatus": "paused" }))).unwrap();
+        let entry = serde_json::to_value(&state.active_work["release:v1"]).unwrap();
+        assert_eq!((&entry["status"], &entry["pipelineStep"]), (&"paused".into(), &"EXECUTE".into()));
+    }
+
+    #[test]
     fn a_new_issue_needs_its_details() {
         let plan = serde_json::json!({ "workId": "issue:8", "toStatus": "planning", "toStep": "PLAN" });
         let err = apply_transition(&mut fresh_state(), input(plan)).unwrap_err();

@@ -23,6 +23,8 @@ fn a_work_entry_is_paused_and_removed_with_a_tombstone() {
     assert_eq!(call(WorkAction::Pause).unwrap_err(), "state.json not found");
     let entry = json!({ "type": "issue", "issue": { "number": 1 }, "status": "executing", "createdAt": "x" });
     dir.write("state.json", &json!({ "activeWork": { "issue:1": entry } }).to_string());
+    let other = update_work_status("issue:2".into(), WorkAction::Pause, dir.arg());
+    assert_eq!(other.unwrap_err(), "work item issue:2 not found");
     call(WorkAction::Pause).unwrap();
     assert!(dir.read("state.json").contains("\"paused\""));
     call(WorkAction::Remove).unwrap();
@@ -98,6 +100,7 @@ fn damaged_release_files_do_not_hide_the_others() {
     dir.mkdir("releases/unreadable.json");
     dir.write("releases/v0.9-changelog.md", "no definition");
     dir.write("releases/archive/v1.0.json", &def("v1.0", "shipped"));
+    dir.write("releases/archive/notes.txt", "");
     let found: Vec<_> = load().into_iter().map(|r| (r.version, r.archived)).collect();
     assert_eq!(found, [("v1.0".to_string(), false), ("v1.0".to_string(), true)]);
 }
@@ -124,6 +127,13 @@ fn a_rename_that_cannot_finish_is_undone() {
     let new = dir.write("new.json", "{}");
     assert!(remove_renamed(&dir.join("gone.json"), &new).unwrap_err().starts_with("could not remove"));
     assert!(!new.exists());
+}
+
+#[test]
+fn a_changelog_that_cannot_be_read_is_an_error() {
+    let dir = TempDir::new("changelog");
+    dir.mkdir("releases/v1-changelog.md");
+    assert!(read_release_changelog("v1".into(), dir.arg()).unwrap_err().starts_with("Failed to read changelog"));
 }
 
 #[test]
@@ -192,6 +202,12 @@ fn init_sets_up_a_project_and_a_git_failure_is_only_a_warning() {
     assert!(dir.join(".tiki/state.json").exists() && dir.join(".gitignore").exists());
     assert!(dir.join(".claude/tiki/scripts/state.mjs").exists());
 
+    // Another project, where git works: nothing to warn about.
+    let clean = TempDir::new("init");
+    let fake = Fake::new([Answer::Ok(""), Answer::Ok(""), Answer::Ok("")]);
+    assert!(init_tiki_project(clean.arg().unwrap(), None, "1.2.3".into()).unwrap().is_empty());
+    drop(fake);
+
     // Again, without git: nothing to warn about, and the version is updated.
     assert!(init_tiki_project(dir.arg().unwrap(), Some(false), "1.2.4".into()).unwrap().is_empty());
     assert_eq!(install_framework(dir.arg().unwrap(), "1.2.5".into()).unwrap(), "1.2.5");
@@ -201,8 +217,8 @@ fn init_sets_up_a_project_and_a_git_failure_is_only_a_warning() {
 }
 
 #[test]
-fn hooks_replace_settings_that_are_not_an_object() {
-    for settings in ["[]", r#"{"hooks":[],"model":"x"}"#] {
+fn hooks_replace_settings_that_are_damaged_or_not_an_object() {
+    for settings in ["{", "[]", r#"{"hooks":[],"model":"x"}"#] {
         let dir = TempDir::new("hooks");
         dir.write(".claude/settings.json", settings);
         assert!(!reconciler_hook_installed(&dir));
@@ -223,8 +239,10 @@ fn the_doctor_reports_on_a_damaged_project() {
     dir.write(".tiki/releases/v1.json", &def("v1", "not_planned"));
     dir.write(".claude/settings.json", "{");
     dir.write(".claude/commands/tiki/notes.txt", "");
-    dir.write(".claude/commands/tiki/mine.md", "node .claude/tiki/scripts/mine.mjs");
+    dir.write(".claude/commands/tiki/mine.md", "node .claude/tiki/scripts/mine.mjs or node .claude/tiki/README");
     dir.mkdir(".claude/commands/tiki/unreadable.md");
+    let legacy = legacy_command_names().remove(0);
+    dir.mkdir(&format!(".claude/commands/tiki/{legacy}.md"));
     dir.write(".tiki/insights/findings.ndjson", "{\"kind\":\"dropped-step\",\"expected\":[\"GET\",\"PLAN\"]}\n7\n{torn\n{}\n");
     let report = report();
     assert!(!report.state_valid && !report.reconciler_hook_installed && report.copy_install_detected);

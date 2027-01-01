@@ -90,7 +90,8 @@ jobs:
 
       - name: Cargo test
         if: ${{ !cancelled() }} # show every failing suite in one run
-        run: pnpm test:coverage:rust
+        # 99, not 100: this uses the newest compiler, and those change what counts as a line.
+        run: pnpm test:coverage:rust 99
 
       - name: Cargo clippy
         if: ${{ !cancelled() }} # show every failing suite in one run

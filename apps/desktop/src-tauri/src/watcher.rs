@@ -289,9 +289,7 @@ fn flush_quiet_events<E: FnMut(TikiFileEvent)>(
         return;
     }
     for key in quiet_keys(pending, Instant::now(), debounce) {
-        if let Some((file_event, _)) = pending.remove(&key) {
-            emit(file_event);
-        }
+        pending.remove(&key).into_iter().for_each(|(file_event, _)| emit(file_event));
     }
 }
 
@@ -920,6 +918,14 @@ mod tests {
         live.wait_for("state change", |e| *e == TikiFileEvent::StateChanged);
         drop(live);
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn a_rename_onto_the_same_file_is_one_event() {
+        let tiki = Path::new("/p/.tiki");
+        let state = tiki.join("state.json");
+        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(state.clone()).add_path(state);
+        assert_eq!(classify_event(tiki, &event), [TikiFileEvent::StateChanged]);
     }
 
     #[test]

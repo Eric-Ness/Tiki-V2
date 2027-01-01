@@ -22,7 +22,7 @@ pnpm install              # Install all dependencies
 pnpm build                # Build all packages (uses tsc -b: stricter than typecheck)
 pnpm typecheck            # Type-check all packages (uses tsc --noEmit)
 pnpm test                 # Run all tests (vitest + cargo test)
-pnpm test:coverage        # All tests, failing below 100% coverage (CI runs these)
+pnpm test:coverage        # All tests, failing below 100% coverage (CI runs these; Rust at 99%)
 pnpm test:coverage:rust   # Only the Rust part (once: rustup component add llvm-tools)
 pnpm clean                # Clean all build outputs
 

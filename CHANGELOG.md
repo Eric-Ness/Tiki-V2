@@ -29,7 +29,7 @@ Bugs found while testing the code that had no tests yet:
 - Desktop components that nothing used: `Header`, `RateLimitIndicator`, `AppLayout`, `MainContent`, `Sidebar`, `DetailPanel` and the sidebar `ReleaseCard`.
 
 ### Tests
-- Every line, branch and function of the desktop frontend, `packages/shared` and the framework scripts is tested, and every line of the Rust backend except `app.rs`, which needs a running window. `pnpm test:coverage` measures all four, and CI fails when new code has no test.
+- Every line, branch and function of the desktop frontend, `packages/shared` and the framework scripts is tested, and every line of the Rust backend except `app.rs`, which needs a running window. `pnpm test:coverage` measures all four. CI fails below 100%, or 99% for Rust, where a compiler update can change what counts as a line.
 
 ---
 

@@ -932,6 +932,13 @@ mod tests {
     }
 
     #[test]
+    fn a_file_where_the_backups_belong_is_an_error() {
+        let dir = TempDir::new("fs");
+        dir.write("backups", "a file");
+        assert!(list_backup_files(&dir).is_err());
+    }
+
+    #[test]
     fn a_lock_that_cannot_be_created_fails_at_once() {
         let dir = TempDir::new("fs");
         let broken = |_: &Path| Err(std::io::Error::other("disk on fire"));
