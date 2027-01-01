@@ -157,10 +157,8 @@ export const updateLeafByTerminalId = (
   if (node.type === 'terminal') {
     return node.terminalId === targetId ? mutator(node) : node;
   }
-  return {
-    ...node,
-    children: node.children.map((c) => updateLeafByTerminalId(c, targetId, mutator)),
-  };
+  const children = node.children.map((c) => updateLeafByTerminalId(c, targetId, mutator));
+  return children.some((c, i) => c !== node.children[i]) ? { ...node, children } : node;
 };
 
 /**

@@ -71,7 +71,6 @@ export function fixtureDir(name) {
 export function listGoldenFixtures() {
   const names = [];
   for (const base of [SHARED_FIXTURES, FRAMEWORK_FIXTURES]) {
-    if (!fs.existsSync(base)) continue;
     for (const n of fs.readdirSync(base)) {
       if (fs.existsSync(path.join(base, n, "tiki", "state.json"))) names.push(n);
     }
@@ -113,7 +112,6 @@ function desktopAction(tiki, { action, workId }) {
   if (!w) throw new Error(`desktop ${action}: ${workId} not in activeWork`);
   if (action === "remove") {
     delete s.activeWork[workId];
-    s.history = s.history || {};
     s.history.removed = [...(s.history.removed || []).filter((r) => r.workId !== workId), { workId, removedAt: now }];
   } else if (action === "pause") {
     w.status = "paused";
@@ -149,10 +147,28 @@ function runStep(tiki, step) {
   if (step.reconcile) {
     const closed = new Set(step.reconcile.githubClosed || []);
     const tags = new Set(step.reconcile.tags || []);
-    reconcile(tiki, {
-      fetchIssueState: (n) => (closed.has(n) ? "CLOSED" : null),
-      tagExists: (v) => tags.has(v),
-    });
+    const rename = fs.renameSync;
+    if (step.reconcile.stateWriteFails) {
+      fs.renameSync = (from, to) => {
+        if (path.basename(to) === "state.json") throw new Error("injected: state.json cannot be replaced");
+        rename(from, to);
+      };
+    }
+    try {
+      reconcile(tiki, {
+        fetchIssueState: (n) => (closed.has(n) ? "CLOSED" : null),
+        tagExists: (v) => tags.has(v),
+      });
+    } finally {
+      fs.renameSync = rename;
+    }
+    return null;
+  }
+  if (step.unremovableLock) {
+    // A folder in the lock's place: old enough to be stale, but unlink fails.
+    const lock = path.join(tiki, "state.json.lock");
+    fs.mkdirSync(lock);
+    fs.utimesSync(lock, new Date(0), new Date(0));
     return null;
   }
   if (step.desktop) {
@@ -239,7 +255,14 @@ export function runGolden(name, expectations = loadGoldenExpectations()) {
 
 function runStatic() {
   const files = STATIC_GUARDS.map((f) => path.join(FRAMEWORK, "__tests__", f));
-  const r = spawnSync(process.execPath, ["--test", ...files], { encoding: "utf-8", cwd: REPO });
+  // Fixed reporter: the counts below are parsed from TAP, and the default
+  // differs by Node version. NODE_TEST_CONTEXT would make a run started from
+  // inside another test run skip its files.
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...files], {
+    encoding: "utf-8",
+    cwd: REPO,
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
   const out = r.stdout + r.stderr;
   const pass = Number(/# pass (\d+)/.exec(out)?.[1] ?? 0);
   const fail = Number(/# fail (\d+)/.exec(out)?.[1] ?? 0);
@@ -304,20 +327,24 @@ function main() {
     }
   }
   const results = runAll({ tiers, only });
-  if (json) process.stdout.write(JSON.stringify(results, null, 2) + "\n");
-  else {
-    for (const r of results) {
-      process.stdout.write(`${r.status.padEnd(16)} ${r.id}${r.detail ? `  (${r.detail})` : ""}\n`);
-      if (!r.ok || r.status.startsWith("known")) for (const f of r.failures) process.stdout.write(`    ${f.replace(/\n/g, "\n    ")}\n`);
-    }
-    const failed = results.filter((r) => !r.ok).length;
-    const known = results.filter((r) => r.status.startsWith("known")).length;
-    process.stdout.write(
-      `\nEVALS: ${results.length - failed}/${results.length} ok` +
-        `${known ? `, ${known} known failure(s)` : ""}, ${INVARIANTS.length} invariants\n`
-    );
-    process.exitCode = failed ? 1 : 0;
+  process.stdout.write(json ? JSON.stringify(results, null, 2) + "\n" : formatResults(results));
+  process.exitCode = results.every((r) => r.ok) ? 0 : 1;
+}
+
+/** The human-readable report: one line per case, its failures, then a summary. */
+export function formatResults(results) {
+  const lines = [];
+  for (const r of results) {
+    lines.push(`${r.status.padEnd(16)} ${r.id}${r.detail ? `  (${r.detail})` : ""}`);
+    if (!r.ok || r.knownFailure) for (const f of r.failures) lines.push(`    ${f.replace(/\n/g, "\n    ")}`);
   }
+  const ok = results.filter((r) => r.ok).length;
+  const known = results.filter((r) => r.ok && r.knownFailure).length;
+  lines.push(
+    "",
+    `EVALS: ${ok}/${results.length} ok${known ? `, ${known} known failure(s)` : ""}, ${INVARIANTS.length} invariants`
+  );
+  return lines.join("\n") + "\n";
 }
 
 const invokedDirectly = (() => {

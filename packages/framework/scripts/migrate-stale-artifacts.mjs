@@ -166,10 +166,10 @@ function loadClosedIssues(args, repoCwd) {
     ["issue", "list", "--state", "closed", "--limit", "1000", "--json", "number,title"],
     { encoding: "utf-8", cwd: repoCwd }
   );
-  if (res.status !== 0 || res.error) {
+  if (res.status !== 0) {
     process.stderr.write(
       `migrate-stale-artifacts.mjs: WARN gh issue list failed (${
-        res.error ? res.error.message : (res.stderr || "").trim()
+        res.error ? res.error.message : res.stderr.trim()
       }); continuing with history-based guards only\n`
     );
     return { numbers, titles, source: "unavailable" };
@@ -187,15 +187,13 @@ function loadClosedIssues(args, repoCwd) {
   return { numbers, titles, source: "gh" };
 }
 
-/** ISO date of a git tag's commit, or null. */
+/** ISO date of a git tag's commit, or "" when there is no such tag (or no git). */
 function gitTagDate(tag, repoCwd) {
   const res = spawnSync("git", ["log", "-1", "--format=%aI", tag], {
     encoding: "utf-8",
     cwd: repoCwd,
   });
-  if (res.status !== 0 || res.error) return null;
-  const out = res.stdout.trim();
-  return out || null;
+  return res.status === 0 ? res.stdout.trim() : "";
 }
 
 function main() {
@@ -321,7 +319,6 @@ function main() {
       if (!m) continue;
       const version = m[1];
       if (historyVersions.has(version) || hasDef(version)) continue;
-      if (ghostWrites.some((g) => g.version === version)) continue;
       const file = path.join(releasesDir, name);
       const body = fs.readFileSync(file, "utf-8");
       const nums = [...new Set(
@@ -381,9 +378,7 @@ function main() {
   );
   for (const a of actions) {
     log(
-      `${dryRun ? "[dry-run] " : ""}${a.action}: ${a.from ? a.from + " -> " : ""}${a.to}${
-        a.detail ? `  (${a.detail})` : ""
-      }`
+      `${dryRun ? "[dry-run] " : ""}${a.action}: ${a.from ? a.from + " -> " : ""}${a.to}  (${a.detail})`
     );
   }
   for (const s of skips) log(`skip: ${s}`);

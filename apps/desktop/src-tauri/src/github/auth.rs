@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use super::hidden_command;
+use super::{gh_output, hidden_command};
 
 // ─── CLI Check Commands ───────────────────────────────────────────────────────
 
@@ -49,9 +49,39 @@ fn claude_at_path(path: String) -> ClaudeCli {
     }
 }
 
+/// Known per-user install locations: covers Windows GUI PATH staleness and
+/// installs that never made it onto the login PATH.
+fn known_claude_paths(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut v = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = env("APPDATA") {
+            v.push(format!("{appdata}\\npm\\claude.cmd")); // npm -g
+        }
+        if let Some(home) = env("USERPROFILE") {
+            v.push(format!("{home}\\.local\\bin\\claude.exe")); // native installer
+            v.push(format!("{home}\\.claude\\local\\claude.exe")); // legacy local install
+        }
+        if let Some(local) = env("LOCALAPPDATA") {
+            v.push(format!("{local}\\Programs\\claude\\claude.exe"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = env("HOME") {
+            v.push(format!("{home}/.local/bin/claude"));
+            v.push(format!("{home}/.claude/local/claude"));
+            v.push(format!("{home}/.npm-global/bin/claude"));
+        }
+        v.push("/usr/local/bin/claude".to_string());
+        v.push("/opt/homebrew/bin/claude".to_string());
+    }
+    v
+}
+
 /// Candidate Claude CLI invocations to try, in priority order: whatever is on
-/// PATH first, then known per-user install locations that actually exist on disk.
-fn claude_candidates() -> Vec<ClaudeCli> {
+/// PATH first, then the `known` install locations that actually exist on disk.
+fn claude_candidates(known: Vec<String>) -> Vec<ClaudeCli> {
     let mut candidates = Vec::new();
 
     // 1. Whatever is on PATH — the happy path for a normally-launched process.
@@ -66,36 +96,6 @@ fn claude_candidates() -> Vec<ClaudeCli> {
         prefix_args: Vec::new(),
     });
 
-    // 2. Known install locations — covers Windows GUI PATH staleness and
-    //    per-user installs that never made it onto the login PATH.
-    #[cfg(target_os = "windows")]
-    let known: Vec<String> = {
-        let mut v = Vec::new();
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            v.push(format!("{appdata}\\npm\\claude.cmd")); // npm -g
-        }
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            v.push(format!("{home}\\.local\\bin\\claude.exe")); // native installer
-            v.push(format!("{home}\\.claude\\local\\claude.exe")); // legacy local install
-        }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            v.push(format!("{local}\\Programs\\claude\\claude.exe"));
-        }
-        v
-    };
-    #[cfg(not(target_os = "windows"))]
-    let known: Vec<String> = {
-        let mut v = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            v.push(format!("{home}/.local/bin/claude"));
-            v.push(format!("{home}/.claude/local/claude"));
-            v.push(format!("{home}/.npm-global/bin/claude"));
-        }
-        v.push("/usr/local/bin/claude".to_string());
-        v.push("/opt/homebrew/bin/claude".to_string());
-        v
-    };
-
     for path in known {
         if std::path::Path::new(&path).exists() {
             candidates.push(claude_at_path(path));
@@ -108,7 +108,7 @@ fn claude_candidates() -> Vec<ClaudeCli> {
 /// Resolve a Claude CLI invocation that actually runs, or `None` if `claude`
 /// can't be found on PATH or in any known install location.
 pub(crate) fn resolve_claude_cli() -> Option<ClaudeCli> {
-    claude_candidates().into_iter().find(|cli| {
+    claude_candidates(known_claude_paths(|k| std::env::var(k).ok())).into_iter().find(|cli| {
         cli.command()
             .arg("--version")
             .output()
@@ -130,16 +130,41 @@ pub fn check_claude_cli() -> Result<bool, String> {
 /// Err if gh CLI is not installed
 #[tauri::command]
 pub fn check_gh_auth() -> Result<bool, String> {
-    let output = hidden_command("gh")
-        .args(["auth", "status"])
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/".to_string()
-            } else {
-                format!("Failed to run gh CLI: {}", e)
-            }
-        })?;
+    let mut cmd = hidden_command("gh");
+    cmd.args(["auth", "status"]);
+    let output = gh_output(cmd)?;
 
     Ok(output.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_install_locations_that_exist_are_candidates() {
+        let dir = std::env::temp_dir().join(format!("tiki-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+        for name in ["claude.exe", "claude.cmd"] {
+            std::fs::write(at(name), "").unwrap();
+        }
+        let found = claude_candidates(vec![at("claude.exe"), at("gone.exe"), at("claude.cmd")]);
+        assert_eq!(found.len(), 3, "PATH plus the two that exist");
+        assert_eq!(found[1].program, at("claude.exe"));
+        assert!(found[1].prefix_args.is_empty());
+        if cfg!(windows) {
+            assert_eq!(found[2].program, "cmd");
+            assert_eq!(found[2].prefix_args, ["/C".to_string(), at("claude.cmd")]);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn known_locations_follow_the_environment() {
+        let with = known_claude_paths(|key| Some(format!("<{key}>")));
+        let without = known_claude_paths(|_| None);
+        assert!(with.len() > without.len());
+        assert!(with.iter().filter(|p| !without.contains(p)).all(|p| p.starts_with('<')));
+    }
 }

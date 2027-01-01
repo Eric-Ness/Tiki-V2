@@ -101,7 +101,6 @@ export function DiagnosticsPanel() {
 
   const runFix = useCallback(
     async (action: FixAction) => {
-      if (!activeProject) return;
       setFixing(action);
       setError(null);
       try {

@@ -48,7 +48,7 @@ jobs:
       - name: Install Rust stable + clippy
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -75,17 +75,18 @@ jobs:
       - name: Build
         run: pnpm build
 
+      # The test steps also fail when any code is left untested.
       - name: Vitest (packages/shared)
-        run: pnpm -C packages/shared test
+        run: pnpm -C packages/shared test:coverage
 
       - name: Vitest (apps/desktop)
-        run: pnpm -C apps/desktop test
+        run: pnpm -C apps/desktop test:coverage
 
       - name: Tests (packages/framework)
-        run: pnpm -C packages/framework test
+        run: pnpm -C packages/framework test:coverage
 
       - name: Cargo test
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: pnpm test:coverage:rust
 
       - name: Cargo clippy
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- --deny warnings

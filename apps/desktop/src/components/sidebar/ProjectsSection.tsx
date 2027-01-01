@@ -26,7 +26,7 @@ const sleep = (ms: number): Promise<void> =>
 function resolveActiveTerminalId(projectId: string): string | null {
   const termState = useTerminalStore.getState();
   const tabs = termState.tabsByProject[projectId] ?? [];
-  const activeTabId = termState.activeTabByProject[projectId] ?? null;
+  const activeTabId = termState.activeTabByProject[projectId];
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   return activeTab?.activeTerminalId ?? null;
 }
@@ -287,10 +287,8 @@ export function ProjectsSection() {
           addProject(selectedPath, folderName);
           const newProjectId = useProjectsStore
             .getState()
-            .projects.find((p) => p.path === selectedPath)?.id;
-          if (newProjectId) {
-            setActiveProject(newProjectId);
-          }
+            .projects.find((p) => p.path === selectedPath)!.id;
+          setActiveProject(newProjectId);
 
           // Surface any non-fatal init warnings as a toast.
           if (warnings.length > 0) {
@@ -308,13 +306,11 @@ export function ProjectsSection() {
           //    the new project isn't focused and its terminal isn't loaded yet,
           //    so a synchronous popup races readiness (#298). The effect above
           //    consumes this once the project is active AND its terminal loads.
-          if (newProjectId) {
-            setPendingCreateRepo({
-              projectId: newProjectId,
-              path: selectedPath,
-              name: folderName,
-            });
-          }
+          setPendingCreateRepo({
+            projectId: newProjectId,
+            path: selectedPath,
+            name: folderName,
+          });
         } catch (err) {
           // init is idempotent, so a retry is safe.
           setError(`Failed to initialize Tiki: ${String(err)}`);

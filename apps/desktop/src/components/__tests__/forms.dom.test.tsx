@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', async () => ({ invoke: (await import('./dom')).invoke }));
@@ -134,6 +134,49 @@ describe('IssueFormModal', () => {
     expect(body().value).toBe('polished');
   });
 
+  it('the AI menu stays open for a click inside it, and needs a description', async () => {
+    await show();
+    type(body(), 'rough');
+    await waitFor(() => expect(button('Enhance with AI').disabled).toBe(false));
+    click('Enhance with AI');
+    fireEvent.mouseDown(screen.getByText('Improve clarity'));
+    expect(screen.queryByRole('menu')).not.toBeNull();
+    type(body(), ' ');
+    fireEvent.click(screen.getByText('Improve clarity'));
+    expect(text('Please add a description before enhancing')).not.toBeNull();
+    expect(calls('enhance_issue_description')).toEqual([]);
+  });
+
+  it('says so when an edit fails, and accepts an emptied body and a valid branch name', async () => {
+    const p = await show({ editingIssue: issue(7, { body: 'old' }) });
+    type(body(), '');
+    type(screen.getByLabelText('Branch'), 'custom');
+    type(screen.getByPlaceholderText('feature/my-branch-name'), 'feature/ok');
+    backend({ edit_github_issue: fail('no rights') });
+    click('Save Changes');
+    await screen.findByText('no rights');
+    expect(calls('edit_github_issue')).toMatchObject([{ number: 7, body: null }]);
+    expect(useToastStore.getState().toasts[0].message).toBe('Failed to update issue');
+    expect(p.onClose).not.toHaveBeenCalled();
+    fireEvent.click(document.querySelector('.issue-form-modal')!);
+    expect(p.onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('dialog'));
+    expect(p.onClose).toHaveBeenCalledOnce();
+  });
+
+  it('shows that the branch is loading, and works when labels and branch cannot be read', async () => {
+    useTikiReleasesStore.setState({ releases: [{ version: 'v2.0', status: 'active', issues: [], createdAt: '' }] as never });
+    const wait = deferred<never>();
+    backend({ fetch_github_labels: fail('offline'), get_current_branch: () => wait.promise, check_claude_cli: true });
+    render(<IssueFormModal isOpen onClose={() => {}} onSuccess={() => {}} />);
+    const branch = screen.getByLabelText<HTMLSelectElement>('Branch');
+    expect([branch.disabled, branch.options[0].textContent]).toEqual([true, 'Loading...']);
+    await act(async () => wait.resolve(Promise.reject('no git') as never));
+    expect([branch.disabled, branch.options[0].textContent]).toEqual([false, 'Current Branch']);
+    expect(text('No labels available')).not.toBeNull();
+    expect([...screen.getByLabelText<HTMLSelectElement>('Add to Release').options].map((o) => o.textContent)).toEqual(['None', 'v2.0']);
+  });
+
   it('works without a project, labels or the Claude CLI', async () => {
     setProjects(null);
     backend({ check_claude_cli: fail('missing') });
@@ -185,6 +228,14 @@ describe('ReleaseDialog', () => {
     type(version, 'v2.0.0-beta.1');
     click('Create');
     expect(p.onSave).toHaveBeenCalledWith({ version: 'v2.0.0-beta.1', status: 'active', issues: [{ number: 2, title: 'Issue 2' }] });
+  });
+
+  it('has no version to suggest, and other keys keep it open', async () => {
+    const p = show({ suggestedVersion: undefined });
+    await screen.findByText('No open issues found');
+    expect(screen.getByLabelText<HTMLInputElement>(/^Version/).value).toBe('');
+    fireEvent.keyDown(document.querySelector('.release-dialog-overlay')!, { key: 'x' });
+    expect(p.onClose).not.toHaveBeenCalled();
   });
 
   it('starts from the given issues, or from the release being edited', () => {
@@ -252,6 +303,32 @@ describe('StateRecoveryDialog', () => {
     expect(text('"a": oops')).not.toBeNull();
     click('Close preview');
     expect(text('"a": oops')).toBeNull();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Preview' })[0]);
+    expect(text(good)).not.toBeNull();
+    expect(document.querySelector('.is-error-line')).toBeNull();
+  });
+
+  it('shows the age and why a backup is unusable, and marks the broken line in its preview', async () => {
+    backend({
+      list_backups: [
+        { filename: 'a.json', timestamp: '2020-01-01T00-00-00', sizeBytes: 10 },
+        { filename: 'b.json', timestamp: '2019-01-01T00-00-00', sizeBytes: 10 },
+      ],
+      read_backup_content: ({ backupFilename }: { backupFilename: string }) => (backupFilename === 'a.json' ? '{\n\n"a": 1\n"b": 2\n}' : fail('denied')()),
+    });
+    render(<StateRecoveryDialog error="bad" tikiPath="/p1/.tiki" onRecovered={() => {}} onDismiss={() => {}} />);
+    await screen.findByText('a.json');
+    expect(screen.queryAllByText(/years ago/)).toHaveLength(2);
+    expect(text(/invalid: denied/)).not.toBeNull();
+    const [first, second] = screen.getAllByRole<HTMLButtonElement>('button', { name: 'Preview' });
+    expect(second.disabled).toBe(true);
+    fireEvent.click(first);
+    const marked = document.querySelectorAll('.is-error-line');
+    expect([...marked].map((l) => l.querySelector('.recovery-preview-gutter')!.textContent)).toEqual(['4']);
+    fireEvent.click(document.querySelector('.recovery-preview')!);
+    expect(text('"a": 1')).not.toBeNull();
+    fireEvent.click(document.querySelector('.recovery-preview-overlay')!);
+    expect(text('"a": 1')).toBeNull();
   });
 
   it('starts fresh only after the exact phrase', async () => {
@@ -302,9 +379,9 @@ describe('PlanEditor', () => {
       { number: 2, title: 'Second', status: 'pending', content: '', verification: [], files: [], addressesCriteria: [], dependencies: [1] },
     ],
   };
-  const show = () => {
+  const show = (p = plan) => {
     const onClose = vi.fn();
-    render(<PlanEditor plan={plan} issueNumber={7} onClose={onClose} />);
+    render(<PlanEditor plan={p} issueNumber={7} onClose={onClose} />);
     return onClose;
   };
   const save = async () => {
@@ -378,6 +455,64 @@ describe('PlanEditor', () => {
     fireEvent.click(button('+ Add Criterion'));
     const ids = screen.getAllByPlaceholderText<HTMLInputElement>('SC1').map((i) => i.value);
     expect(new Set(ids).size).toBe(2);
+  });
+
+  it('numbers a criterion after the highest SC id, ignoring other ids', () => {
+    show({ ...plan, phases: [], successCriteria: [{ id: 'custom', category: '', description: '' }, { id: 'SC4', category: '', description: '' }] });
+    expect(text('No phases defined.')).not.toBeNull();
+    fireEvent.click(button('+ Add Criterion'));
+    expect(screen.getAllByPlaceholderText<HTMLInputElement>('SC1').map((i) => i.value)).toEqual(['custom', 'SC4', 'SC5']);
+    cleanup();
+    show({ ...plan, phases: [{ ...plan.phases[1], dependencies: [] }], successCriteria: [] });
+    expect(text('No success criteria available.')).not.toBeNull();
+    expect(text('No success criteria defined.')).not.toBeNull();
+  });
+
+  it('reports duplicate phase numbers and the first of several bad dependencies', () => {
+    const phase = { ...plan.phases[1], dependencies: [8, 9] };
+    show({ ...plan, phases: [plan.phases[0], phase, { ...plan.phases[0], title: 'Again' }] });
+    expect(text(/3 validation errors/)).not.toBeNull();
+    expect(screen.getAllByText('Duplicate phase number 1')).not.toHaveLength(0);
+    expect(text('Dependency 8 does not reference a known phase')).not.toBeNull();
+    expect(text('Dependency 9 does not reference a known phase')).toBeNull();
+  });
+
+  it('edits one of several list entries, and clears a dependency being typed', () => {
+    show({ ...plan, phases: [plan.phases[0], { ...plan.phases[1], files: ['a', 'b'], dependencies: [1, 1] }] });
+    type(screen.getAllByPlaceholderText('path/to/file')[2], 'c');
+    type(screen.getAllByPlaceholderText('phase number')[0], '');
+    expect(screen.getAllByPlaceholderText<HTMLInputElement>('path/to/file').map((i) => i.value)).toEqual(['a.ts', 'a', 'c']);
+    expect(screen.getAllByPlaceholderText<HTMLInputElement>('phase number').map((i) => i.value)).toEqual(['0', '1']);
+  });
+
+  it('reorders phases by dragging', async () => {
+    show();
+    const titles = () => screen.getAllByPlaceholderText<HTMLInputElement>('Phase title').map((i) => i.value);
+    const handle = (i: number) => screen.getAllByLabelText('Drag to reorder phase')[i];
+    const grab = (i: number) => {
+      fireEvent.pointerDown(handle(i), { clientX: 0, clientY: 0, isPrimary: true, button: 0 });
+      fireEvent.pointerMove(document, { clientX: 0, clientY: 30, isPrimary: true });
+    };
+    const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 60))));
+    // Let go at once: no target yet.
+    act(() => {
+      grab(1);
+      fireEvent.pointerUp(document);
+    });
+    await settle();
+    expect(titles()).toEqual(['First', 'Second']);
+    // jsdom has no layout, so the nearest phase is always the first one.
+    grab(0);
+    await settle();
+    fireEvent.pointerUp(document);
+    await settle();
+    expect(titles()).toEqual(['First', 'Second']);
+    grab(1);
+    await settle();
+    expect(handle(1).closest<HTMLElement>('.plan-editor-phase-card')!.style.opacity).toBe('0.4');
+    fireEvent.pointerUp(document);
+    await settle();
+    expect(titles()).toEqual(['Second', 'First']);
   });
 
   it('stays open with the edits when saving fails', async () => {

@@ -10,6 +10,7 @@ vi.mock('../../utils/updater', () => ({ checkForAppUpdates: vi.fn() }));
 // The shell itself is covered by terminal.dom.test.tsx.
 vi.mock('../terminal', () => ({ TerminalPane: () => <div>terminal pane</div> }));
 
+import { getVersion } from '@tauri-apps/api/app';
 import App from '../../App';
 import { checkForAppUpdates } from '../../utils/updater';
 import { backend, calls, deferred, fail, issue, openTerminal, pr, setProjects } from './dom';
@@ -84,6 +85,23 @@ describe('App', () => {
     expect(screen.queryAllByText('Keyboard Shortcuts').length).toBeGreaterThan(0);
   }, 20_000);
 
+  it('leaves other keys to the page', async () => {
+    await show();
+    fireEvent.keyDown(window, { key: '2' });
+    fireEvent.keyDown(window, { key: '2', ctrlKey: true, altKey: true });
+    expect(fireEvent.keyDown(window, { key: '9', ctrlKey: true })).toBe(true);
+    expect(useLayoutStore.getState().activeView).toBe('terminal');
+    expect(useCommandPaletteStore.getState().isOpen).toBe(false);
+  });
+
+  it('opens the shortcuts from the command palette and closes them', async () => {
+    await show();
+    act(() => useCommandPaletteStore.getState().open());
+    fireEvent.click(await screen.findByText('Keyboard Shortcuts', { selector: '.command-palette-item-title' }));
+    fireEvent.click(await screen.findByTitle('Close (Esc)'));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull());
+  });
+
   it('applies the theme, and follows the system one', async () => {
     const theme = () => document.documentElement.getAttribute('data-theme');
     let changed!: (e: { matches: boolean }) => void;
@@ -92,8 +110,11 @@ describe('App', () => {
     act(() => useSettingsStore.getState().updateAppearance({ theme: 'light' }));
     expect(theme()).toBe('light');
     act(() => useSettingsStore.getState().updateAppearance({ theme: 'system' }));
+    expect(theme()).toBe('light');
     act(() => changed({ matches: true }));
     expect(theme()).toBe('dark');
+    act(() => changed({ matches: false }));
+    expect(theme()).toBe('light');
   });
 
   it('starts Claude in the active terminal', async () => {
@@ -103,6 +124,44 @@ describe('App', () => {
     act(() => void openTerminal());
     await act(async () => void fireEvent.click(button('Start Claude')));
     expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: 'claude --dangerously-skip-permissions\n' }]);
+  });
+
+  it('a dark system starts dark', async () => {
+    window.matchMedia = vi.fn(() => ({ matches: true, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} })) as never;
+    useSettingsStore.getState().updateAppearance({ theme: 'system' });
+    await show();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  });
+
+  it('a dead terminal does not break Start Claude; an unknown version is not shown', async () => {
+    vi.mocked(getVersion).mockRejectedValueOnce(new Error('no tauri'));
+    backend({ write_terminal: fail('no pty') });
+    await show();
+    act(() => void openTerminal());
+    await act(async () => void fireEvent.click(button('Start Claude')));
+    expect(calls('write_terminal')).toHaveLength(1);
+    expect(console.error).toHaveBeenCalledWith('Failed to write to terminal:', 'no pty');
+    expect(text(/^v\d/)).toBeNull();
+  });
+
+  it('without a project no state is read, and terminals use the default group', async () => {
+    setProjects(null, []);
+    backend({ fetch_github_issue_by_number: fail('no repo') });
+    await show();
+    expect(calls('get_state')).toEqual([]);
+    expect(document.querySelector('.footer .path')!.textContent).toBe('');
+    act(() => void openTerminal('default'));
+    await act(async () => void fireEvent.click(button('Start Claude')));
+    expect(calls('write_terminal')).toHaveLength(1);
+    await select(7, null);
+    expect(calls('fetch_github_issue_by_number')).toEqual([{ number: 7, projectPath: null }]);
+  });
+
+  it('the recovery dialog can be dismissed', async () => {
+    backend({ get_state: fail('expected value at line 1'), list_backups: [] });
+    await show();
+    await act(async () => void fireEvent.click(await screen.findByLabelText('Dismiss recovery dialog')));
+    expect(text('State Recovery')).toBeNull();
   });
 
   it('offers recovery for an unreadable state file, and loads it after a restore', async () => {
@@ -163,6 +222,34 @@ describe('App', () => {
       await act(async () => slow.resolve(issue(9)));
       expect(title()).toBe('Issue 9');
       await select(10, null); // the fetch fails: still not issue 9
+    });
+
+    it('an answer that arrives after another issue was picked is ignored', async () => {
+      const slow = deferred<unknown>();
+      backend({ fetch_github_issue_by_number: () => slow.promise });
+      await show();
+      await select(9, null);
+      await select(1);
+      await act(async () => slow.resolve(issue(9)));
+      expect(title()).toBe('Issue 1');
+    });
+
+    it('shows releases of both kinds', async () => {
+      backend({
+        fetch_github_releases: [{ tagName: 'v1.0', name: 'First', body: 'gh notes', publishedAt: '2026-01-01T00:00:00Z', isPrerelease: false, isDraft: false, url: 'u' }],
+        load_tiki_releases: [{ version: 'v2.0', name: 'Second', status: 'active', issues: [], createdAt: '2026-01-01T00:00:00Z' }],
+      });
+      await show();
+      await act(async () => useDetailStore.getState().setSelectedRelease('v1.0'));
+      await waitFor(() => expect(detail().textContent).toContain('First'));
+      await act(async () => useDetailStore.getState().setSelectedTikiRelease('v2.0'));
+      await waitFor(() => expect(detail().textContent).toContain('v2.0'));
+    });
+
+    it('a pull request that left the list shows the hint', async () => {
+      await show();
+      await act(async () => useDetailStore.getState().setSelectedPr(99));
+      expect(title()).toBeNull();
     });
 
     it('shows pull requests and research, else a hint', async () => {

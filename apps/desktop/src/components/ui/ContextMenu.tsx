@@ -174,12 +174,10 @@ export function ContextMenu({ isOpen, position, items, onClose }: ContextMenuPro
         case 'Enter':
         case ' ': {
           e.preventDefault();
-          if (focusIndex >= 0 && focusIndex < actionableItems.length) {
-            const item = actionableItems[focusIndex];
-            if (!item.disabled) {
-              onClose();
-              item.onClick();
-            }
+          const item = actionableItems[focusIndex];
+          if (item && !item.disabled) {
+            onClose();
+            item.onClick();
           }
           break;
         }
@@ -256,10 +254,8 @@ export function ContextMenu({ isOpen, position, items, onClose }: ContextMenuPro
               role="menuitem"
               disabled={entry.disabled}
               onClick={() => {
-                if (!entry.disabled) {
-                  onClose();
-                  entry.onClick();
-                }
+                onClose();
+                entry.onClick();
               }}
               onMouseEnter={() => setFocusIndex(currentIndex)}
             >

@@ -11,6 +11,7 @@ import {
 import type { WorkContext } from '../../components/work';
 import {
   EMPTY_ACTIVE_WORK,
+  bumpAllPlanNonces,
   resetTikiRequestTracking,
   runGuardedLoad,
   switchTikiProject,
@@ -376,4 +377,54 @@ describe('fingerprint poll (watcher stopped)', () => {
     expect(reloads).toEqual([{ state: true, plans: false, releases: false, research: false }]);
     resync.stop();
   });
+});
+
+describe('resync trouble', () => {
+  const start = async (deps: Partial<Parameters<typeof startTikiResync>[0]>) => {
+    vi.useFakeTimers();
+    const reloads: Array<[FingerprintDiff, string]> = [];
+    const { env } = fakeEnv();
+    const resync = startTikiResync(
+      { fetchFingerprint: async () => fp(), reload: (d, r) => void reloads.push([d, r]), isStale: noStale, ...deps },
+      env,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    reloads.length = 0;
+    return { resync, reloads };
+  };
+
+  it('when the fingerprint fails, a poll reads nothing but focus still re-reads the essentials', async () => {
+    const { resync, reloads } = await start({ fetchFingerprint: async () => Promise.reject(new Error('busy')) });
+    await resync.check('poll');
+    expect(reloads).toEqual([]);
+    await resync.check('focus');
+    expect(reloads).toEqual([[{ state: true, plans: false, releases: true, research: false }, 'focus']]);
+    resync.stop();
+    await resync.check('focus');
+    expect(reloads).toHaveLength(1);
+  });
+
+  it('retries releases and research while they are stale', async () => {
+    const { resync, reloads } = await start({ isStale: () => ({ state: false, releases: true, research: true }) });
+    await resync.check('poll');
+    expect(reloads).toEqual([[{ state: false, plans: false, releases: true, research: true }, 'poll']]);
+    resync.stop();
+  });
+});
+
+describe('bumpAllPlanNonces', () => {
+  it('re-derives every tracked issue and every issue with a plan, but no release', () => {
+    useTikiStateStore.setState({
+      activeWork: { 'issue:1': issue(1), 'release:v1': { type: 'release', release: { version: 'v1' } } as unknown as WorkContext },
+      planNonces: { 2: 4 },
+    });
+    bumpAllPlanNonces();
+    expect(useTikiStateStore.getState().planNonces).toEqual({ 1: 1, 2: 5 });
+  });
+});
+
+it('reads without a project are sequenced under their own key', async () => {
+  switchTikiProject(null);
+  await runGuardedLoad('state', null, async () => stateWith(6), syncTikiStateStore);
+  expect(activeKeys()).toEqual(['issue:6']);
 });

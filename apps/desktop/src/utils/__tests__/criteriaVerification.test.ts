@@ -227,3 +227,23 @@ describe("abandoned criteria (plan.mjs abandon)", () => {
     expect(sc2.abandoned).toBeNull();
   });
 });
+
+describe("evidence wording", () => {
+  const now = Date.parse("2026-12-15T12:00:00Z");
+  const row = (criterion: object) =>
+    deriveCriteriaChecklist(mkPlan({ successCriteria: [{ id: "SC1", description: "x", ...criterion }] }))[0];
+  const ev = { method: "check", passed: false, ts: "2026-12-15T11:59:30Z" };
+
+  it.each([
+    ["a fresh failure with an exit code", { kind: "auto", evidence: { ...ev, exitCode: 2 } }, "failed just now (exit 2)"],
+    ["exit 0 with the wrong output", { kind: "auto", evidence: { ...ev, exitCode: 0 } }, "failed just now (output did not match)"],
+    ["no exit code recorded", { kind: "auto", evidence: ev }, "failed just now (output did not match)"],
+    ["a timeout", { kind: "auto", evidence: { ...ev, timedOut: true } }, "failed just now (timed out)"],
+    ["only a red run", { kind: "auto", redEvidence: ev }, "failing (red), not re-run"],
+    ["an unsigned confirmation", { kind: "manual", evidence: { ...ev, method: "manual", passed: true } }, "confirmed just now"],
+    ["an unsigned abandonment", { kind: "auto", abandoned: { reason: "no runner" } }, "abandoned: no runner"],
+    ["an unreadable date", { kind: "auto", evidence: { ...ev, ts: "soon", timedOut: true } }, "failed soon (timed out)"],
+  ])("%s", (_name, criterion, text) => {
+    expect(evidenceSummary(row(criterion), now)).toBe(text);
+  });
+});

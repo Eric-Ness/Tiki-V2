@@ -19,12 +19,10 @@ function getReleaseStatus(release: GitHubRelease): string {
 
 export function ReleaseDetail({ release }: ReleaseDetailProps) {
   const status = getReleaseStatus(release);
-  const badgeClass = statusBadgeStyles[status] || statusBadgeStyles.completed;
+  const badgeClass = statusBadgeStyles[status];
 
   const handleOpenInGitHub = () => {
-    if (release.url) {
-      window.open(release.url, "_blank");
-    }
+    window.open(release.url, "_blank");
   };
 
   return (

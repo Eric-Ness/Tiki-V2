@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   createLeaf,
+  findLeafByTerminalId,
   firstLeafId,
   getTerminalIds,
   regenerateLeafIds,
@@ -29,6 +30,10 @@ const horizontalSplit = (children: SplitTreeNode[], sizes = [50, 50]): SplitNode
 describe('createLeaf', () => {
   it('produces a leaf with the given terminal id', () => {
     expect(createLeaf('t1')).toEqual({ type: 'terminal', terminalId: 't1' });
+  });
+
+  it('carries the command to resume when there is one', () => {
+    expect(createLeaf('t1', 'claude')).toEqual({ type: 'terminal', terminalId: 't1', lastCommand: 'claude' });
   });
 });
 
@@ -165,5 +170,13 @@ describe('firstLeafId', () => {
   it('returns the leftmost leaf id in a nested split', () => {
     const tree = horizontalSplit([horizontalSplit([leaf('left'), leaf('right')]), leaf('outer')]);
     expect(firstLeafId(tree)).toBe('left');
+  });
+});
+
+describe('findLeafByTerminalId', () => {
+  it('finds nested leaves and returns undefined for an unknown id', () => {
+    const tree = horizontalSplit([leaf('a'), horizontalSplit([leaf('b'), leaf('c')])]);
+    expect(findLeafByTerminalId(tree, 'c')).toEqual(leaf('c'));
+    expect(findLeafByTerminalId(tree, 'x')).toBeUndefined();
   });
 });

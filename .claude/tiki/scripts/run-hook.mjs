@@ -68,6 +68,7 @@ import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { findRepoRoot } from "./state.mjs";
 
 // The canonical set of lifecycle hook names. Used for validation and for the
 // default-script fallback. Mirrors docs/HOOKS.md's hook table.
@@ -124,68 +125,15 @@ function debugLog(enabled, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// Worktree-aware .tiki resolution. Identical algorithm to state.mjs's
-// resolveTikiPath so a hook fired from a worktree CWD reads the main repo's
-// registry, matching where state.json lives.
+// Worktree-aware .tiki resolution: the same rule as state.mjs's resolveTikiPath
+// (without its stderr note), so a hook fired from a worktree CWD reads the main
+// repo's registry, matching where state.json lives.
 // ---------------------------------------------------------------------------
 
 function resolveTikiPath(override) {
   if (override) return path.resolve(override);
-
   const cwd = process.cwd();
-  const naive = path.join(cwd, ".tiki");
-
-  let dir = cwd;
-  let resolved = null;
-  while (true) {
-    const gitEntry = path.join(dir, ".git");
-    if (fs.existsSync(gitEntry)) {
-      let stat;
-      try {
-        stat = fs.statSync(gitEntry);
-      } catch {
-        stat = null;
-      }
-      if (stat && stat.isDirectory()) {
-        resolved = path.join(dir, ".tiki");
-      } else if (stat && stat.isFile()) {
-        try {
-          const content = fs.readFileSync(gitEntry, "utf-8");
-          const firstLine = content.split(/\r?\n/, 1)[0] || "";
-          const match = firstLine.match(/^gitdir:\s*(.+)$/);
-          if (match) {
-            const gitDirPath = match[1].trim();
-            const worktreesIdx = gitDirPath.search(/[\\/]worktrees[\\/]/);
-            if (worktreesIdx !== -1) {
-              const mainGitDir = gitDirPath.slice(0, worktreesIdx);
-              const mainRepoRoot = path.dirname(mainGitDir);
-              resolved = path.join(mainRepoRoot, ".tiki");
-            } else {
-              resolved = path.join(dir, ".tiki");
-            }
-          } else {
-            resolved = path.join(dir, ".tiki");
-          }
-        } catch {
-          resolved = path.join(dir, ".tiki");
-        }
-      } else {
-        resolved = path.join(dir, ".tiki");
-      }
-      break;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
-  }
-
-  if (resolved === null) {
-    return naive;
-  }
-
-  return resolved;
+  return path.join(findRepoRoot(cwd) ?? cwd, ".tiki");
 }
 
 // ---------------------------------------------------------------------------
@@ -416,15 +364,8 @@ function main() {
 }
 
 // Only run main() when invoked directly as a CLI, not when imported by tests.
-const isCliEntry = (() => {
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : null;
-    return entryFile !== null && path.resolve(thisFile) === entryFile;
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   main();

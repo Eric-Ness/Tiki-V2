@@ -59,7 +59,7 @@ export function TerminalPane() {
     hasInitialized.current = false;
   }, [projectId]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts. There is always a tab: the store replaces the last one when it closes.
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
     const modifier = isMac ? e.metaKey : e.ctrlKey;
@@ -92,9 +92,7 @@ export function TerminalPane() {
       e.preventDefault();
       const currentIndex = tabs.findIndex(t => t.id === activeTabId);
       const nextIndex = (currentIndex + 1) % tabs.length;
-      if (tabs[nextIndex]) {
-        setActiveTab(tabs[nextIndex].id);
-      }
+      setActiveTab(tabs[nextIndex].id);
       return;
     }
 
@@ -103,9 +101,7 @@ export function TerminalPane() {
       e.preventDefault();
       const currentIndex = tabs.findIndex(t => t.id === activeTabId);
       const prevIndex = currentIndex <= 0 ? tabs.length - 1 : currentIndex - 1;
-      if (tabs[prevIndex]) {
-        setActiveTab(tabs[prevIndex].id);
-      }
+      setActiveTab(tabs[prevIndex].id);
       return;
     }
 
@@ -113,8 +109,8 @@ export function TerminalPane() {
     if ((e.key === 'h' || e.key === 'H') && e.shiftKey) {
       e.preventDefault();
       const activeTab = tabs.find(t => t.id === activeTabId);
-      if (activeTab && activeTabId) {
-        splitTerminal(activeTabId, activeTab.activeTerminalId, 'horizontal');
+      if (activeTab) {
+        splitTerminal(activeTab.id, activeTab.activeTerminalId, 'horizontal');
       }
       return;
     }
@@ -123,8 +119,8 @@ export function TerminalPane() {
     if (e.key === '|' && e.shiftKey) {
       e.preventDefault();
       const activeTab = tabs.find(t => t.id === activeTabId);
-      if (activeTab && activeTabId) {
-        splitTerminal(activeTabId, activeTab.activeTerminalId, 'vertical');
+      if (activeTab) {
+        splitTerminal(activeTab.id, activeTab.activeTerminalId, 'vertical');
       }
       return;
     }
@@ -149,7 +145,7 @@ export function TerminalPane() {
           again, so a project switch re-sizes correctly with no extra wiring.
         */}
         {Object.entries(tabsByProject).map(([groupProjectId, groupTabs]) => {
-          const groupActiveTabId = activeTabByProject[groupProjectId] ?? null;
+          const groupActiveTabId = activeTabByProject[groupProjectId];
           return (
             <div
               key={groupProjectId}

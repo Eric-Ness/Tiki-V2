@@ -107,9 +107,7 @@ export interface ConfigValidationResult {
  * problems.
  */
 function relaxAdditionalProperties(node: ConfigSchema): ConfigSchema {
-  const clone: ConfigSchema = Array.isArray(node)
-    ? (node as unknown as ConfigSchema)
-    : { ...node };
+  const clone: ConfigSchema = { ...node };
 
   if (clone.additionalProperties === false) {
     clone.additionalProperties = true;
@@ -155,7 +153,7 @@ function resolveRef(root: ConfigSchema, ref: string): ConfigSchema | null {
       return null;
     }
   }
-  return (node as ConfigSchema) ?? null;
+  return node as ConfigSchema;
 }
 
 /**
@@ -241,11 +239,10 @@ export function validateConfig(data: unknown): ConfigValidationResult {
   }
 
   const errors: string[] = [];
-  const valid = configValidator(data);
-  if (!valid && configValidator.errors) {
-    for (const err of configValidator.errors) {
-      const where = err.instancePath || '/';
-      errors.push(`${where}: ${err.message ?? 'invalid'}`);
+  if (!configValidator(data)) {
+    // Ajv always sets `errors` after a failed run.
+    for (const err of configValidator.errors!) {
+      errors.push(`${err.instancePath || '/'}: ${err.message}`);
     }
   }
 
@@ -270,7 +267,7 @@ export function validateState(data: unknown): ValidationResult<TikiState> {
   if (valid) {
     return { valid: true, data: data as TikiState };
   }
-  return { valid: false, errors: stateValidator.errors ?? [] };
+  return { valid: false, errors: stateValidator.errors! };
 }
 
 /**
@@ -288,7 +285,7 @@ export function validatePlan(data: unknown): ValidationResult<TikiPlan> {
   if (valid) {
     return { valid: true, data: data as TikiPlan };
   }
-  return { valid: false, errors: planValidator.errors ?? [] };
+  return { valid: false, errors: planValidator.errors! };
 }
 
 /**
@@ -311,7 +308,7 @@ export function assertValidState(data: unknown): asserts data is TikiState {
   const result = validateState(data);
   if (!result.valid) {
     throw new Error(
-      `Invalid state:\n${formatValidationErrors(result.errors ?? [])}`
+      `Invalid state:\n${formatValidationErrors(result.errors!)}`
     );
   }
 }
@@ -323,7 +320,7 @@ export function assertValidPlan(data: unknown): asserts data is TikiPlan {
   const result = validatePlan(data);
   if (!result.valid) {
     throw new Error(
-      `Invalid plan:\n${formatValidationErrors(result.errors ?? [])}`
+      `Invalid plan:\n${formatValidationErrors(result.errors!)}`
     );
   }
 }

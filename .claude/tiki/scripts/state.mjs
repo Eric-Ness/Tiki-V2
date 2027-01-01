@@ -339,73 +339,38 @@ function resolveTikiPath(override) {
   if (override) return path.resolve(override);
 
   const cwd = process.cwd();
-  const naive = path.join(cwd, ".tiki");
-
-  // Walk upward looking for `.git`.
-  let dir = cwd;
-  let resolved = null;
-  while (true) {
-    const gitEntry = path.join(dir, ".git");
-    if (fs.existsSync(gitEntry)) {
-      let stat;
-      try {
-        stat = fs.statSync(gitEntry);
-      } catch {
-        stat = null;
-      }
-      if (stat && stat.isDirectory()) {
-        // Normal repo root.
-        resolved = path.join(dir, ".tiki");
-      } else if (stat && stat.isFile()) {
-        // Worktree marker: read the gitdir pointer.
-        try {
-          const content = fs.readFileSync(gitEntry, "utf-8");
-          const firstLine = content.split(/\r?\n/, 1)[0] || "";
-          const match = firstLine.match(/^gitdir:\s*(.+)$/);
-          if (match) {
-            const gitDirPath = match[1].trim();
-            // Find `/worktrees/<name>` segment and strip it to find main .git.
-            const worktreesIdx = gitDirPath.search(/[\\/]worktrees[\\/]/);
-            if (worktreesIdx !== -1) {
-              const mainGitDir = gitDirPath.slice(0, worktreesIdx);
-              const mainRepoRoot = path.dirname(mainGitDir);
-              resolved = path.join(mainRepoRoot, ".tiki");
-            } else {
-              // Unrecognized .git file format - treat dir as repo root.
-              resolved = path.join(dir, ".tiki");
-            }
-          } else {
-            resolved = path.join(dir, ".tiki");
-          }
-        } catch {
-          resolved = path.join(dir, ".tiki");
-        }
-      } else {
-        // Some other entry type — bail to naive fallback.
-        resolved = path.join(dir, ".tiki");
-      }
-      break;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      // Hit filesystem root with no .git found.
-      break;
-    }
-    dir = parent;
-  }
-
-  if (resolved === null) {
-    // No `.git` ancestor — preserve legacy non-repo behavior.
-    return naive;
-  }
-
-  if (path.resolve(resolved) !== path.resolve(naive)) {
+  // No `.git` ancestor: preserve legacy non-repo behavior (<cwd>/.tiki).
+  const resolved = path.join(findRepoRoot(cwd) ?? cwd, ".tiki");
+  if (path.resolve(resolved) !== path.join(cwd, ".tiki")) {
     process.stderr.write(
       `state.mjs: resolved tikiPath from worktree to ${resolved}\n`
     );
   }
-
   return resolved;
+}
+
+/**
+ * Steps 2-3 of resolveTikiPath: the root of the repo `start` is in (the MAIN
+ * repo for a linked worktree), or null outside a repo. An unreadable or
+ * unrecognized `.git` file counts as a normal repo root.
+ */
+export function findRepoRoot(start) {
+  let dir = start;
+  while (!fs.existsSync(path.join(dir, ".git"))) {
+    if (path.dirname(dir) === dir) return null;
+    dir = path.dirname(dir);
+  }
+  const gitEntry = path.join(dir, ".git");
+  try {
+    if (fs.statSync(gitEntry).isFile()) {
+      const [firstLine] = fs.readFileSync(gitEntry, "utf-8").split(/\r?\n/, 1);
+      const pointer = /^gitdir:\s*(.+?)[\\/]worktrees[\\/]/.exec(firstLine);
+      if (pointer) return path.dirname(pointer[1]);
+    }
+  } catch {
+    /* unreadable: treat dir as the repo root */
+  }
+  return dir;
 }
 
 function readState(tikiPath) {
@@ -457,17 +422,18 @@ const RENAME_BACKOFF_MS = [10, 20, 40, 80, 160, 320, 640];
 function renameWithRetry(from, to, opts = {}) {
   const rename = opts.renameSync ?? fs.renameSync;
   const sleep = opts.sleep ?? sleepSync;
-  for (let attempt = 0; ; attempt++) {
+  let attempt = 0;
+  for (; attempt < RENAME_BACKOFF_MS.length; attempt++) {
     try {
       rename(from, to);
       return attempt;
     } catch (e) {
-      if (!RETRYABLE_RENAME_CODES.has(e?.code) || attempt >= RENAME_BACKOFF_MS.length) {
-        throw e;
-      }
+      if (!RETRYABLE_RENAME_CODES.has(e?.code)) throw e;
       sleep(RENAME_BACKOFF_MS[attempt]);
     }
   }
+  rename(from, to);
+  return attempt;
 }
 
 function writeStateAtomic(tikiPath, state, opts = {}) {
@@ -571,16 +537,13 @@ function withStateLock(tikiPath, fn, opts = {}) {
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > STALE_MS) {
-          try {
-            fs.unlinkSync(lockPath);
-          } catch {
-            /* another writer beat us to it */
-          }
+          fs.unlinkSync(lockPath);
           continue;
         }
-      } catch {
-        // Lock vanished between open and stat — retry immediately.
-        continue;
+      } catch (e) {
+        // Lock vanished (or another writer stole it) — retry immediately. A
+        // lock that cannot be removed falls through to the bounded wait.
+        if (e.code === "ENOENT") continue;
       }
       if (Date.now() - start > MAX_WAIT_MS) {
         if (lenient) return undefined;
@@ -826,7 +789,7 @@ function handleTransition(args) {
       toStep: toStep || null,
       phase,
       parallelExecution: null, // not exposed via CLI yet — Rust IPC is canonical for parallel groups
-      parentRelease: parentRelease !== undefined ? parentRelease : undefined,
+      parentRelease,
       issue,
       release,
       reopen: args.reopen === true,
@@ -1316,7 +1279,7 @@ function handleJournal(args) {
     }
     process.stdout.write(JSON.stringify(entry) + "\n");
   } catch (e) {
-    journalWarn(e && e.message ? e.message : String(e));
+    journalWarn(e.message);
   }
 }
 
@@ -2518,7 +2481,6 @@ function parseIssueRef(raw) {
 
 /** Idempotent history append (filter the same number, unshift the record). */
 function recordIssueInHistory(state, record) {
-  state.history = state.history || {};
   const prior = Array.isArray(state.history.recentIssues) ? state.history.recentIssues : [];
   state.history.recentIssues = [record, ...prior.filter((r) => !(r && r.number === record.number))];
   state.history.lastCompletedIssue = record;
@@ -2763,14 +2725,14 @@ function archiveReleaseDef(tikiPath, version, opts = {}) {
 /**
  * Append (or replace) the history.recentReleases record for an archived
  * release def (#317). Issues come from the def; completedAt from the def's
- * archived completedAt unless overridden. Returns the record, or null when no
- * def could be read (dry-run of a not-yet-archived def reads the active one).
+ * archived completedAt unless overridden. Returns the record. A dry-run of a
+ * not-yet-archived def reads the active one; an unreadable def records no issues.
  */
 function recordArchivedReleaseHistory(tikiPath, version, res, opts = {}) {
   const defFile = opts.dryRun ? res.from || res.to : res.to;
   let def = {};
   try {
-    if (defFile) def = JSON.parse(fs.readFileSync(defFile, "utf-8"));
+    def = JSON.parse(fs.readFileSync(defFile, "utf-8"));
   } catch {
     def = {};
   }
@@ -2781,7 +2743,7 @@ function recordArchivedReleaseHistory(tikiPath, version, res, opts = {}) {
     version,
     issues,
     completedAt: opts.completedAt || def.completedAt || new Date().toISOString(),
-    ...(opts.tag ? { tag: opts.tag } : {}),
+    tag: opts.tag,
   };
   if (opts.dryRun) return record;
   const state = readState(tikiPath);
@@ -2939,14 +2901,12 @@ function handleRelease(args) {
       // #317: record the release in history in the same locked call, like the
       // reconciler's derived teardown does. Idempotent (replaces any prior
       // record for this version), so re-running archive is safe.
-      const historyRecord = recordArchivedReleaseHistory(tikiPath, version, res, {
+      recordArchivedReleaseHistory(tikiPath, version, res, {
         tag: typeof args.tag === "string" ? args.tag : version,
         completedAt,
         dryRun,
       });
-      line = `release:${version} def=${res.status}${res.to ? ` file=${res.to}` : ""} history=${
-        historyRecord ? "recorded" : "skipped"
-      }${dryRun ? " [dry-run]" : ""}`;
+      line = `release:${version} def=${res.status} file=${res.to} history=recorded${dryRun ? " [dry-run]" : ""}`;
     };
     if (dryRun) apply();
     else withStateLock(tikiPath, apply);
@@ -3015,15 +2975,8 @@ function main() {
 // imported as a module by tests. We compare the resolved entry script
 // against this module's URL.
 import { fileURLToPath } from "node:url";
-const isCliEntry = (() => {
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : null;
-    return entryFile !== null && path.resolve(thisFile) === entryFile;
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   main();

@@ -634,7 +634,6 @@ function typeOk(type, v) {
 }
 
 function formatOk(format, v) {
-  if (typeof v !== "string") return true;
   if (format === "date-time") {
     return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.test(v) && !Number.isNaN(Date.parse(v));
   }
@@ -906,12 +905,8 @@ export function outputTail(text) {
 }
 
 function gitOut(args, cwd) {
-  try {
-    const r = spawnSync("git", args, { cwd, encoding: "utf-8", windowsHide: true, timeout: 10000 });
-    return r.status === 0 && typeof r.stdout === "string" && r.stdout.trim() !== "" ? r.stdout.trim() : undefined;
-  } catch {
-    return undefined;
-  }
+  const r = spawnSync("git", args, { cwd, encoding: "utf-8", windowsHide: true, timeout: 10000 });
+  return (r.status === 0 && r.stdout.trim()) || undefined;
 }
 
 /** Where checks run: --cwd, else the git toplevel of the cwd (a worktree's own root), else the cwd. */
@@ -1003,13 +998,13 @@ export function runCheck(check, { cwd, timeoutSeconds, maxOutputBytes, shell = t
     timeout: perCheck * 1000 + 60000,
   });
   try {
-    result = JSON.parse(sup.stdout);
+    result = JSON.parse(sup.stdout || "");
   } catch {
     result = { code: -1, timedOut: sup.error?.code === "ETIMEDOUT", capped: false, error: sup.error?.message ?? (sup.stderr || "check supervisor failed"), output: "" };
   }
   const timedOut = result.timedOut === true || result.capped === true;
-  const output = stripAnsi(String(result.output ?? ""));
-  const exitCode = timedOut ? -1 : typeof result.code === "number" ? result.code : -1;
+  const output = stripAnsi(result.output);
+  const exitCode = timedOut ? -1 : result.code;
   const parsed = parseExpect(check.expect);
   const matched = !parsed.error && parsed.test(output);
   let note = "";
@@ -1462,15 +1457,8 @@ function main() {
 }
 
 import { fileURLToPath } from "node:url";
-const isCliEntry = (() => {
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : null;
-    return entryFile !== null && path.resolve(thisFile) === entryFile;
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   main();

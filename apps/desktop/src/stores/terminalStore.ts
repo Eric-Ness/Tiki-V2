@@ -242,7 +242,7 @@ export const useTerminalStore = create<TerminalStore>()(
           if (activeTabId === id) {
             const removedIndex = tabs.findIndex((t) => t.id === id);
             const newIndex = Math.max(0, removedIndex - 1);
-            newActiveId = newTabs[newIndex]?.id ?? newTabs[0]?.id ?? null;
+            newActiveId = newTabs[newIndex].id;
           }
 
           return {
@@ -337,7 +337,8 @@ export const useTerminalStore = create<TerminalStore>()(
           const projectId = getProjectId();
           const tabs = state.tabsByProject[projectId] ?? [];
           const tab = tabs.find((t) => t.id === tabId);
-          if (!tab) return state;
+          const leaf = tab && findLeafByTerminalId(tab.splitRoot, terminalId);
+          if (!leaf) return state;
 
           const newTerminalId = generateId();
           const splitNode: SplitNode = {
@@ -345,10 +346,7 @@ export const useTerminalStore = create<TerminalStore>()(
             id: generateSplitId(),
             direction,
             // Keep the leaf itself: it holds the command to resume after a restart.
-            children: [
-              findLeafByTerminalId(tab.splitRoot, terminalId) ?? createLeaf(terminalId),
-              createLeaf(newTerminalId),
-            ],
+            children: [leaf, createLeaf(newTerminalId)],
             sizes: [50, 50],
           };
 
@@ -397,8 +395,7 @@ export const useTerminalStore = create<TerminalStore>()(
           // Update active terminal if we closed it
           let newActiveTerminalId = tab.activeTerminalId;
           if (tab.activeTerminalId === terminalId) {
-            const remainingTerminals = getTerminalIds(newSplitRoot);
-            newActiveTerminalId = remainingTerminals[0] ?? tab.activeTerminalId;
+            newActiveTerminalId = firstLeafId(newSplitRoot);
           }
 
           return {
@@ -519,11 +516,10 @@ export const useTerminalStore = create<TerminalStore>()(
           // Migrate from flat {tabs, activeTabId} to project-keyed maps
           const old = persistedState as { tabs?: TerminalTab[]; activeTabId?: string | null };
           const projectId = useProjectsStore.getState().activeProjectId ?? 'default';
-          const tabs = (old.tabs ?? []).map((tab) => ({
-            ...tab,
-            splitRoot: tab.splitRoot ?? createLeaf(tab.activeTerminalId || generateId()),
-            activeTerminalId: tab.activeTerminalId || (tab.splitRoot?.type === 'terminal' ? tab.splitRoot.terminalId : generateId()),
-          }));
+          const tabs = (old.tabs ?? []).map((tab) => {
+            const splitRoot = tab.splitRoot ?? createLeaf(tab.activeTerminalId || generateId());
+            return { ...tab, splitRoot, activeTerminalId: tab.activeTerminalId || firstLeafId(splitRoot) };
+          });
           return {
             tabsByProject: { [projectId]: tabs },
             activeTabByProject: { [projectId]: old.activeTabId ?? null },

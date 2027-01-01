@@ -427,7 +427,7 @@ export function IssueDetail({ issue, work, stale }: IssueDetailProps) {
                   style={{ width: `${(progress.done / progress.total) * 100}%` }}
                 />
               </div>
-              {loadingPlan && work !== null && (
+              {loadingPlan && (
                 <div className="detail-phase-list" aria-busy="true">
                   {Array.from({ length: 3 }, (_, i) => (
                     <Skeleton key={i} height={28} />

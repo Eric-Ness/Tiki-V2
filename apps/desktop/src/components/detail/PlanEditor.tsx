@@ -467,7 +467,6 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
   }, [errors]);
 
   async function handleSave() {
-    if (errors.length > 0) return;
     setIsSaving(true);
     setSaveError(null);
     try {
@@ -488,7 +487,6 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
       setDraft((d) => {
         const oldIdx = d.phases.findIndex((p) => p.number === active.id);
         const newIdx = d.phases.findIndex((p) => p.number === over.id);
-        if (oldIdx < 0 || newIdx < 0) return d;
         return { ...d, phases: arrayMove(d.phases, oldIdx, newIdx) };
       });
     }
@@ -627,6 +625,7 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
     itemIdx: number,
     rawValue: string,
   ) {
+    // A number input reports unfinished text as "", which becomes the placeholder 0.
     const parsed = Number(rawValue);
     setDraft((d) => ({
       ...d,
@@ -634,9 +633,8 @@ export function PlanEditor({ plan, issueNumber, onClose }: PlanEditorProps) {
         i === phaseIdx
           ? {
               ...p,
-              // Store NaN as 0 placeholder while typing; commit-time skip handled at save time.
               dependencies: p.dependencies.map((dep, j) =>
-                j === itemIdx ? (Number.isFinite(parsed) ? parsed : 0) : dep,
+                j === itemIdx ? parsed : dep,
               ),
             }
           : p,

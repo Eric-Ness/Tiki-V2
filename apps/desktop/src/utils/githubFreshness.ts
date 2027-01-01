@@ -8,7 +8,7 @@
  * App.tsx. Kept pure (no React, no DOM) so the policy is unit-tested directly.
  */
 
-import { severityFor, type RateLimitStatus } from '../components/RateLimitIndicator';
+import { severityFor, type RateLimitStatus } from './rateLimit';
 
 /** Never poll faster than this, even if a smaller interval is configured. */
 export const MIN_POLL_SECONDS = 60;

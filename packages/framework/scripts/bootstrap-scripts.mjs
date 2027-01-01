@@ -50,10 +50,12 @@ function warn(msg) {
 /** `start` or its nearest parent holding `entry`; the home folder never counts as a parent. */
 function nearestWith(entry, start) {
   const home = resolve(homedir());
-  for (let dir = start; ; dir = dirname(dir)) {
-    if ((dir === start || dir !== home) && existsSync(join(dir, entry))) return dir;
+  let dir = start;
+  while ((dir === home && dir !== start) || !existsSync(join(dir, entry))) {
     if (dirname(dir) === dir) return null;
+    dir = dirname(dir);
   }
+  return dir;
 }
 
 /**
@@ -87,10 +89,10 @@ function bootstrap() {
 
   // Plugin version drives the idempotency marker. Tolerate absence/garbage —
   // we still deliver the scripts, just with a degraded marker value.
-  let version = null;
+  let version;
   try {
     const pluginJson = join(pluginRoot, '.claude-plugin', 'plugin.json');
-    version = JSON.parse(readFileSync(pluginJson, 'utf8')).version ?? null;
+    version = JSON.parse(readFileSync(pluginJson, 'utf8')).version;
   } catch {
     /* fall through to the degraded warning below */
   }
@@ -128,6 +130,6 @@ try {
   bootstrap();
 } catch (e) {
   // SessionStart must never fail the session — warn and exit 0.
-  warn(`failed: ${e && e.message ? e.message : String(e)}`);
+  warn(`failed: ${e.message}`);
 }
 process.exitCode = 0;

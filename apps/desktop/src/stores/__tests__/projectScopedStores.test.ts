@@ -98,6 +98,26 @@ describe('detailStore: one thing selected at a time, per project', () => {
 describe('kanbanStore', () => {
   const s = () => useKanbanStore.getState();
 
+  it('uses the "default" project when none is open', () => {
+    s().setReleaseFilter('v1');
+    useDetailStore.getState().setSelectedIssue(3);
+    expect(s().releaseFilterByProject).toEqual({ default: 'v1' });
+    expect(useDetailStore.getState().selectionByProject.default.selectedIssue).toBe(3);
+  });
+
+  it('migrates old data with missing fields, and takes newer data as it is', async () => {
+    const load = async (version: number, state: unknown) => {
+      storage.set('tiki-kanban', JSON.stringify({ version, state }));
+      await useKanbanStore.persist.rehydrate();
+    };
+    await load(1, {});
+    expect(s().releaseFilterByProject).toEqual({ default: null });
+    await load(2, {});
+    expect(s().releaseFilterByProject).toEqual({});
+    await load(99, { releaseFilterByProject: { p1: 'v9' }, orderByColumnByProject: { p1: { open: [4] } } });
+    expect(s().orderByColumnByProject).toEqual({ p1: { open: [4] } });
+  });
+
   it('filters and column orders are per project', () => {
     use('p1');
     s().setReleaseFilter('v1');

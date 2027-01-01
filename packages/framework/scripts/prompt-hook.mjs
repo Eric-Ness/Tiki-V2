@@ -30,6 +30,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { resolveTikiPath, JOURNAL_FILE } from "./state.mjs";
+import { readHookPayload } from "./detect-drops.mjs";
 
 // Commands whose first argument is an issue number -> workId issue:N.
 const ISSUE_COMMANDS = new Set(["get", "review", "plan", "audit", "execute", "ship", "yolo"]);
@@ -48,7 +49,7 @@ export function parseTikiInvocation(prompt) {
   if (!m) return null;
   const command = m[1].toLowerCase();
   const args = m[2].trim();
-  const first = args.split(/\s+/)[0] || "";
+  const [first] = args.split(/\s+/);
   let workId;
   if (ISSUE_COMMANDS.has(command)) {
     const n = first.match(/^#?(\d+)$/);
@@ -72,7 +73,7 @@ export function recordInvocation(tikiPath, payload) {
       ts: new Date().toISOString(),
       event: "invoked",
       ...inv,
-      ...(payload && typeof payload.session_id === "string" ? { sessionId: payload.session_id } : {}),
+      ...(typeof payload.session_id === "string" ? { sessionId: payload.session_id } : {}),
     };
     if (!fs.existsSync(tikiPath)) fs.mkdirSync(tikiPath, { recursive: true });
     fs.appendFileSync(path.join(tikiPath, JOURNAL_FILE), JSON.stringify(record) + "\n", "utf-8");
@@ -82,24 +83,9 @@ export function recordInvocation(tikiPath, payload) {
   }
 }
 
-function readStdin() {
-  try {
-    if (process.stdin.isTTY) return "";
-    return fs.readFileSync(0, "utf-8");
-  } catch {
-    return "";
-  }
-}
-
 function main() {
   try {
-    const raw = readStdin();
-    let payload = {};
-    try {
-      payload = raw.trim() ? JSON.parse(raw) : {};
-    } catch {
-      payload = {};
-    }
+    const payload = readHookPayload();
     if (!parseTikiInvocation(payload.prompt)) return;
     // Hooks run in the project dir, but honor the payload's cwd when given so
     // .tiki resolves to the same place the commands write to.
@@ -131,15 +117,8 @@ function resolveTikiPathQuiet(override) {
   }
 }
 
-const isCliEntry = (() => {
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : null;
-    return entryFile !== null && path.resolve(thisFile) === entryFile;
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   main();

@@ -1083,4 +1083,51 @@ mod tests {
         let phase: PhaseProgress = serde_json::from_str(json).expect("should deserialize");
         assert_eq!(phase.status, PhaseProgressStatus::Skipped);
     }
+
+    /// The phase progress read from a legacy issue entry with `fields`.
+    fn phase_of(fields: serde_json::Value) -> Option<(u32, u32, PhaseProgressStatus)> {
+        let mut entry = serde_json::json!({ "type": "issue", "issueNumber": 7, "title": "T", "status": "executing" });
+        entry.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let WorkContext::Issue(ctx) = serde_json::from_value(entry).unwrap() else { panic!("not an issue") };
+        assert_eq!((ctx.issue.number, ctx.issue.title.as_deref()), (7, Some("T")));
+        ctx.phase.map(|p| (p.current, p.total, p.status))
+    }
+
+    #[test]
+    fn every_legacy_phase_format_is_understood() {
+        use PhaseProgressStatus::*;
+        let phases = |statuses: &[&str]| {
+            let list: Vec<_> = (1..).zip(statuses).map(|(id, s)| serde_json::json!({ "id": id, "status": s })).collect();
+            serde_json::json!({ "phases": list })
+        };
+        // The running phase, else the one after the last finished, else the first.
+        assert_eq!(phase_of(phases(&["completed", "executing", "pending"])), Some((2, 3, Executing)));
+        assert_eq!(phase_of(phases(&["completed", "pending"])), Some((2, 2, Pending)));
+        assert_eq!(phase_of(phases(&["completed", "failed"])), Some((2, 2, Failed)));
+        assert_eq!(phase_of(phases(&["completed", "skipped"])), Some((2, 2, Skipped)));
+        assert_eq!(phase_of(phases(&["completed"])), Some((2, 1, Pending)));
+        assert_eq!(phase_of(serde_json::json!({ "phases": [{ "id": 1 }] })), Some((1, 1, Pending)));
+        let named = serde_json::json!({ "currentPhase": 1, "totalPhases": 4, "phases": [{ "id": 1, "status": "completed" }] });
+        assert_eq!(phase_of(named), Some((1, 4, Completed)));
+
+        let object = serde_json::json!({ "phases": { "total": 3, "current": { "number": 2, "status": "executing" } } });
+        assert_eq!(phase_of(object), Some((2, 3, Executing)));
+        assert_eq!(phase_of(serde_json::json!({ "phases": { "total": 3, "current": { "number": 1 } } })), Some((1, 3, Pending)));
+        assert_eq!(phase_of(serde_json::json!({ "phases": { "total": 3 } })), Some((0, 3, Pending)));
+        assert_eq!(phase_of(serde_json::json!({ "currentPhase": 2, "totalPhases": 5 })), Some((2, 5, Executing)));
+        for none in [serde_json::json!({}), serde_json::json!({ "phases": null }), serde_json::json!({ "phases": "two", "phase": "x" })] {
+            assert_eq!(phase_of(none), None);
+        }
+    }
+
+    #[test]
+    fn phase_verification_is_one_step_or_a_list() {
+        let phase = |v: serde_json::Value| {
+            let json = serde_json::json!({ "number": 1, "title": "T", "status": "pending", "verification": v });
+            serde_json::from_value::<Phase>(json).unwrap().verification
+        };
+        assert_eq!(phase("run it".into()), Some(vec!["run it".to_string()]));
+        assert_eq!(phase(serde_json::json!(["a", "b"])), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(phase(serde_json::Value::Null), None);
+    }
 }

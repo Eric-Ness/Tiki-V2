@@ -40,6 +40,13 @@ describe('checkForAppUpdates', () => {
     expect(m.relaunch).not.toHaveBeenCalled();
   });
 
+  it('asks without notes when the release has none', async () => {
+    m.check.mockResolvedValue({ ...update(), body: undefined });
+    m.ask.mockResolvedValue(false);
+    await checkForAppUpdates(false);
+    expect(m.ask.mock.calls[0][0]).toBe('Version 2.0.0 is available!\n\n');
+  });
+
   it('reports download progress, then relaunches', async () => {
     m.check.mockResolvedValue(
       update([

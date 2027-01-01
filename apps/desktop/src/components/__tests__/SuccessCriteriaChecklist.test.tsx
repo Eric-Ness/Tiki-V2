@@ -82,6 +82,20 @@ describe("SuccessCriteriaChecklist evidence (#314)", () => {
     expect(html).toContain("Phase 1");
   });
 
+  it("names every covering phase, marks an abandoned criterion, and shows nothing without criteria", () => {
+    const html = renderToStaticMarkup(
+      <SuccessCriteriaChecklist
+        plan={mkPlan({
+          successCriteria: [{ id: "SC1", description: "a", category: "x", abandoned: { reason: "not worth it", by: "eric" } }],
+          coverageMatrix: { SC1: [1, 2] },
+        })}
+      />,
+    );
+    expect(html).toContain("Phases 1, 2");
+    expect(html).toContain("criteria-checklist__evidence-chip--abandoned");
+    expect(renderToStaticMarkup(<SuccessCriteriaChecklist plan={null} />)).toBe("");
+  });
+
   it("EvidenceChip shows 'check not run' for an auto criterion without evidence", () => {
     const [row] = deriveCriteriaChecklist({
       successCriteria: [{ id: "SC1", description: "a", kind: "auto", check: { command: "true", expect: "x" } }],

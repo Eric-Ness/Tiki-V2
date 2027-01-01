@@ -47,8 +47,8 @@ function ReleaseCardWithMenu({
   release: MergedRelease;
   isSelected: boolean;
   onClick: () => void;
-  onEdit?: () => void;
-  onDelete?: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
 }) {
   const contextMenu = useContextMenu();
 
@@ -69,8 +69,8 @@ function ReleaseCardWithMenu({
     });
   }
 
-  if (onEdit) {
-    menuItems.push({
+  menuItems.push(
+    {
       key: "edit",
       label: "Edit Release",
       icon: (
@@ -80,14 +80,9 @@ function ReleaseCardWithMenu({
       ),
       onClick: onEdit,
       disabled: !release.hasTiki,
-    });
-  }
-
-  if (onDelete) {
-    if (menuItems.length > 0) {
-      menuItems.push({ key: "sep-1", separator: true });
-    }
-    menuItems.push({
+    },
+    { key: "sep-1", separator: true },
+    {
       key: "delete",
       label: "Delete Release",
       icon: (
@@ -99,8 +94,8 @@ function ReleaseCardWithMenu({
       onClick: onDelete,
       danger: true,
       disabled: !release.hasTiki,
-    });
-  }
+    },
+  );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -142,14 +137,12 @@ function ReleaseCardWithMenu({
           </div>
         )}
       </div>
-      {menuItems.length > 0 && (
-        <ContextMenu
-          isOpen={contextMenu.isOpen}
-          position={contextMenu.position}
-          items={menuItems}
-          onClose={contextMenu.close}
-        />
-      )}
+      <ContextMenu
+        isOpen={contextMenu.isOpen}
+        position={contextMenu.position}
+        items={menuItems}
+        onClose={contextMenu.close}
+      />
     </>
   );
 }
@@ -230,7 +223,6 @@ export function ReleasesSection() {
 
   const fetchReleases = useCallback(async () => {
     const isCurrent = beginGitHubRequest();
-    if (!isCurrent()) return;
     // Don't fetch GitHub releases if no project is selected
     if (!activeProject) {
       setReleases([]);
@@ -355,10 +347,8 @@ export function ReleasesSection() {
   };
 
   const handleEditRelease = useCallback((version: string) => {
-    const tikiRelease = tikiReleases.find((r) => r.version === version);
-    if (tikiRelease) {
-      openDialog(tikiRelease);
-    }
+    // The menu offers Edit only for a release with a Tiki record.
+    openDialog(tikiReleases.find((r) => r.version === version)!);
   }, [tikiReleases, openDialog]);
 
   const handleDeleteRelease = useCallback(async (version: string) => {

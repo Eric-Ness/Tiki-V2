@@ -420,7 +420,7 @@ also: 15 s get_tiki_fingerprint poll + focus/visibility re-read ──▶ the sa
   without a project so the caller skips the IPC call). Guard tests on both sides
   (`tikiPathGuard.test.ts`, `ipc_path_guard.rs`) fail on inline `.tiki` path building,
   hand-rolled `tiki_path` handling, or a process-cwd read outside the startup allowlist
-  (the stale `.tmp` sweep and the first watcher start in `lib.rs`/`watcher.rs`).
+  (the stale `.tmp` sweep and the first watcher start in `app.rs`/`watcher.rs`).
 - **Derivation** (#222, #310): `utils/deriveDisplayStatus.ts` is the one status selector
   (state + history + GitHub). `utils/workDisplay.ts` feeds it for every surface: the Active
   Work sidebar card, the issue list row, the kanban board (`buildBoardColumns`), the

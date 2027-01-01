@@ -105,7 +105,7 @@ export function TerminalSplit({ tabId, node, hostFor }: TerminalSplitProps) {
 
   const handleLayoutChange = (layout: Layout) => {
     // Convert layout map to sizes array in the same order as children
-    const sizes = node.children.map((_, index) => layout[getPanelId(index)] ?? 50);
+    const sizes = node.children.map((_, index) => layout[getPanelId(index)]);
     updateSplitSizes(tabId, node.id, sizes);
   };
 

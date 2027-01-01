@@ -100,8 +100,7 @@ fn ipc_commands_without_a_project_path_return_an_error() {
 /// (`switch_project` re-points the watcher as soon as it does). None of them
 /// answers an IPC call.
 const CWD_ALLOWED: &[(&str, &str)] = &[
-    ("lib.rs", "startup sweep of stale .tmp files, before any project is known"),
-    ("watcher.rs", "start_watcher: startup watch until switch_project re-points it"),
+    ("app.rs", "startup: stale .tmp sweep and first watch, before any project is known"),
 ];
 
 fn src_dir() -> PathBuf {

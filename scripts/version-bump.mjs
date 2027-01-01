@@ -4,11 +4,12 @@ import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const root = resolve(__dirname, "..");
+const repoRoot = resolve(__dirname, "..");
 
-const version = process.argv[2];
+// The second argument is another checkout to bump (the tests use a temp one).
+const [version, root = repoRoot] = process.argv.slice(2);
 if (!version) {
-  console.error("Usage: pnpm version-bump <version>");
+  console.error("Usage: pnpm version-bump <version> [repo root]");
   console.error("Example: pnpm version-bump 0.2.5");
   process.exit(1);
 }
@@ -70,7 +71,9 @@ for (const file of files) {
     console.log(`Updated: ${file.path}`);
   } catch (err) {
     console.error(`Failed to update ${file.path}: ${err.message}`);
+    process.exitCode = 1;
   }
 }
 
-console.log(`\nVersion bumped to ${cleanVersion}`);
+if (process.exitCode) console.error(`\nVersion NOT fully bumped to ${cleanVersion}: see the failures above`);
+else console.log(`\nVersion bumped to ${cleanVersion}`);

@@ -203,13 +203,8 @@ pub fn save_tiki_config(
     let warnings = collect_config_warnings(&parsed);
 
     let path = resolve_tiki_path(tiki_path.as_deref())?;
-    std::fs::create_dir_all(&path)
-        .map_err(|e| format!("Failed to create .tiki directory: {}", e))?;
-    let config_file = path.join("config.json");
-
-    let content = serde_json::to_string_pretty(&parsed)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    fs_utils::atomic_write(&config_file, &content)?;
+    std::fs::create_dir_all(&path).map_err(fs_utils::failed("Failed to create .tiki directory"))?;
+    fs_utils::write_json(&path.join("config.json"), &parsed)?;
 
     Ok(ConfigReadResult {
         config: parsed,
@@ -329,5 +324,42 @@ mod config_tests {
         let out = serde_json::to_value(&cfg).expect("serialize");
         // The unknown key is preserved (forward-compat), not silently dropped.
         assert_eq!(out["workflow"]["tests"]["futureFlag"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_at_every_level() {
+        let cfg = serde_json::json!({
+            "a": 1,
+            "changelog": { "b": 1 },
+            "workflow": {
+                "c": 1,
+                "tests": { "d": 1 },
+                "autoHeal": { "e": 1 },
+                "parallel": { "f": 1 },
+                "verification": { "g": 1 }
+            }
+        });
+        let expected = [
+            "a", "changelog.b", "workflow.autoHeal.e", "workflow.c", "workflow.parallel.f",
+            "workflow.tests.d", "workflow.verification.g",
+        ];
+        assert_eq!(collect_config_warnings(&serde_json::from_value(cfg).unwrap()), expected);
+    }
+
+    #[test]
+    fn saving_writes_the_file_that_reading_returns() {
+        let dir = crate::test_support::TempDir::new("config");
+        let empty = read_tiki_config(dir.arg()).unwrap();
+        assert!(empty.config.workflow.is_none() && empty.warnings.is_empty());
+
+        let config = serde_json::json!({ "backupRetention": 3, "later": true });
+        assert_eq!(save_tiki_config(config, dir.arg()).unwrap().warnings, ["later"]);
+        let read = read_tiki_config(dir.arg()).unwrap();
+        assert_eq!((read.config.backup_retention, read.warnings), (Some(3), vec!["later".to_string()]));
+
+        let before = dir.read("config.json");
+        let err = save_tiki_config(serde_json::json!({ "backupRetention": "many" }), dir.arg()).unwrap_err();
+        assert!(err.starts_with("Invalid config"), "{err}");
+        assert_eq!(dir.read("config.json"), before);
     }
 }

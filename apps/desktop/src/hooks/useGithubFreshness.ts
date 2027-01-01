@@ -8,7 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useSettingsStore, useIssuesStore, usePullRequestsStore, useReleasesStore } from "../stores";
 import { scheduleRefresh } from "../utils/scheduleRefresh";
 import { shouldRefreshOnVisibility, canIntervalPoll, effectiveIntervalMs } from "../utils/githubFreshness";
-import type { RateLimitStatus } from "../components/RateLimitIndicator";
+import type { RateLimitStatus } from "../utils/rateLimit";
 
 export function useGithubFreshness(bumpDetailRefresh: () => void): void {
   const githubFocusRefresh = useSettingsStore((s) => s.github.focusRefresh);
@@ -37,8 +37,8 @@ export function useGithubFreshness(bumpDetailRefresh: () => void): void {
     if (intervalMs !== null) {
       timer = window.setInterval(() => {
         void invoke<RateLimitStatus>('fetch_rate_limit_status', { projectPath: null })
-          .then((status) => { if (canIntervalPoll(status)) refreshAll(); })
-          .catch(() => { if (canIntervalPoll(null)) refreshAll(); });
+          .catch(() => null)
+          .then((status) => { if (canIntervalPoll(status)) refreshAll(); });
       }, intervalMs);
     }
 

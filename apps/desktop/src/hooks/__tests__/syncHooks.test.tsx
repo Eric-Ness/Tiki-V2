@@ -141,6 +141,41 @@ describe('useTikiFileSync', () => {
     expect(refetches()).toEqual([1, 1, 0]);
   });
 
+  it('a shipped release refetches the GitHub releases too', async () => {
+    respond({
+      get_state: { schemaVersion: 1, activeWork: {}, history: { recentReleases: [{ version: 'v1', completedAt: 'now' }] } },
+    });
+    const release = { type: 'release', release: { version: 'v1' }, status: 'shipping', createdAt: '' } as unknown as WorkContext;
+    mount('C:/p', { schemaVersion: 1, activeWork: { 'release:v1': release } });
+    await m.emit!({ type: 'stateChanged' });
+    vi.advanceTimersByTime(500);
+    expect(refetches()).toEqual([1, 1, 1]);
+  });
+
+  it('the poll reloads only what moved on disk', async () => {
+    const fp = { exists: true, state: 'a', plans: 'a', releases: 'a', research: 'a' };
+    const reads = () => m.invoke.mock.calls.map((c) => c[0]).filter((c) => c !== 'get_tiki_fingerprint');
+    respond({ get_tiki_fingerprint: fp });
+    mount();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const [part, command] of [['state', 'get_state'], ['releases', 'load_tiki_releases'], ['research', 'list_research_docs']] as const) {
+      m.invoke.mockClear();
+      respond({ get_tiki_fingerprint: { ...fp, [part]: 'b' } });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(reads()).toEqual([command]);
+      respond({ get_tiki_fingerprint: fp });
+      await vi.advanceTimersByTimeAsync(15_000);
+    }
+  });
+
+  it('a plan event without an issue number changes nothing', async () => {
+    mount();
+    await vi.advanceTimersByTimeAsync(0);
+    const before = useTikiStateStore.getState().planNonces;
+    await m.emit!({ type: 'planChanged' });
+    expect(useTikiStateStore.getState().planNonces).toBe(before);
+  });
+
   it('a failed read keeps the last board and marks it stale', async () => {
     respond({ get_state: stateWith(1) });
     const args = mount();
@@ -230,6 +265,24 @@ describe('useGithubFreshness', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(m.invoke).toHaveBeenCalledWith('fetch_rate_limit_status', { projectPath: null });
   });
+
+  it('a poll is skipped when the API budget is nearly spent, but not when the budget is unknown', async () => {
+    settings({ pollIntervalSeconds: 60 });
+    m.invoke.mockResolvedValueOnce({ core: { limit: 5000, remaining: 10 } }).mockRejectedValueOnce(new Error('offline'));
+    runHook(() => useGithubFreshness(() => {}));
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(refetches()).toEqual([0, 0, 0]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(refetches()).toEqual([1, 1, 1]);
+  });
+
+  it('settings saved before focus refresh existed count as on', () => {
+    settings({ focusRefresh: undefined });
+    runHook(() => useGithubFreshness(() => {}));
+    win.dispatchEvent(new Event('focus'));
+    vi.advanceTimersByTime(500);
+    expect(refetches()).toEqual([1, 1, 1]);
+  });
 });
 
 describe('useStaleWorkDetection', () => {
@@ -263,5 +316,34 @@ describe('useActiveWorkSources', () => {
     expect(useActiveWorkSourcesStore.getState().issues[10]).toBeUndefined();
     s.setPlan('C:/p', 9, []);
     expect(useActiveWorkSourcesStore.getState().plans[9]).toBeUndefined();
+  });
+});
+
+describe('useActiveWorkSources without data', () => {
+  const seed = (activeProjectId: string | null, activeWork: object) => {
+    Object.assign(useProjectsStore.getInitialState(), { projects: [{ id: 'q', name: 'Q', path: 'C:/q', addedAt: '' }], activeProjectId });
+    useProjectsStore.setState(useProjectsStore.getInitialState());
+    Object.assign(useTikiStateStore.getInitialState(), { activeWork });
+  };
+
+  it('a plan that cannot be read leaves the issue without phases', async () => {
+    seed('q', { 'issue:5': issue(5) });
+    m.invoke.mockRejectedValue(new Error('no file'));
+    runHook(useActiveWorkSources);
+    useActiveWorkSourcesStore.getState().setPlan('C:/q', 5, [{ number: 1, title: 'a', status: 'pending' }] as never);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useActiveWorkSourcesStore.getState().plans[5]).toBeUndefined();
+  });
+
+  it('a release alone asks for no plan', () => {
+    seed('q', { 'release:v1': { type: 'release', release: { version: 'v1' }, status: 'executing' } });
+    runHook(useActiveWorkSources);
+    expect(m.invoke).not.toHaveBeenCalled();
+  });
+
+  it('without a project nothing is read from disk', () => {
+    seed(null, { 'issue:6': issue(6) });
+    runHook(useActiveWorkSources);
+    expect(m.invoke.mock.calls.filter((c) => c[1]?.tikiPath)).toEqual([]);
   });
 });

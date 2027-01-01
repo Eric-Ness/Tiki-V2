@@ -67,38 +67,24 @@ export function LabelPickerPopover({
     let cancelled = false;
     setLoading(true);
 
-    if (mode === 'remove' && selectedIssueNumbers && selectedIssueNumbers.length > 0) {
-      Promise.all(
-        selectedIssueNumbers.map((n) =>
-          invoke<IssueWithLabels>('fetch_github_issue_by_number', {
-            number: n,
-            projectPath,
-          }).catch(() => ({ labels: [] as { name: string; color: string }[] }))
-        )
-      )
-        .then((issues) => {
-          if (cancelled) return;
-          setLabels(unionLabels(issues));
-          setLoading(false);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setLabels([]);
-          setLoading(false);
-        });
-    } else {
-      invoke<Label[]>('fetch_github_labels', { projectPath })
-        .then((data) => {
-          if (cancelled) return;
-          setLabels(data);
-          setLoading(false);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setLabels([]);
-          setLoading(false);
-        });
-    }
+    const load =
+      mode === 'remove' && selectedIssueNumbers && selectedIssueNumbers.length > 0
+        ? Promise.all(
+            selectedIssueNumbers.map((n) =>
+              invoke<IssueWithLabels>('fetch_github_issue_by_number', {
+                number: n,
+                projectPath,
+              }).catch(() => ({ labels: [] as Label[] }))
+            )
+          ).then(unionLabels)
+        : invoke<Label[]>('fetch_github_labels', { projectPath });
+    void load
+      .catch(() => [] as Label[])
+      .then((data) => {
+        if (cancelled) return;
+        setLabels(data);
+        setLoading(false);
+      });
 
     return () => {
       cancelled = true;

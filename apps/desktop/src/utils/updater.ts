@@ -51,7 +51,7 @@ export async function checkForAppUpdates(showNoUpdateMessage: boolean) {
               .getState()
               .updateToast(progressToastId, `Downloading update v${update.version}... ${percent}%`);
           }
-        } else if (event.event === 'Finished') {
+        } else {
           useToastStore
             .getState()
             .updateToast(progressToastId, `Installing update v${update.version}...`);

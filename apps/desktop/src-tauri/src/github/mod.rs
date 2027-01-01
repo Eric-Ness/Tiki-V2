@@ -1,6 +1,10 @@
-use std::process::Command;
+use std::process::{Command, Output};
 
 mod auth;
+#[cfg(test)]
+mod cli_tests;
+#[cfg(test)]
+pub(crate) mod fake_cli;
 mod git;
 mod issues;
 mod labels;
@@ -19,6 +23,8 @@ pub use releases::*;
 /// Create a Command that suppresses console window creation on Windows.
 /// On non-Windows platforms, this is identical to `Command::new()`.
 pub(crate) fn hidden_command(program: &str) -> Command {
+    #[cfg(test)]
+    let (asked_for, (program, answer)) = (program, fake_cli::redirect(program));
     // `mut` is only needed for the Windows-only `cmd.creation_flags(...)` call below.
     // On other platforms clippy would otherwise flag this as unused_mut under -D warnings.
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
@@ -29,7 +35,40 @@ pub(crate) fn hidden_command(program: &str) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(test)]
+    if let Some((answer, log)) = answer {
+        fake_cli::prepare(&mut cmd, asked_for, answer, log);
+    }
     cmd
+}
+
+/// Run `gh` once; an error only when it could not be started.
+fn gh_output(mut cmd: Command) -> Result<Output, String> {
+    cmd.output().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/".to_string()
+        }
+        _ => format!("Failed to run gh CLI: {}", e),
+    })
+}
+
+/// Run a `gh` command that changes something. Never retried: a create or a
+/// comment could then happen twice. `what` names the action in the error.
+fn gh_write(args: &[&str], project_path: Option<&str>, what: &str) -> Result<Output, String> {
+    let mut cmd = hidden_command("gh");
+    cmd.args(args);
+    if let Some(path) = project_path {
+        cmd.current_dir(path);
+    }
+    let output = gh_output(cmd)?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(match classify_gh_error(&stderr) {
+        GhErrorKind::NotAuthenticated | GhErrorKind::NotAGitRepo => gh_error_message(&stderr),
+        _ => format!("Failed to {}: {}", what, stderr),
+    })
 }
 
 // ─── gh CLI Error Classification ──────────────────────────────────────────────
@@ -89,7 +128,8 @@ pub(crate) fn gh_error_message(stderr: &str) -> String {
 
 /// Retry budget for transient `gh` failures (secondary rate limit only).
 /// Total worst-case wait: 2 + 4 + 8 = 14 seconds across 4 attempts.
-const GH_RETRY_BACKOFF_SECS: &[u64] = &[2, 4, 8];
+/// Tests do not wait.
+const GH_RETRY_BACKOFF_SECS: &[u64] = if cfg!(test) { &[0, 0, 0] } else { &[2, 4, 8] };
 
 /// Run a `gh` command with synchronous backoff retry on secondary rate limits.
 ///
@@ -99,7 +139,7 @@ const GH_RETRY_BACKOFF_SECS: &[u64] = &[2, 4, 8];
 /// Sleeps between attempts via `std::thread::sleep` — safe because Tauri
 /// commands run on a worker thread, not the UI thread. Returns the first
 /// successful Output, or the final error mapped through `gh_error_message`.
-pub(crate) fn run_gh_with_retry<F>(mut factory: F) -> Result<std::process::Output, String>
+pub(crate) fn run_gh_with_retry<F>(mut factory: F) -> Result<Output, String>
 where
     F: FnMut() -> Command,
 {
@@ -107,14 +147,7 @@ where
     let attempts = GH_RETRY_BACKOFF_SECS.len() + 1;
 
     for attempt in 0..attempts {
-        let output = factory().output().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                    .to_string()
-            } else {
-                format!("Failed to run gh CLI: {}", e)
-            }
-        })?;
+        let output = gh_output(factory())?;
 
         if output.status.success() {
             return Ok(output);

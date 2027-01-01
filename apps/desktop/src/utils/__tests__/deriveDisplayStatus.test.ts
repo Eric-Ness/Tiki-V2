@@ -299,3 +299,11 @@ describe('input helpers (#310)', () => {
     expect(toWorkLike({})).toBeNull();
   });
 });
+
+describe('unknown Tiki status', () => {
+  it('falls through to history, then to GitHub', () => {
+    const work = { status: 'teleporting' };
+    expect(deriveDisplayStatus({ number: 1, work, githubState: { state: 'open' } })).toMatchObject({ column: 'open', label: 'Open' });
+    expect(deriveDisplayStatus({ number: 1, work, history: { recentIssues: [{ number: 1 }] } }).label).toBe('Completed');
+  });
+});

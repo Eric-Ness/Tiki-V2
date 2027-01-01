@@ -14,24 +14,23 @@ export interface TerminalExitEvent {
 }
 
 export interface UseTerminalOptions {
-  onOutput?: (data: string) => void;
-  onExit?: (exitCode: number | null) => void;
+  /** Names the shell in the backend; fixed for the life of the component. */
+  id: string;
+  onOutput: (data: string) => void;
+  onExit: (exitCode: number | null) => void;
   shell?: string;
   cwd?: string;
-  externalId?: string;
 }
+
+export type ShellState = "connecting" | "connected" | "exited" | "failed";
 
 export interface UseTerminalReturn {
-  terminalId: string | null;
-  isConnected: boolean;
-  error: string | null;
-  createTerminal: () => Promise<void>;
+  shellState: ShellState;
+  /** Start the shell. Resolves to false when it could not start, or is no longer wanted. */
+  createTerminal: () => Promise<boolean>;
   writeTerminal: (data: string) => Promise<void>;
   resizeTerminal: (rows: number, cols: number) => Promise<void>;
-  destroyTerminal: () => Promise<void>;
 }
-
-let terminalCounter = 0;
 
 // Single process-wide terminal-output/terminal-exit listeners (#264). Each
 // useTerminal registers its callbacks in this map keyed by terminal id; the two
@@ -39,8 +38,8 @@ let terminalCounter = 0;
 // previous per-terminal `listen()` pair, so one PTY output event wakes ONE
 // callback instead of all N open terminals' listeners.
 interface TerminalCallbacks {
-  onOutput?: (data: string) => void;
-  onExit?: (exitCode: number | null) => void;
+  onOutput: (data: string) => void;
+  onExit: (exitCode: number | null) => void;
 }
 const terminalCallbacks = new Map<string, TerminalCallbacks>();
 let globalListeners: Promise<void> | null = null;
@@ -49,22 +48,18 @@ function ensureGlobalTerminalListeners(): Promise<void> {
   if (!globalListeners) {
     globalListeners = (async () => {
       await listen<TerminalOutputEvent>("terminal-output", (event) => {
-        terminalCallbacks.get(event.payload.id)?.onOutput?.(event.payload.data);
+        terminalCallbacks.get(event.payload.id)?.onOutput(event.payload.data);
       });
       await listen<TerminalExitEvent>("terminal-exit", (event) => {
-        terminalCallbacks.get(event.payload.id)?.onExit?.(event.payload.exitCode);
+        terminalCallbacks.get(event.payload.id)?.onExit(event.payload.exitCode);
       });
     })();
   }
   return globalListeners;
 }
 
-export function useTerminal(options: UseTerminalOptions = {}): UseTerminalReturn {
-  const { onOutput, onExit, shell, cwd, externalId } = options;
-
-  const [terminalId, setTerminalId] = useState<string | null>(null);
-  const [isConnected, setIsConnected] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export function useTerminal({ id, onOutput, onExit, shell, cwd }: UseTerminalOptions): UseTerminalReturn {
+  const [shellState, setShellState] = useState<ShellState>("connecting");
 
   // Store callbacks in refs to avoid re-subscribing on every render
   const onOutputRef = useRef(onOutput);
@@ -72,126 +67,70 @@ export function useTerminal(options: UseTerminalOptions = {}): UseTerminalReturn
   onOutputRef.current = onOutput;
   onExitRef.current = onExit;
 
-  const currentIdRef = useRef<string | null>(null);
+  // True from createTerminal until unmount.
+  const aliveRef = useRef(false);
 
-  // Create a new terminal session
   const createTerminal = useCallback(async () => {
+    aliveRef.current = true;
     try {
-      setError(null);
-
-      // Use external ID if provided, otherwise generate one
-      const id = externalId ?? `terminal-${Date.now()}-${++terminalCounter}`;
-      currentIdRef.current = id;
-
       // Register this terminal's callbacks with the shared listener before
       // creating the session (#264). The wrappers read the refs so callbacks
       // stay live without re-registering.
       await ensureGlobalTerminalListeners();
+      if (!aliveRef.current) return false; // unmounted meanwhile: nothing would end this shell
       terminalCallbacks.set(id, {
-        onOutput: (data) => onOutputRef.current?.(data),
+        onOutput: (data) => onOutputRef.current(data),
         onExit: (exitCode) => {
-          setIsConnected(false);
-          onExitRef.current?.(exitCode);
+          setShellState("exited");
+          onExitRef.current(exitCode);
         },
       });
 
-      // Create the terminal session
       await invoke("create_terminal", {
         id,
         shell: shell ?? null,
         cwd: cwd ?? null,
       });
 
-      setTerminalId(id);
-      setIsConnected(true);
+      setShellState("connected");
+      return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setIsConnected(false);
-
-      // Unregister this terminal's callbacks on error (id is try-scoped; use the ref).
-      if (currentIdRef.current) terminalCallbacks.delete(currentIdRef.current);
+      console.error("Failed to start terminal:", err);
+      terminalCallbacks.delete(id);
+      setShellState("failed");
+      return false;
     }
-  }, [shell, cwd, externalId]);
+  }, [id, shell, cwd]);
 
-  // Write data to the terminal
   const writeTerminal = useCallback(async (data: string) => {
-    if (!currentIdRef.current) {
-      return;
-    }
-
+    if (!aliveRef.current) return;
     try {
-      await invoke("write_terminal", {
-        id: currentIdRef.current,
-        data,
-      });
+      await invoke("write_terminal", { id, data });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
+      console.warn("Failed to write to terminal:", err);
     }
-  }, []);
+  }, [id]);
 
-  // Resize the terminal
   const resizeTerminal = useCallback(async (rows: number, cols: number) => {
-    if (!currentIdRef.current) {
-      return;
-    }
-
     try {
-      await invoke("resize_terminal", {
-        id: currentIdRef.current,
-        rows,
-        cols,
-      });
+      await invoke("resize_terminal", { id, rows, cols });
     } catch (err) {
       // Resize errors are non-critical, just log them
       console.warn("Failed to resize terminal:", err);
     }
-  }, []);
+  }, [id]);
 
-  // Destroy the terminal session
-  const destroyTerminal = useCallback(async () => {
-    const id = currentIdRef.current;
-    if (!id) {
-      return;
-    }
-
-    // Unregister this terminal's callbacks from the shared listener first.
-    terminalCallbacks.delete(id);
-
-    try {
-      await invoke("destroy_terminal", { id });
-    } catch (err) {
-      // Terminal may already be destroyed, ignore errors
-      console.warn("Failed to destroy terminal:", err);
-    }
-
-    currentIdRef.current = null;
-    setTerminalId(null);
-    setIsConnected(false);
-  }, []);
-
-  // Clean up on unmount
+  // End the shell on unmount
   useEffect(() => {
     return () => {
-      // Async cleanup - fire and forget
-      const id = currentIdRef.current;
-      if (id) {
-        terminalCallbacks.delete(id);
-        invoke("destroy_terminal", { id }).catch(() => {
-          // Ignore cleanup errors
-        });
-      }
+      if (!aliveRef.current) return;
+      aliveRef.current = false;
+      terminalCallbacks.delete(id);
+      invoke("destroy_terminal", { id }).catch(() => {
+        // It may already be gone
+      });
     };
-  }, []);
+  }, [id]);
 
-  return {
-    terminalId,
-    isConnected,
-    error,
-    createTerminal,
-    writeTerminal,
-    resizeTerminal,
-    destroyTerminal,
-  };
+  return { shellState, createTerminal, writeTerminal, resizeTerminal };
 }

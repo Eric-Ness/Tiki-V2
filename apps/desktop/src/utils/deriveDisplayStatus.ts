@@ -161,8 +161,8 @@ function inFlightRow(tikiStatus: string, badge: DisplayBadge): DisplayStatus | n
     return { column: 'execute', label: 'Paused', pipelineState: 'paused', badge };
   }
   const column = STATUS_TO_COLUMN[tikiStatus];
-  if (!column || column === 'completed') return null;
-  return { column, label: STATUS_LABEL[tikiStatus] ?? tikiStatus, pipelineState: 'active', badge };
+  if (!column) return null;
+  return { column, label: STATUS_LABEL[tikiStatus], pipelineState: 'active', badge };
 }
 
 function isInHistory(num: number, history: HistoryLike | null | undefined): boolean {
@@ -199,8 +199,8 @@ export function deriveDisplayStatus(input: DeriveDisplayStatusInput): DisplaySta
     // pipeline. (This is exactly the #216 screenshot the epic was filed over.)
     if ((tikiStatus === 'completed' || tikiStatus === 'shipping') && gh === 'open') {
       return {
-        column: STATUS_TO_COLUMN[tikiStatus] ?? 'execute',
-        label: STATUS_LABEL[tikiStatus] ?? tikiStatus,
+        column: STATUS_TO_COLUMN[tikiStatus],
+        label: STATUS_LABEL[tikiStatus],
         pipelineState: 'active', // capped at currentStep — NOT all-green
         badge: 'Open',
         anomaly: `GitHub still open while Tiki reports "${tikiStatus}"`,
@@ -215,14 +215,11 @@ export function deriveDisplayStatus(input: DeriveDisplayStatusInput): DisplaySta
     // `shipping` is excluded: /tiki:ship closes the issue before it tears the
     // entry down, so closed-while-shipping is the normal last moment of a ship.
     if (gh === 'closed' && CLOSED_IN_FLIGHT_STATUSES.has(tikiStatus)) {
-      const base = inFlightRow(tikiStatus, 'Closed');
-      if (base) {
-        return {
-          ...base,
-          anomaly: `Closed on GitHub while Tiki reports "${tikiStatus}"`,
-          anomalyKind: 'github-closed-in-flight',
-        };
-      }
+      return {
+        ...inFlightRow(tikiStatus, 'Closed')!,
+        anomaly: `Closed on GitHub while Tiki reports "${tikiStatus}"`,
+        anomalyKind: 'github-closed-in-flight',
+      };
     }
 
     // Row 2 — failed.

@@ -155,6 +155,6 @@ export function applyColumnOrder<T extends { number: number }>(
     if (orderIndex.has(issue.number)) ordered.push(issue);
     else unordered.push(issue);
   }
-  ordered.sort((a, b) => (orderIndex.get(a.number) ?? 0) - (orderIndex.get(b.number) ?? 0));
+  ordered.sort((a, b) => orderIndex.get(a.number)! - orderIndex.get(b.number)!);
   return [...ordered, ...unordered];
 }

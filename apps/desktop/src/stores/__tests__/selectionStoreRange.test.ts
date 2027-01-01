@@ -51,3 +51,24 @@ describe('rangeSelect', () => {
     expect(useSelectionStore.getState().selected()).toEqual([2, 99]);
   });
 });
+
+describe('rangeSelect fallbacks', () => {
+  const s = () => useSelectionStore.getState();
+
+  it('with no anchor, a selected target is deselected', () => {
+    s().addMany([2, 3]);
+    s().rangeSelect('board', [1, 2, 3], 2);
+    expect(s().selected()).toEqual([3]);
+  });
+
+  it('with an anchor that left the surface, a selected target is deselected', () => {
+    s().rangeSelect('board', [1, 2, 3], 1);
+    s().addMany([3]);
+    s().rangeSelect('board', [2, 3], 3);
+    expect(s().selected()).toEqual([1]);
+  });
+
+  it('a project with no selection reads as empty', () => {
+    expect([s().isSelected(1), s().count(), s().selected()]).toEqual([false, 0, []]);
+  });
+});

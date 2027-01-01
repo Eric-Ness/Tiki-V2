@@ -230,7 +230,7 @@ function DependencyGraphInner() {
         <select
           className="dependency-graph-select"
           value={selectedVersion ?? ''}
-          onChange={(e) => setSelectedVersion(e.target.value || null)}
+          onChange={(e) => setSelectedVersion(e.target.value)}
         >
           {sortedReleases.map((r) => (
             <option key={r.version} value={r.version}>

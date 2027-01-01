@@ -85,11 +85,11 @@ export function TikiReleaseDetail({ release }: TikiReleaseDetailProps) {
     const tikiPath = tikiPathFor(projectPath);
 
     invoke<string | null>("read_release_changelog", { version: release.version, tikiPath })
-      .then((body) => { if (!cancelled) setChangelog(body ?? null); })
+      .then((body) => { if (!cancelled) setChangelog(body); })
       .catch((err) => { console.error("Failed to read release changelog:", err); });
 
     invoke<string | null>("fetch_github_release_url", { version: release.version, projectPath: projectPath ?? null })
-      .then((url) => { if (!cancelled) setGithubUrl(url ?? null); })
+      .then((url) => { if (!cancelled) setGithubUrl(url); })
       .catch((err) => { console.error("Failed to fetch release url:", err); });
 
     return () => { cancelled = true; };

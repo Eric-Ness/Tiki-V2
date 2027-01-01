@@ -57,7 +57,6 @@ export function BulkActionToolbar() {
   const plural = (n: number) => (n === 1 ? '' : 's');
 
   const bulkClose = async () => {
-    if (busy) return;
     setBusy('close');
     const failures: number[] = [];
     await Promise.all(
@@ -116,7 +115,6 @@ export function BulkActionToolbar() {
   };
 
   const bulkAssignToRelease = () => {
-    if (busy) return;
     const { initialIssues } = buildPrePopulatedRelease(selected, allIssues);
     // Open the dialog in create mode (no editingRelease) with the
     // selection pre-populated. We deliberately don't clear the
@@ -157,7 +155,6 @@ export function BulkActionToolbar() {
   };
 
   const onRunYolo = () => {
-    if (busy || bulkYoloActive) return;
     // Active-terminal-required path: avoids the addTabInBackground race
     // where the Rust PTY isn't ready when we'd dispatch /tiki:yolo. The
     // user needs an open terminal to see the cascade output anyway.

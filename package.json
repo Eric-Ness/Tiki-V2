@@ -11,6 +11,8 @@
     "test": "pnpm test:ts && pnpm test:rust",
     "test:ts": "pnpm -C packages/shared test && pnpm -C apps/desktop test && pnpm -C packages/framework test",
     "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "test:coverage": "pnpm -C packages/shared test:coverage && pnpm -C apps/desktop test:coverage && pnpm -C packages/framework test:coverage && pnpm test:coverage:rust",
+    "test:coverage:rust": "node scripts/rust-coverage.mjs",
     "version-bump": "node scripts/version-bump.mjs",
     "evals": "node packages/framework/evals/run-evals.mjs"
   },

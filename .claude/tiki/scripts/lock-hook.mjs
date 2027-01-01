@@ -34,6 +34,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { findRepoRoot } from "./state.mjs";
 
 export const LOCKED_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
@@ -63,31 +64,8 @@ function readJson(file) {
  * worktree (same rule as state.mjs resolveTikiPath, without its stderr note).
  */
 export function tikiPathFor(cwd) {
-  let dir = path.resolve(cwd);
-  for (;;) {
-    const gitEntry = path.join(dir, ".git");
-    let stat;
-    try {
-      stat = fs.statSync(gitEntry);
-    } catch {
-      stat = undefined;
-    }
-    if (stat && stat.isDirectory()) return path.join(dir, ".tiki");
-    if (stat && stat.isFile()) {
-      try {
-        const line = fs.readFileSync(gitEntry, "utf-8").split(/\r?\n/, 1)[0] || "";
-        const m = /^gitdir:\s*(.+)$/.exec(line);
-        const idx = m ? m[1].trim().search(/[\\/]worktrees[\\/]/) : -1;
-        if (m && idx !== -1) return path.join(path.dirname(m[1].trim().slice(0, idx)), ".tiki");
-      } catch {
-        /* fall through */
-      }
-      return path.join(dir, ".tiki");
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return path.join(path.resolve(cwd), ".tiki");
-    dir = parent;
-  }
+  const start = path.resolve(cwd);
+  return path.join(findRepoRoot(start) ?? start, ".tiki");
 }
 
 /**
@@ -139,20 +117,15 @@ function main() {
   return 2;
 }
 
-const isCliEntry = (() => {
-  try {
-    return process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
-  } catch {
-    return false;
-  }
-})();
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
   let code = 0;
   try {
     code = main();
   } catch {
-    code = 0; // fail open
+    /* fail open */
   }
   process.exit(code);
 }

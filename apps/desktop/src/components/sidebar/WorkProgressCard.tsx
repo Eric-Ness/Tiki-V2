@@ -54,12 +54,10 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
   const issueNumber = work.type === "issue" ? work.issue.number : undefined;
   const issueTitle = work.type === "issue" ? work.issue.title : undefined;
 
-  // Clicking the card opens the issue (or release) in the detail panel.
+  // Clicking an issue's card opens it in the detail panel; release cards are inert.
   // Action buttons inside stop propagation so they don't trigger this.
   const handleCardClick = () => {
-    if (isIssue && issueNumber !== undefined) {
-      setSelectedIssue(issueNumber);
-    }
+    setSelectedIssue(issueNumber!);
   };
 
   // Stale work timestamp - use direct ternary to preserve discriminated union narrowing
@@ -87,9 +85,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
   const resumeDisabled = resumeAction === null || view.isActivelyRunning;
 
   // Send a command to the issue's terminal (Resume, or an anomaly Fix).
-  const sendToIssueTerminal = async (command: string, label: string) => {
-    if (issueNumber === undefined) return;
-
+  const sendToIssueTerminal = async (issueNumber: number, command: string, label: string) => {
     // Switch view to Terminal regardless of association state.
     useLayoutStore.getState().setActiveView("terminal");
 
@@ -102,11 +98,8 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
       const newTabId = useTerminalStore.getState().addTab();
       const newTab = useTerminalStore
         .getState()
-        .tabsByProject[activeProjectId]?.find((t) => t.id === newTabId);
-      const newTerminalId = newTab?.activeTerminalId;
-      if (newTerminalId) {
-        useTerminalStore.getState().associateWorkTerminal(issueNumber, newTerminalId);
-      }
+        .tabsByProject[activeProjectId].find((t) => t.id === newTabId)!;
+      useTerminalStore.getState().associateWorkTerminal(issueNumber, newTab.activeTerminalId);
       useToastStore.getState().addToast(
         `Opened a new terminal for issue #${issueNumber}. Click ${label} again to send the command.`,
         "info",
@@ -130,9 +123,8 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
 
   const handleFix = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!fix) return;
-    if (fix.kind === "command") {
-      void sendToIssueTerminal(fix.command, fix.label);
+    if (fix!.kind === "command") {
+      void sendToIssueTerminal(issueNumber!, fix!.command, fix!.label);
     } else if (githubUrl && githubUrl.startsWith("http")) {
       window.open(githubUrl, "_blank");
     } else {
@@ -143,8 +135,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
 
   const handleResume = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (resumeDisabled || !resumeAction) return;
-    void sendToIssueTerminal(resumeAction.command, resumeAction.label);
+    void sendToIssueTerminal(issueNumber!, resumeAction!.command, resumeAction!.label);
   };
 
   // Parallel execution info — present only when a multi-phase group is in flight
@@ -284,7 +275,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
             className="work-action-btn"
             onClick={(e) => {
               e.stopPropagation();
-              if (pauseBlocked === null) handleAction('pause');
+              handleAction('pause');
             }}
             disabled={pauseBlocked !== null}
             title={pauseBlocked ?? "Pause this work item"}
@@ -295,7 +286,7 @@ export function WorkProgressCard({ work, workId, view, planPhases = NO_PHASES, g
             className="work-action-btn"
             onClick={(e) => {
               e.stopPropagation();
-              if (resetBlocked === null) handleAction('reset');
+              handleAction('reset');
             }}
             disabled={resetBlocked !== null}
             title={resetBlocked ?? "Reset to pending"}

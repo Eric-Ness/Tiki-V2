@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import type { SearchAddon } from '@xterm/addon-search';
+import type { GroupProps } from 'react-resizable-panels';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', async () => ({ invoke: (await import('./dom')).invoke }));
@@ -47,7 +48,13 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit = fit; } }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
 vi.mock('@xterm/addon-search', () => ({ SearchAddon: class { constructor() { return search; } } }));
 
-import { backend, calls, fail, openTerminal, setProjects } from './dom';
+let onLayoutChange!: (layout: Record<string, number>) => void;
+vi.mock('react-resizable-panels', async (original) => {
+  const real = await original<typeof import('react-resizable-panels')>();
+  return { ...real, Group: (p: GroupProps) => ((onLayoutChange = p.onLayoutChange as never), (<real.Group {...p} />)) };
+});
+
+import { backend, calls, deferred, fail, openTerminal, setProjects } from './dom';
 import { ResumeBanner } from '../terminal/ResumeBanner';
 import { Terminal } from '../terminal/Terminal';
 import { TerminalPane } from '../terminal';
@@ -114,6 +121,7 @@ describe('Terminal', () => {
     await settle(500);
     expect(onStatusChange).toHaveBeenLastCalledWith('idle');
     act(() => listeners['terminal-exit']({ payload: { id: 'term-1', exitCode: 3 } }));
+    expect(screen.queryByText('Connecting...')).toBeNull();
     expect(xterm.written.join('')).toContain('[Process exited with code 3]');
     expect(onStatusChange).toHaveBeenLastCalledWith('exited');
   });
@@ -225,10 +233,181 @@ describe('Terminal', () => {
     expect(calls('destroy_terminal')[0]).toEqual({ id: 'term-1' });
   });
 
-  it('keeps saying it is connecting when the shell cannot start', async () => {
+  it('says so, and is never ready, when the shell cannot start', async () => {
     backend({ create_terminal: fail('no shell') });
+    const { onStatusChange } = await show({ cwd: undefined });
+    expect(calls('create_terminal')).toEqual([{ id: 'term-1', shell: null, cwd: null }]);
+    expect(screen.queryByText('The shell could not start')).not.toBeNull();
+    expect(screen.queryByText('Connecting...')).toBeNull();
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(calls('resize_terminal')).toEqual([]);
+  });
+
+  it('starts no shell when it is closed at once', async () => {
+    const mount = () => render(<Terminal terminalId="term-1" />);
+    mount().unmount();
+    await settle();
+    const afterOneFrame = mount();
+    await settle(17);
+    afterOneFrame.unmount();
+    await settle();
+    expect(FakeXTerm.all).toEqual([]);
+    expect(calls('create_terminal')).toEqual([]);
+    expect(calls('destroy_terminal')).toEqual([]);
+  });
+
+  it('starts no shell when it is closed before the event listeners are ready', async () => {
+    vi.resetModules();
+    const shared = { ...listeners };
+    const ready = deferred<() => void>();
+    const { listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockReturnValueOnce(ready.promise);
+    const { useTerminal } = await import('../terminal/useTerminal');
+    const { result, unmount } = renderHook(() => useTerminal({ id: 'term-9', onOutput() {}, onExit() {} }));
+    const started = result.current.createTerminal();
+    unmount();
+    ready.resolve(() => {});
+    expect(await started).toBe(false);
+    Object.assign(listeners, shared);
+    expect(calls('create_terminal')).toEqual([]);
+  });
+
+  it('a shell that comes up after the terminal was closed is not reported as ready', async () => {
+    const slow = deferred<null>();
+    backend({ create_terminal: () => slow.promise, destroy_terminal: fail('not found') });
+    const { unmount, onStatusChange } = await show();
+    unmount();
+    await act(async () => slow.resolve(null));
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(calls('resize_terminal')).toEqual([]);
+    expect(calls('destroy_terminal')).toEqual([{ id: 'term-1' }]);
+  });
+
+  describe('layout', () => {
+    let resized!: () => void;
+    const size = (px: number) => {
+      for (const p of ['offsetWidth', 'offsetHeight'] as const) Object.defineProperty(HTMLElement.prototype, p, { configurable: true, value: px });
+    };
+    beforeEach(() => {
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(cb: () => void) { resized = cb; }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+    });
+
+    it('waits until it has a size, also when it is hidden again before it started', async () => {
+      size(0);
+      await show();
+      act(() => resized());
+      await settle();
+      expect(FakeXTerm.all).toEqual([]);
+      size(100);
+      act(() => resized());
+      size(0);
+      await settle();
+      expect(FakeXTerm.all).toEqual([]);
+      size(100);
+      act(() => resized());
+      await settle();
+      expect(FakeXTerm.all).toHaveLength(1);
+      expect(calls('create_terminal')).toHaveLength(1);
+    });
+
+    it('fits once per frame, and not while hidden or after it is closed', async () => {
+      await show();
+      act(() => resized());
+      await settle();
+      fit.mockClear();
+      resized();
+      resized();
+      await settle(20);
+      expect(fit).toHaveBeenCalledOnce();
+      resized();
+      size(0);
+      await settle(20);
+      expect(fit).toHaveBeenCalledOnce();
+      size(100);
+      resized();
+      cleanup();
+      await settle(20);
+      expect(fit).toHaveBeenCalledOnce();
+    });
+
+    it('does not fit when it is closed right after it opened', async () => {
+      await show();
+      act(() => resized());
+      await settle(32);
+      expect(FakeXTerm.all).toHaveLength(1);
+      cleanup();
+      await settle();
+      expect(fit).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a blocked clipboard changes nothing', async () => {
+    const { xterm } = await show();
+    expect(press(xterm, 'C', { shiftKey: true })).toBe(false);
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValue('denied');
+    xterm.selection = 'picked';
+    expect(press(xterm, 'c')).toBe(false);
+    expect(press(xterm, 'v')).toBe(false); // empty clipboard
+    vi.mocked(navigator.clipboard.readText).mockRejectedValue('denied');
+    expect(press(xterm, 'v')).toBe(false);
+    await settle();
+    expect(xterm.paste).not.toHaveBeenCalled();
+  });
+
+  it('F3 without a search text finds nothing, and Ctrl+Shift+K works with caps lock', async () => {
+    const { xterm } = await show();
+    press(xterm, 'f');
+    await settle(150);
+    search.findNext.mockClear();
+    expect(press(xterm, 'F3', { ctrlKey: false })).toBe(false);
+    expect(search.findNext).not.toHaveBeenCalled();
+    press(xterm, 'k', { shiftKey: true });
+    expect(xterm.clear).toHaveBeenCalledOnce();
+  });
+
+  it('logs a shell that stopped answering', async () => {
+    const { xterm } = await show();
+    backend({ write_terminal: fail('gone'), resize_terminal: fail('gone') });
+    act(() => xterm.data('x'));
+    act(() => xterm.resized({ rows: 1, cols: 1 }));
+    await settle();
+    expect(console.warn).toHaveBeenCalledWith('Failed to write to terminal:', 'gone');
+    expect(console.warn).toHaveBeenCalledWith('Failed to resize terminal:', 'gone');
+  });
+
+  it('offers to resume only once the shell runs, and not into a closed one', async () => {
+    openTerminal();
+    useTerminalStore.getState().setLastCommand('term-1', 'claude');
+    const slow = deferred<null>();
+    backend({ create_terminal: () => slow.promise });
+    const { unmount } = await show();
+    expect(screen.queryByText('Resume Conversation')).toBeNull();
+    await act(async () => slow.resolve(null));
+    fireEvent.click(screen.getByText('Resume Conversation'));
+    unmount();
+    await settle(500);
+    expect(calls('write_terminal')).toEqual([]);
+  });
+
+  it('starts in the system theme', async () => {
+    useSettingsStore.getState().updateAppearance({ theme: 'system' });
+    let changed!: (e: { matches: boolean }) => void;
+    window.matchMedia = vi.fn(() => ({ matches: true, addEventListener: (_: string, f: typeof changed) => (changed = f), removeEventListener() {} })) as never;
+    const { xterm } = await show();
+    const background = () => (xterm.options.theme as { background: string }).background;
+    expect(background()).toBe('#1e1e1e');
+    act(() => changed({ matches: false }));
+    expect(background()).toBe('#ffffff');
+    cleanup();
+    useSettingsStore.getState().updateAppearance({ theme: 'light' });
     await show();
-    expect(screen.queryByText('Connecting...')).not.toBeNull();
+    expect((FakeXTerm.all[1].options.theme as { background: string }).background).toBe('#ffffff');
   });
 });
 
@@ -253,6 +432,74 @@ describe('TerminalPane', () => {
     expect(active()).toBe(ids[2]);
     key('w');
     expect(tabs().map((t) => t.id)).toEqual(ids.slice(0, 2));
+  });
+
+  it('closing the last tab opens a fresh one; without an active tab only Ctrl+Tab does something', async () => {
+    await show();
+    const [old] = tabs();
+    key('w');
+    expect(tabs()).toHaveLength(1);
+    expect(tabs()[0].id).not.toBe(old.id);
+    const before = tabs();
+    act(() => useTerminalStore.setState({ activeTabByProject: {} }));
+    for (const [k, shiftKey] of [['w', false], ['H', true], ['|', true], ['x', true]] as const) key(k, { shiftKey });
+    expect(tabs()).toEqual(before);
+    expect(active()).toBeUndefined();
+    key('Tab');
+    expect(active()).toBe(before[0].id);
+  });
+
+  it('uses Cmd on a Mac, and steps back from a middle tab', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    await show();
+    key('T', { shiftKey: true });
+    expect(tabs()).toHaveLength(1);
+    key('T', { shiftKey: true, ctrlKey: false, metaKey: true });
+    expect(tabs()).toHaveLength(2);
+    key('Tab', { shiftKey: true, ctrlKey: false, metaKey: true });
+    expect(active()).toBe(tabs()[0].id);
+    platform.mockRestore();
+  });
+
+  it('works without a project', async () => {
+    setProjects(null, []);
+    await show();
+    key('H', { shiftKey: true });
+    await settle();
+    expect(leaves(tabs('default')[0].splitRoot)).toBe(2);
+    expect(document.querySelectorAll('.terminal-tab')).toHaveLength(1);
+    expect(calls('create_terminal')[0]).toMatchObject({ cwd: null });
+  });
+
+  it('remembers pane sizes', async () => {
+    await show();
+    key('H', { shiftKey: true });
+    await settle();
+    const root = () => tabs()[0].splitRoot as Extract<SplitTreeNode, { type: 'split' }>;
+    act(() => onLayoutChange({ [`${root().id}-1`]: 30, [`${root().id}-0`]: 70 }));
+    expect(root().sizes).toEqual([70, 30]);
+  });
+
+  it('names the folder and background state of a tab; clicks and other keys in the rename box stay there', async () => {
+    await show();
+    fireEvent.click(screen.getByTitle(/New terminal/));
+    const [a, b] = tabs();
+    const change = (extra: object) => act(() => useTerminalStore.setState({ tabsByProject: { p1: [{ ...a, title: 'one', ...extra }, b] } }));
+    const first = () => document.querySelector<HTMLElement>('.terminal-tab')!;
+    change({ backgroundMode: true, cwd: '/p1/sub' });
+    expect([first().title, first().className.includes('terminal-tab-background')]).toEqual(['/p1/sub (background)', true]);
+    change({ backgroundMode: true, cwd: undefined });
+    expect(first().title).toBe('one (background)');
+    change({ backgroundMode: false, cwd: '/p1/sub' });
+    expect(first().title).toBe('/p1/sub');
+    change({ backgroundMode: false, cwd: undefined });
+    expect(first().title).toBe('one');
+    fireEvent.doubleClick(screen.getByText('one'));
+    const input = document.querySelector('.terminal-tab-rename-input')!;
+    fireEvent.click(input);
+    expect(active()).toBe(b.id);
+    fireEvent.keyDown(input, { key: 'a' });
+    expect(document.querySelector('.terminal-tab-rename-input')).toBe(input);
   });
 
   it('Ctrl+W inside the shell deletes a word, not the terminal', async () => {
@@ -393,6 +640,20 @@ describe('TerminalSearch', () => {
     fireEvent.change(screen.getByLabelText('Search terminal buffer'), { target: { value } });
     await settle(150);
   };
+
+  it('an emptied box clears the highlights, and other keys only type', async () => {
+    const onQueryChange = show();
+    search.findNext.mockReturnValueOnce(false);
+    await query('zz');
+    expect(screen.queryByText('No results')).not.toBeNull();
+    search.findNext.mockClear();
+    fireEvent.keyDown(screen.getByLabelText('Search terminal buffer'), { key: 'a' });
+    expect(search.findNext).not.toHaveBeenCalled();
+    await query('');
+    expect(search.findNext.mock.calls).toEqual([['', {}]]);
+    expect(onQueryChange).toHaveBeenLastCalledWith('');
+    expect(screen.queryByText('No results')).toBeNull();
+  });
 
   it('searches after a pause, with case and regex options', async () => {
     const onQueryChange = show();

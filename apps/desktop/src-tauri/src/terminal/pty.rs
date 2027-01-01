@@ -1,10 +1,12 @@
-use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, PtyPair, PtySize};
+use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::fs_utils::failed;
 
 /// Event emitted when terminal produces output
 #[derive(Debug, Clone, Serialize)]
@@ -22,11 +24,19 @@ pub struct TerminalExitEvent {
     pub exit_code: Option<i32>,
 }
 
+/// What a terminal reports to the frontend.
+#[derive(Debug)]
+pub enum TerminalEvent {
+    Output(TerminalOutputEvent),
+    Exit(TerminalExitEvent),
+}
+
 /// A terminal session wrapping a pseudo-terminal
 pub struct TerminalSession {
-    pty_pair: PtyPair,
+    number: u64,
+    master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    /// Child process handle for retrieving exit code
+    /// The shell process, until the reader thread takes it to wait for its exit
     child: Option<Box<dyn PtyChild + Send + Sync>>,
     /// Stop signal sender for the reader thread (set when streaming is started)
     stop_signal: Option<Sender<()>>,
@@ -34,7 +44,7 @@ pub struct TerminalSession {
 
 impl TerminalSession {
     /// Create a new terminal session with the specified shell and working directory
-    pub fn new(shell: Option<String>, cwd: Option<String>) -> Result<Self, String> {
+    pub fn new(number: u64, shell: Option<String>, cwd: Option<String>) -> Result<Self, String> {
         let pty_system = native_pty_system();
 
         // Default terminal size
@@ -45,9 +55,7 @@ impl TerminalSession {
             pixel_height: 0,
         };
 
-        let pty_pair = pty_system
-            .openpty(size)
-            .map_err(|e| format!("Failed to open PTY: {}", e))?;
+        let pty_pair = pty_system.openpty(size).map_err(failed("Failed to open PTY"))?;
 
         // Build the shell command
         let mut cmd = if let Some(shell_path) = shell {
@@ -73,16 +81,18 @@ impl TerminalSession {
         let child = pty_pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| format!("Failed to spawn shell: {}", e))?;
+            .map_err(failed("Failed to spawn shell"))?;
 
         // Get the writer for sending input to the terminal
         let writer = pty_pair
             .master
             .take_writer()
-            .map_err(|e| format!("Failed to get PTY writer: {}", e))?;
+            .map_err(failed("Failed to get PTY writer"))?;
 
+        // Only the shell may hold the other end, or its exit would not end the output.
         Ok(Self {
-            pty_pair,
+            number,
+            master: pty_pair.master,
             writer,
             child: Some(child),
             stop_signal: None,
@@ -93,10 +103,10 @@ impl TerminalSession {
     pub fn write(&mut self, data: &str) -> Result<(), String> {
         self.writer
             .write_all(data.as_bytes())
-            .map_err(|e| format!("Failed to write to PTY: {}", e))?;
+            .map_err(failed("Failed to write to PTY"))?;
         self.writer
             .flush()
-            .map_err(|e| format!("Failed to flush PTY: {}", e))?;
+            .map_err(failed("Failed to flush PTY"))?;
         Ok(())
     }
 
@@ -108,18 +118,16 @@ impl TerminalSession {
             pixel_width: 0,
             pixel_height: 0,
         };
-        self.pty_pair
-            .master
+        self.master
             .resize(size)
-            .map_err(|e| format!("Failed to resize PTY: {}", e))
+            .map_err(failed("Failed to resize PTY"))
     }
 
     /// Take the reader for output streaming (can only be called once)
     pub fn take_reader(&self) -> Result<Box<dyn Read + Send>, String> {
-        self.pty_pair
-            .master
+        self.master
             .try_clone_reader()
-            .map_err(|e| format!("Failed to get PTY reader: {}", e))
+            .map_err(failed("Failed to get PTY reader"))
     }
 
     /// Set the stop signal sender for cleanup
@@ -127,14 +135,10 @@ impl TerminalSession {
         self.stop_signal = Some(sender);
     }
 
-    /// Take the child process handle (for retrieving exit code)
-    pub fn take_child(&mut self) -> Option<Box<dyn PtyChild + Send + Sync>> {
-        self.child.take()
-    }
-
     /// Signal the reader thread to stop
     pub fn stop_reader(&mut self) {
         if let Some(sender) = self.stop_signal.take() {
+            // The reader may already have ended by itself.
             let _ = sender.send(());
         }
     }
@@ -147,11 +151,10 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Global terminal manager singleton
-static TERMINAL_MANAGER: OnceLock<Arc<Mutex<TerminalManager>>> = OnceLock::new();
-
 /// Manages multiple terminal sessions
 pub struct TerminalManager {
+    /// Number of the next session: an id can be reused, a number never is.
+    next: u64,
     sessions: HashMap<String, TerminalSession>,
 }
 
@@ -159,6 +162,7 @@ impl TerminalManager {
     /// Create a new terminal manager
     fn new() -> Self {
         Self {
+            next: 0,
             sessions: HashMap::new(),
         }
     }
@@ -175,7 +179,8 @@ impl TerminalManager {
         }
 
         log::info!("Creating terminal session '{}'", id);
-        let session = TerminalSession::new(shell, cwd)?;
+        self.next += 1;
+        let session = TerminalSession::new(self.next, shell, cwd)?;
         self.sessions.insert(id.clone(), session);
         log::info!("Terminal session '{}' created successfully", id);
         Ok(())
@@ -202,207 +207,211 @@ impl TerminalManager {
     }
 }
 
-/// Get the global terminal manager instance
-pub fn get_terminal_manager() -> Arc<Mutex<TerminalManager>> {
-    TERMINAL_MANAGER
-        .get_or_init(|| Arc::new(Mutex::new(TerminalManager::new())))
-        .clone()
+impl TerminalManager {
+    /// Forget session `number` after its shell exited, letting the reader finish.
+    /// Nothing when it was destroyed, even if its id is in use again.
+    /// Returns it: dropping it can wait for the reader, so not under the lock.
+    fn take_exited(&mut self, id: &str, number: u64) -> Option<TerminalSession> {
+        self.sessions.get(id).filter(|s| s.number == number)?;
+        let mut session = self.remove_session(id)?;
+        session.stop_signal = None;
+        Some(session)
+    }
 }
 
-/// Start the output reader thread for a terminal session
+/// Lock the global terminal manager. A panic elsewhere must not take every
+/// terminal down with it, so a poisoned lock is still used.
+pub fn terminal_manager() -> MutexGuard<'static, TerminalManager> {
+    static MANAGER: OnceLock<Mutex<TerminalManager>> = OnceLock::new();
+    let manager = MANAGER.get_or_init(|| Mutex::new(TerminalManager::new()));
+    manager.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whole characters out of a byte stream whose reads can end mid-character.
+#[derive(Default)]
+struct Utf8Stream {
+    /// Start of a character whose remaining bytes have not arrived yet.
+    partial: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8], out: &mut String) {
+        self.partial.extend_from_slice(bytes);
+        let keep_from = match std::str::from_utf8(&self.partial) {
+            Ok(_) => self.partial.len(),
+            // Cut off mid-character: carry those bytes over.
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            // Garbage in the middle: replace it, recovery is best-effort.
+            Err(_) => self.partial.len(),
+        };
+        let rest = self.partial.split_off(keep_from);
+        out.push_str(&String::from_utf8_lossy(&self.partial));
+        self.partial = rest;
+    }
+
+    /// At the end a partial character is garbage: U+FFFD is the right rendering.
+    fn finish(&mut self, out: &mut String) {
+        out.push_str(&String::from_utf8_lossy(&std::mem::take(&mut self.partial)));
+    }
+}
+
+/// Coalesce window. Short enough that keystroke echo / shell prompts feel
+/// immediate (~4ms floor), but the 64KB size threshold below still bounds
+/// IPC volume during bursts (tab-completion, file dumps). See #264.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(4);
+const FLUSH_SIZE_BYTES: usize = 64 * 1024;
+
+/// Pass everything `reader` yields to `output`, in coalesced chunks, until the
+/// stream ends (true) or `stop` is signalled (false).
+fn pump_output(reader: &mut dyn Read, stop: &Receiver<()>, mut output: impl FnMut(String)) -> bool {
+    let mut buffer = [0u8; 4096];
+    let mut utf8 = Utf8Stream::default();
+    let mut pending = String::new();
+    let mut last_flush = Instant::now();
+
+    loop {
+        if stop.try_recv().is_ok() {
+            return false;
+        }
+        let mut would_block = false;
+        let ended = match reader.read(&mut buffer) {
+            Ok(0) => true,
+            Ok(n) => {
+                utf8.push(&buffer[..n], &mut pending);
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                would_block = true;
+                false
+            }
+            Err(e) => {
+                log::error!("Error reading from PTY: {}", e);
+                true
+            }
+        };
+        if ended {
+            utf8.finish(&mut pending);
+        }
+
+        // MUST run before the WouldBlock sleep, or the final chunk of a burst
+        // would sit waiting for more output.
+        let due = ended || last_flush.elapsed() >= FLUSH_INTERVAL || pending.len() >= FLUSH_SIZE_BYTES;
+        if due && !pending.is_empty() {
+            output(std::mem::take(&mut pending));
+            last_flush = Instant::now();
+        }
+        if ended {
+            // Destroying the session also ends the stream.
+            return stop.try_recv().is_err();
+        }
+
+        // Adaptive nap (#264): short when bytes are still pending (keep echo
+        // latency low), longer when idle (keep idle CPU low).
+        if would_block {
+            let nap = if pending.is_empty() { 8 } else { 2 };
+            std::thread::sleep(Duration::from_millis(nap));
+        }
+    }
+}
+
+/// Start the thread that reports a session's output, and its exit unless the
+/// session was destroyed first.
 pub fn start_output_reader(
     id: String,
-    app_handle: AppHandle,
+    emit: impl Fn(TerminalEvent) + Send + 'static,
 ) -> Result<(), String> {
-    log::info!("Starting output reader for terminal '{}'", id);
-
-    let manager = get_terminal_manager();
-    let mut guard = manager.lock().map_err(|e| format!("Lock error: {}", e))?;
-
-    let session = guard
+    let mut manager = terminal_manager();
+    let session = manager
         .get_session_mut(&id)
         .ok_or_else(|| format!("Terminal session '{}' not found", id))?;
-
-    // Get the reader from the session
     let mut reader = session.take_reader()?;
-
-    // Create stop signal channel
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     session.set_stop_signal(stop_tx);
+    let number = session.number;
+    let child = session.child.take();
+    drop(manager);
 
-    // Clone id for the thread
-    let thread_id = id.clone();
-
-    // Spawn reader thread
+    // Windows keeps the output open until the terminal is closed, so the exit
+    // is seen here, not by the reader. Closing flushes what is left to it.
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let waiting_for = id.clone();
     std::thread::spawn(move || {
-        log::info!("Reader thread started for terminal '{}'", thread_id);
-        let mut buffer = [0u8; 4096];
-        // Trailing bytes from a multi-byte UTF-8 sequence that landed across a
-        // read boundary. Prepended to the next read so split codepoints don't
-        // get mojibake'd into U+FFFD.
-        let mut leftover: Vec<u8> = Vec::with_capacity(8);
-        // Coalesce buffer — flushed every FLUSH_INTERVAL or at FLUSH_SIZE_BYTES.
-        // Stops PowerShell tab-completion from firing hundreds of IPC events.
-        let mut pending = String::new();
-        let mut last_flush = std::time::Instant::now();
-        let mut was_stopped = false;
-        // Coalesce window. Short enough that keystroke echo / shell prompts feel
-        // immediate (~4ms floor), but the 64KB size threshold below still bounds
-        // IPC volume during bursts (tab-completion, file dumps). See #264.
-        const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
-        const FLUSH_SIZE_BYTES: usize = 64 * 1024;
-
-        loop {
-            // Check for stop signal (non-blocking)
-            if stop_rx.try_recv().is_ok() {
-                log::info!("Reader thread for '{}' received stop signal", thread_id);
-                was_stopped = true;
-                break;
-            }
-
-            let mut is_would_block = false;
-            let mut should_break = false;
-
-            match reader.read(&mut buffer) {
-                Ok(0) => {
-                    log::info!("Terminal '{}' EOF reached", thread_id);
-                    // Flush any incomplete UTF-8 leftover lossily — residual partial
-                    // bytes at EOF are genuine garbage and U+FFFD is the correct rendering.
-                    if !leftover.is_empty() {
-                        pending.push_str(&String::from_utf8_lossy(&leftover));
-                        leftover.clear();
-                    }
-                    // Final emit of any pending bytes BEFORE the exit-event logic below.
-                    if !pending.is_empty() {
-                        let event = TerminalOutputEvent {
-                            id: thread_id.clone(),
-                            data: std::mem::take(&mut pending),
-                        };
-                        if let Err(e) = app_handle.emit("terminal-output", event) {
-                            log::error!("Failed to emit terminal-output event: {}", e);
-                        }
-                    }
-                    should_break = true;
-                }
-                Ok(n) => {
-                    // Combine any leftover from the previous read with the freshly read
-                    // bytes, then peel off the longest valid-UTF-8 prefix.
-                    let combined: Vec<u8> = if leftover.is_empty() {
-                        buffer[..n].to_vec()
-                    } else {
-                        let mut c = std::mem::take(&mut leftover);
-                        c.extend_from_slice(&buffer[..n]);
-                        c
-                    };
-
-                    match std::str::from_utf8(&combined) {
-                        Ok(s) => pending.push_str(s),
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            // SAFETY: bytes[..valid_up_to] is guaranteed valid UTF-8
-                            // by the Utf8Error contract.
-                            let valid = unsafe {
-                                std::str::from_utf8_unchecked(&combined[..valid_up_to])
-                            };
-                            pending.push_str(valid);
-                            match e.error_len() {
-                                None => {
-                                    // Incomplete multi-byte sequence at end — carry over.
-                                    leftover.extend_from_slice(&combined[valid_up_to..]);
-                                }
-                                Some(_) => {
-                                    // Genuine mid-stream garbage — lossy-replace this chunk's remainder.
-                                    // Don't try to carry over after mid-stream garbage; recovery is best-effort.
-                                    pending.push_str(&String::from_utf8_lossy(&combined[valid_up_to..]));
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    is_would_block = true;
-                }
-                Err(e) => {
-                    log::error!("Error reading from PTY '{}': {}", thread_id, e);
-                    should_break = true;
-                }
-            }
-
-            if should_break {
-                break;
-            }
-
-            // Flush coalesce buffer if interval elapsed or size threshold met.
-            // MUST run before the WouldBlock sleep — otherwise idle periods after
-            // a burst would leave the final chunk stuck waiting for more output.
-            if !pending.is_empty()
-                && (last_flush.elapsed() >= FLUSH_INTERVAL || pending.len() >= FLUSH_SIZE_BYTES)
-            {
-                let event = TerminalOutputEvent {
-                    id: thread_id.clone(),
-                    data: std::mem::take(&mut pending),
-                };
-                if let Err(e) = app_handle.emit("terminal-output", event) {
-                    log::error!("Failed to emit terminal-output event: {}", e);
-                }
-                last_flush = std::time::Instant::now();
-            }
-
-            // Only sleep on WouldBlock — non-WouldBlock iterations loop immediately
-            // to drain large bursts (tab completion, file dumps) as fast as possible.
-            // Adaptive nap (#264): a short 2ms when bytes are still pending (the next
-            // flush is imminent — keep echo latency low) vs 8ms when truly idle (keep
-            // idle CPU low instead of busy-spinning).
-            if is_would_block {
-                let nap = if pending.is_empty() { 8 } else { 2 };
-                std::thread::sleep(std::time::Duration::from_millis(nap));
-            }
-        }
-
-        // Emit terminal-exit event (unless manually stopped via destroy_terminal)
-        if !was_stopped {
-            // Retrieve exit code from the child process handle
-            let exit_code = {
-                let manager = get_terminal_manager();
-                let mut child = manager
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| {
-                        guard.get_session_mut(&thread_id)
-                            .and_then(|session| session.take_child())
-                    });
-                // Process already exited (EOF reached), so wait() returns immediately
-                child.as_mut().and_then(|c| {
-                    match c.wait() {
-                        Ok(status) => Some(status.exit_code() as i32),
-                        Err(e) => {
-                            log::warn!("Failed to get exit code for '{}': {}", thread_id, e);
-                            None
-                        }
-                    }
-                })
-            };
-
-            log::info!("Emitting terminal-exit event for '{}' (exit_code: {:?})", thread_id, exit_code);
-            let exit_event = TerminalExitEvent {
-                id: thread_id.clone(),
-                exit_code,
-            };
-
-            if let Err(e) = app_handle.emit("terminal-exit", exit_event) {
-                log::error!("Failed to emit terminal-exit event: {}", e);
-            }
-
-            // Auto-cleanup the session from the manager
-            let manager = get_terminal_manager();
-            let _ = manager.lock().map(|mut guard| {
-                guard.remove_session(&thread_id);
-            });
-        }
-
-        log::info!("Reader thread for '{}' exiting", thread_id);
+        let status = child.and_then(|mut c| c.wait().ok());
+        let _ = exit_tx.send(status.map(|s| s.exit_code() as i32));
+        let exited = terminal_manager().take_exited(&waiting_for, number);
+        drop(exited);
     });
 
-    log::info!("Output reader started for terminal '{}'", id);
+    std::thread::spawn(move || {
+        let output = |data| emit(TerminalEvent::Output(TerminalOutputEvent { id: id.clone(), data }));
+        if pump_output(&mut *reader, &stop_rx, output) {
+            let exit_code = exit_rx.recv().ok().flatten();
+            log::info!("Terminal '{}' exited (exit_code: {:?})", id, exit_code);
+            emit(TerminalEvent::Exit(TerminalExitEvent { id, exit_code }));
+        }
+    });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Error, ErrorKind};
+
+    /// Plays back one result per read.
+    struct Script(VecDeque<Result<Vec<u8>, ErrorKind>>);
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = self.0.pop_front().unwrap_or(Ok(Vec::new())).map_err(Error::from)?;
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    fn pump(reads: Vec<Result<&[u8], ErrorKind>>) -> String {
+        log::set_max_level(log::LevelFilter::Trace);
+        let mut script = Script(reads.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect());
+        let (_stop, stopped) = mpsc::channel();
+        let mut seen = String::new();
+        assert!(pump_output(&mut script, &stopped, |s| seen.push_str(&s)));
+        seen
+    }
+
+    #[test]
+    fn a_character_split_across_reads_arrives_whole() {
+        let bytes = "aé漢z".as_bytes();
+        let each: Vec<_> = bytes.chunks(1).map(Ok).collect();
+        assert_eq!(pump(each), "aé漢z");
+    }
+
+    #[test]
+    fn garbage_is_replaced_and_later_text_survives() {
+        assert_eq!(pump(vec![Ok(b"a\xffb"), Ok(b"c")]), "a\u{fffd}bc");
+        assert_eq!(pump(vec![Ok(b"a\xc3")]), "a\u{fffd}", "cut off at the end");
+    }
+
+    #[test]
+    fn output_is_not_lost_when_the_pty_is_idle_or_fails() {
+        let idle = Err(ErrorKind::WouldBlock);
+        assert_eq!(pump(vec![Ok(b"one"), idle, idle, idle, Ok(b"two"), Err(ErrorKind::Other)]), "onetwo");
+    }
+
+    #[test]
+    fn an_exit_does_not_close_a_newer_session_with_the_same_id() {
+        let mut manager = TerminalManager::new();
+        manager.create_session("t".into(), None, None).unwrap();
+        assert!(manager.take_exited("t", 99).is_none());
+        assert!(manager.get_session("t").is_some());
+        assert!(manager.take_exited("t", 1).is_some());
+        assert!(manager.get_session("t").is_none());
+    }
+
+    #[test]
+    fn a_stop_signal_ends_the_pump_without_an_exit() {
+        let (stop, stopped) = mpsc::channel();
+        stop.send(()).unwrap();
+        let mut script = Script(VecDeque::from([Ok(b"late".to_vec())]));
+        assert!(!pump_output(&mut script, &stopped, |_| panic!("no output after stop")));
+    }
 }

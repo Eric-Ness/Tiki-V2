@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{gh_error_message, hidden_command};
+use super::{gh_error_message, gh_output, hidden_command};
 
 // ─── Rate Limit Types ─────────────────────────────────────────────────────────
 
@@ -55,14 +55,7 @@ pub fn fetch_rate_limit_status(project_path: Option<String>) -> Result<RateLimit
         cmd.current_dir(path);
     }
 
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "GitHub CLI (gh) is not installed. Please install it from https://cli.github.com/"
-                .to_string()
-        } else {
-            format!("Failed to run gh CLI: {}", e)
-        }
-    })?;
+    let output = gh_output(cmd)?;
 
     if !output.status.success() {
         return Err(gh_error_message(&String::from_utf8_lossy(&output.stderr)));

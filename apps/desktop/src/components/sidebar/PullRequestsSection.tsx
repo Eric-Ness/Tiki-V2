@@ -43,7 +43,6 @@ export function PullRequestsSection() {
 
   const fetchPrs = useCallback(async () => {
     const isCurrent = beginRequest();
-    if (!isCurrent()) return;
     // Don't fetch if no project is selected
     if (!activeProject) {
       setPrs([]);

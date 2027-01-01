@@ -19,6 +19,7 @@ export default defineConfig({
       include: ['src/**/*.{ts,tsx}'],
       exclude: ['src/**/__tests__/**', 'src/**/*.d.ts'],
       reporter: ['text-summary', 'html'],
+      thresholds: { 100: true },
     },
   },
 });

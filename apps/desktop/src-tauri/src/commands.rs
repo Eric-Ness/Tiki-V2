@@ -1,4 +1,4 @@
-use crate::fs_utils::{self, BackupInfo};
+use crate::fs_utils::{self, failed, BackupInfo};
 use crate::state::{
     DiagnosticsReport, History, LegacyArtifacts, ReleaseCheck, RemovedRecord, StaleActivePlan,
     TikiPlan, TikiRelease, TikiReleaseStatus, TikiState, UnverifiedCriterion, WorkContext,
@@ -11,8 +11,6 @@ use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
 
 /// Framework command files embedded at compile time. The bundled framework
 /// version always matches the desktop binary (kept in sync by version-bump.mjs),
@@ -156,8 +154,7 @@ pub(crate) fn update_work_status_at(
             .ok_or_else(|| "state.json not found".to_string())?;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         apply_work_action(&mut state, work_id, &action, &now)?;
-        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        fs_utils::atomic_write(&state_file, &content)
+        fs_utils::write_json(&state_file, &state)
     })
 }
 
@@ -260,27 +257,8 @@ pub fn save_plan(
 ) -> Result<(), String> {
     let path = resolve_tiki_path(tiki_path.as_deref())?;
     let plans_dir = path.join("plans");
-    std::fs::create_dir_all(&plans_dir)
-        .map_err(|e| format!("Failed to create plans directory: {}", e))?;
-    let plan_file = plans_dir.join(format!("issue-{}.json", issue_number));
-    let content = serde_json::to_string_pretty(&plan)
-        .map_err(|e| format!("Failed to serialize plan: {}", e))?;
-    fs_utils::atomic_write(&plan_file, &content)
-}
-
-/// Open a native folder picker dialog and return the selected path
-#[tauri::command]
-pub fn select_project_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let folder = app
-        .dialog()
-        .file()
-        .set_title("Select Project Directory")
-        .blocking_pick_folder();
-
-    match folder {
-        Some(path) => Ok(Some(path.to_string())),
-        None => Ok(None),
-    }
+    std::fs::create_dir_all(&plans_dir).map_err(failed("Failed to create plans directory"))?;
+    fs_utils::write_json(&plans_dir.join(format!("issue-{}.json", issue_number)), &plan)
 }
 
 /// Check if the given path contains a .tiki folder (is a valid Tiki project)
@@ -299,13 +277,13 @@ pub fn validate_tiki_directory(path: String) -> Result<bool, String> {
 /// feeding events for the wrong project. A folder without `.tiki` is fine; the
 /// watcher waits for it to appear. Only a path that isn't a directory at all is
 /// an error, and even then the old watcher has been stopped.
-#[tauri::command]
-pub fn switch_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
+pub fn switch_project(
+    emit: impl Fn(watcher::TikiFileEvent) + Send + 'static,
+    path: String,
+) -> Result<(), String> {
     let project_path = PathBuf::from(&path);
     let is_dir = project_path.is_dir();
-
-    watcher::switch_watch_path(app, project_path)?;
-
+    watcher::switch_watch_path(emit, project_path);
     if !is_dir {
         return Err(format!("Project folder not found: {}", path));
     }
@@ -552,18 +530,22 @@ pub fn save_tiki_release(
         {
             content.extend(edited);
         }
-        let content = serde_json::to_string_pretty(&content).map_err(|e| e.to_string())?;
-        fs_utils::atomic_write(&file_path, &content)?;
+        fs_utils::write_json(&file_path, &content)?;
 
         if let Some(old_file) = old_file.filter(|old| *old != file_path) {
-            if let Err(e) = std::fs::remove_file(&old_file) {
-                // Undo, so one release never ends up under two versions.
-                let _ = std::fs::remove_file(&file_path);
-                return Err(format!("could not remove {:?}: {}", old_file, e));
-            }
+            remove_renamed(&old_file, &file_path)?;
         }
         log::info!("Saved release {} to {:?}", release.version, file_path);
         Ok(())
+    })
+}
+
+/// Remove `old` after its content was saved as `new`; if that fails, remove
+/// `new` again, so one release never ends up under two versions.
+fn remove_renamed(old: &Path, new: &Path) -> Result<(), String> {
+    std::fs::remove_file(old).map_err(|e| {
+        let _ = std::fs::remove_file(new);
+        format!("could not remove {:?}: {}", old, e)
     })
 }
 
@@ -650,19 +632,14 @@ pub fn list_research_docs(tiki_path: Option<String>) -> Result<Vec<ResearchDocMe
     let mut docs = Vec::new();
     let entries = std::fs::read_dir(&research_dir).map_err(|e| e.to_string())?;
 
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
         let file_path = entry.path();
 
         if !file_path.extension().map_or(false, |ext| ext == "md") {
             continue;
         }
 
-        let filename = match file_path.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => continue,
-        };
-
+        let filename = entry.file_name().to_string_lossy().to_string();
         let content = match std::fs::read_to_string(&file_path) {
             Ok(c) => c,
             Err(e) => {
@@ -876,22 +853,22 @@ pub(crate) fn resolve_tiki_path(tiki_path: Option<&str>) -> Result<PathBuf, Stri
 /// Install or refresh the embedded Tiki framework commands into a project's
 /// `.claude/commands/tiki/` directory and stamp `<project>/.tiki/.framework-version`
 /// with the desktop binary's version.
-#[tauri::command]
-pub fn install_framework(app: AppHandle, project_path: String) -> Result<String, String> {
-    let project = PathBuf::from(&project_path);
+pub fn install_framework(project_path: String, version: String) -> Result<String, String> {
+    install_framework_inner(&existing_project(&project_path)?, &version)?;
+    Ok(version)
+}
+
+fn existing_project(project_path: &str) -> Result<PathBuf, String> {
+    let project = PathBuf::from(project_path);
     if !project.exists() {
         return Err(format!("Project path does not exist: {}", project_path));
     }
-
-    let version = app.package_info().version.to_string();
-    install_framework_inner(&project, &version)?;
-    Ok(version)
+    Ok(project)
 }
 
 /// Write the embedded Tiki framework into `project`: `.claude/commands/tiki/*`,
 /// `.claude/tiki/scripts/*`, the reconciler hook, and `.tiki/.framework-version`
-/// stamped with `version`. AppHandle-free so it can be reused by
-/// `init_tiki_project` and exercised directly in unit tests. Idempotent (overwrites
+/// stamped with `version`. Shared with `init_tiki_project`. Idempotent (overwrites
 /// the embedded files in place).
 fn install_framework_inner(project: &Path, version: &str) -> Result<(), String> {
     let commands_dir = project.join(".claude").join("commands").join("tiki");
@@ -899,10 +876,8 @@ fn install_framework_inner(project: &Path, version: &str) -> Result<(), String> 
 
     let mut installed = 0;
     for file in FRAMEWORK_COMMANDS.files() {
-        let name = file
-            .path()
-            .file_name()
-            .ok_or_else(|| "embedded framework file missing name".to_string())?;
+        // The embedded folders are flat, so the path is the name.
+        let name = file.path();
         let target = commands_dir.join(name);
         std::fs::write(&target, file.contents()).map_err(|e| e.to_string())?;
         installed += 1;
@@ -920,10 +895,8 @@ fn install_framework_inner(project: &Path, version: &str) -> Result<(), String> 
     std::fs::create_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
     let mut scripts_installed = 0;
     for file in FRAMEWORK_SCRIPTS.files() {
-        let name = file
-            .path()
-            .file_name()
-            .ok_or_else(|| "embedded framework script missing name".to_string())?;
+        // The embedded folders are flat, so the path is the name.
+        let name = file.path();
         std::fs::write(scripts_dir.join(name), file.contents()).map_err(|e| e.to_string())?;
         scripts_installed += 1;
     }
@@ -954,32 +927,25 @@ fn install_framework_inner(project: &Path, version: &str) -> Result<(), String> 
 /// Returns a list of non-fatal warnings (e.g. a skipped git commit on a machine
 /// without `user.name`/`user.email`). A git failure NEVER aborts init. Does NOT
 /// call `switch_project` — the frontend sequences that after init (#285).
-#[tauri::command]
 pub fn init_tiki_project(
-    app: AppHandle,
     project_path: String,
     init_git: Option<bool>,
+    version: String,
 ) -> Result<Vec<String>, String> {
-    let project = PathBuf::from(&project_path);
-    if !project.exists() {
-        return Err(format!("Project path does not exist: {}", project_path));
-    }
-
+    let project = existing_project(&project_path)?;
     let mut warnings: Vec<String> = Vec::new();
 
-    install_framework_inner(&project, &app.package_info().version.to_string())?;
+    install_framework_inner(&project, &version)?;
     fs_utils::seed_state_if_absent(&project.join(".tiki"))?;
     fs_utils::write_starter_gitignore(&project)?;
 
     if init_git.unwrap_or(true) && !project.join(".git").exists() {
         // Best-effort: a git failure (e.g. missing user.name/user.email, or git
         // not installed) must not abort init — capture it as a warning.
-        if let Err(e) = crate::github::git_init(project_path.clone()) {
-            warnings.push(format!("git init/commit skipped: {e}"));
-        } else if let Err(e) = crate::github::git_commit_all(
-            project_path.clone(),
-            "chore: initialize Tiki project".into(),
-        ) {
+        let message = "chore: initialize Tiki project".to_string();
+        let committed = crate::github::git_init(project_path.clone())
+            .and_then(|()| crate::github::git_commit_all(project_path, message));
+        if let Err(e) = committed {
             warnings.push(format!("git init/commit skipped: {e}"));
         }
     }
@@ -1208,30 +1174,25 @@ pub fn tiki_doctor(tiki_path: Option<String>) -> Result<DiagnosticsReport, Strin
 
     // release_checks: reuse the location-derived loader (archive/ => archived=true),
     // so this stays consistent with how the sidebar derives "completed".
-    let mut release_checks = Vec::new();
-    if let Ok(releases) =
-        load_tiki_releases(Some(path.to_string_lossy().to_string()), Some(true))
-    {
-        for r in releases {
-            let location = if r.archived { "archive" } else { "active" }.to_string();
-            let status = match r.status {
+    let releases = load_tiki_releases(Some(path.to_string_lossy().to_string()), Some(true));
+    let release_checks = releases
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| ReleaseCheck {
+            location: if r.archived { "archive" } else { "active" }.to_string(),
+            status: match r.status {
                 TikiReleaseStatus::Active => "active",
                 TikiReleaseStatus::Completed => "completed",
                 TikiReleaseStatus::Shipped => "shipped",
                 TikiReleaseStatus::NotPlanned => "not_planned",
             }
-            .to_string();
+            .to_string(),
             // archived_but_active is the expected resting state for shipped releases
             // (see ReleaseCheck doc); computed faithfully, judged by the UI (#262).
-            let archived_but_active = r.archived && r.status == TikiReleaseStatus::Active;
-            release_checks.push(ReleaseCheck {
-                version: r.version,
-                location,
-                status,
-                archived_but_active,
-            });
-        }
-    }
+            archived_but_active: r.archived && r.status == TikiReleaseStatus::Active,
+            version: r.version,
+        })
+        .collect();
 
     let recent_releases_missing_json = compute_recent_releases_missing_json(&path);
 
@@ -1615,62 +1576,55 @@ pub fn normalize_archived_releases(tiki_path: Option<String>) -> Result<usize, S
         if !file_path.extension().map_or(false, |ext| ext == "json") {
             continue;
         }
-
-        let content = match std::fs::read_to_string(&file_path) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Failed to read archived release {:?}: {}", file_path, e);
-                continue;
-            }
+        let Some(mut value) = read_json_object_or_warn(&file_path) else {
+            continue;
         };
-
-        let mut value: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("Failed to parse archived release {:?}: {}", file_path, e);
-                continue;
-            }
-        };
-
-        let obj = match value.as_object_mut() {
-            Some(o) => o,
-            None => {
-                log::warn!("Archived release {:?} is not a JSON object; skipping", file_path);
-                continue;
-            }
-        };
-
         // Already shipped? leave the file byte-for-byte untouched.
-        let already_shipped = obj
-            .get("status")
-            .and_then(|s| s.as_str())
-            .map(|s| s == "shipped")
-            .unwrap_or(false);
-        if already_shipped {
+        if value.get("status").and_then(|s| s.as_str()) == Some("shipped") {
             continue;
         }
-
-        obj.insert(
-            "status".to_string(),
-            serde_json::Value::String("shipped".to_string()),
-        );
-
-        let serialized = match serde_json::to_string_pretty(&value) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("Failed to serialize archived release {:?}: {}", file_path, e);
-                continue;
-            }
-        };
-
-        if let Err(e) = fs_utils::atomic_write(&file_path, &serialized) {
-            log::warn!("Failed to rewrite archived release {:?}: {}", file_path, e);
-            continue;
-        }
-        fixed += 1;
+        value.insert("status".to_string(), "shipped".into());
+        fixed += count_fixed(&file_path, fs_utils::write_json(&file_path, &value));
     }
 
     Ok(fixed)
+}
+
+/// A JSON object from a file the doctor's fixers may rewrite. Anything else is
+/// skipped with a warning: one bad file never fails the whole operation.
+fn read_json_object_or_warn(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string());
+    let parsed = text.and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()));
+    parsed.map_err(|e| log::warn!("Skipping {:?}: {}", path, e)).ok()
+}
+
+/// 1 for a file a fixer changed; 0, with a warning, for one it could not.
+fn count_fixed(path: &Path, result: Result<(), String>) -> usize {
+    match result {
+        Ok(()) => 1,
+        Err(e) => {
+            log::warn!("Leaving {:?} as it is: {}", path, e);
+            0
+        }
+    }
+}
+
+/// Move a finished artifact to `dest` in an archive folder, rewritten as
+/// `value` first when given.
+fn move_to_archive(
+    from: &Path,
+    dest: &Path,
+    value: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
+    if dest.exists() {
+        return Err("the archive already has it; leaving the active copy untouched".to_string());
+    }
+    if let Some(value) = value {
+        fs_utils::write_json(from, value)?;
+    }
+    let dir = dest.parent().unwrap_or(dest);
+    std::fs::create_dir_all(dir).map_err(failed("Failed to create the archive folder"))?;
+    std::fs::rename(from, dest).map_err(failed("Failed to move into the archive"))
 }
 
 /// One-shot fixer for stale ACTIVE-location release defs (#301) — the REVERSE of
@@ -1705,73 +1659,22 @@ pub fn archive_stale_release_defs(tiki_path: Option<String>) -> Result<usize, St
             continue;
         }
 
-        let content = match std::fs::read_to_string(&file_path) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Failed to read release def {:?}: {}", file_path, e);
-                continue;
-            }
+        let Some(mut value) = read_json_object_or_warn(&file_path) else {
+            continue;
         };
-        let mut value: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("Failed to parse release def {:?}: {}", file_path, e);
-                continue;
-            }
-        };
-        let status = value
-            .get("status")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let status = value.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
         if status == "active" {
             continue; // live release — never touched
         }
 
-        let file_name = match file_path.file_name() {
-            Some(n) => n.to_os_string(),
-            None => continue,
-        };
-        let dest = archive_dir.join(&file_name);
-        if dest.exists() {
-            log::warn!(
-                "Archive already has {:?}; leaving the active copy untouched",
-                file_name
-            );
-            continue;
-        }
-
         // completed/shipped normalize to "shipped" (the archived resting state);
         // anything else (e.g. not_planned) keeps its status — location is the fix.
-        if status == "completed" || status == "shipped" {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert(
-                    "status".to_string(),
-                    serde_json::Value::String("shipped".to_string()),
-                );
-            }
-            let serialized = match serde_json::to_string_pretty(&value) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::warn!("Failed to serialize release def {:?}: {}", file_path, e);
-                    continue;
-                }
-            };
-            if let Err(e) = fs_utils::atomic_write(&file_path, &serialized) {
-                log::warn!("Failed to rewrite release def {:?}: {}", file_path, e);
-                continue;
-            }
+        let finished = status == "completed" || status == "shipped";
+        if finished {
+            value.insert("status".to_string(), "shipped".into());
         }
-
-        if let Err(e) = std::fs::create_dir_all(&archive_dir) {
-            log::warn!("Failed to create {:?}: {}", archive_dir, e);
-            continue;
-        }
-        if let Err(e) = std::fs::rename(&file_path, &dest) {
-            log::warn!("Failed to move {:?} into archive: {}", file_path, e);
-            continue;
-        }
-        moved += 1;
+        let dest = archive_dir.join(entry.file_name());
+        moved += count_fixed(&file_path, move_to_archive(&file_path, &dest, finished.then_some(&value)));
     }
 
     Ok(moved)
@@ -1802,69 +1705,21 @@ pub fn archive_stale_plans(tiki_path: Option<String>) -> Result<usize, String> {
         let file_name = format!("issue-{}.json", stale.issue);
         let from = plans_dir.join(&file_name);
         let dest = archive_dir.join(&file_name);
-        if dest.exists() {
-            log::warn!(
-                "Archive already has {}; leaving the active copy untouched",
-                file_name
-            );
+        let Some(mut value) = read_json_object_or_warn(&from) else {
             continue;
-        }
-
-        let content = match std::fs::read_to_string(&from) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Failed to read plan {:?}: {}", from, e);
-                continue;
-            }
-        };
-        let mut value: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("Failed to parse plan {:?}: {}", from, e);
-                continue;
-            }
         };
 
         // Normalize phase statuses (mirrors the #300 migration): the issue is
         // finished, so anything not completed/skipped is recording drift.
-        if let Some(phases) = value.get_mut("phases").and_then(|p| p.as_array_mut()) {
-            for phase in phases {
-                let keep = matches!(
-                    phase.get("status").and_then(|s| s.as_str()),
-                    Some("completed") | Some("skipped")
-                );
-                if !keep {
-                    if let Some(obj) = phase.as_object_mut() {
-                        obj.insert(
-                            "status".to_string(),
-                            serde_json::Value::String("completed".to_string()),
-                        );
-                    }
-                }
+        let phases = value.get_mut("phases").and_then(|p| p.as_array_mut());
+        for phase in phases.into_iter().flatten().filter_map(|p| p.as_object_mut()) {
+            let status = phase.get("status").and_then(|s| s.as_str());
+            if !matches!(status, Some("completed") | Some("skipped")) {
+                phase.insert("status".to_string(), "completed".into());
             }
         }
 
-        let serialized = match serde_json::to_string_pretty(&value) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("Failed to serialize plan {:?}: {}", from, e);
-                continue;
-            }
-        };
-        if let Err(e) = fs_utils::atomic_write(&from, &serialized) {
-            log::warn!("Failed to rewrite plan {:?}: {}", from, e);
-            continue;
-        }
-
-        if let Err(e) = std::fs::create_dir_all(&archive_dir) {
-            log::warn!("Failed to create {:?}: {}", archive_dir, e);
-            continue;
-        }
-        if let Err(e) = std::fs::rename(&from, &dest) {
-            log::warn!("Failed to move {:?} into archive: {}", from, e);
-            continue;
-        }
-        moved += 1;
+        moved += count_fixed(&from, move_to_archive(&from, &dest, Some(&value)));
     }
 
     Ok(moved)
@@ -2083,9 +1938,7 @@ fn legacy_command_files(commands_dir: &Path) -> Vec<String> {
         return out;
     };
     for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+        let name = entry.file_name().to_string_lossy().to_string();
         let lower = name.to_lowercase();
         let Some(stem) = lower.strip_suffix(".md") else {
             continue;
@@ -2175,6 +2028,10 @@ fn read_workflow_findings(tiki_path: &Path) -> WorkflowFindings {
         recent,
     }
 }
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod file_tests;
 
 #[cfg(test)]
 mod tests {

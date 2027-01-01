@@ -375,8 +375,7 @@ pub fn state_transition(input: TransitionInput) -> Result<TikiState, String> {
         apply_transition(&mut state, input)?;
 
         // Persist atomically so the watcher doesn't see partial JSON.
-        let content = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        fs_utils::atomic_write(&state_file, &content)?;
+        fs_utils::write_json(&state_file, &state)?;
 
         Ok(state)
     })
@@ -840,5 +839,74 @@ mod tests {
 
             assert_eq!(actual, expected, "mutation-body parity drift in case '{}'", name);
         }
+    }
+
+    fn input(json: serde_json::Value) -> TransitionInput {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_release_is_created_moved_and_kept_apart_from_issues() {
+        let mut state = fresh_state();
+        let create = serde_json::json!({
+            "workId": "release:v1", "toStatus": "executing", "toStep": "EXECUTE",
+            "release": { "version": "v1", "issues": [1] }
+        });
+        let mut without = create.clone();
+        without.as_object_mut().unwrap().remove("release");
+        assert!(apply_transition(&mut state, input(without)).unwrap_err().contains("requires a 'release' payload"));
+        apply_transition(&mut state, input(create)).unwrap();
+        let ship = serde_json::json!({ "workId": "release:v1", "toStatus": "shipping", "toStep": "SHIP" });
+        apply_transition(&mut state, input(ship)).unwrap();
+        let Some(WorkContext::Release(release)) = state.active_work.get("release:v1").cloned() else { panic!() };
+        assert_eq!((&release.status, &release.pipeline_step), (&WorkStatus::Shipping, &Some(PipelineStep::Ship)));
+
+        // Entries filed under the wrong kind of key are not turned into the other kind.
+        seed_issue(&mut state, 1, WorkStatus::Shipping, None);
+        let issue = state.active_work.remove("issue:1").unwrap();
+        state.active_work.insert("release:v2".into(), issue);
+        state.active_work.insert("issue:2".into(), WorkContext::Release(release));
+        for (id, why) in [("release:v2", "cannot retype as release"), ("issue:2", "cannot retype as issue")] {
+            let err = apply_transition(&mut state, input(serde_json::json!({ "workId": id, "toStatus": "completed", "toStep": "SHIP" })));
+            assert!(err.unwrap_err().contains(why));
+        }
+    }
+
+    #[test]
+    fn parallel_work_is_recorded_while_executing_and_cleared_on_ship() {
+        let mut state = fresh_state();
+        seed_issue(&mut state, 1, WorkStatus::Executing, None);
+        let group = serde_json::json!({ "groupId": "g", "phases": [1, 2], "startedAt": "2026-01-01T00:00:00Z", "currentGroup": [1, 2], "completedInGroup": [], "totalInGroup": 2 });
+        let parallel_of = |state: &TikiState| match &state.active_work["issue:1"] {
+            WorkContext::Issue(c) => c.parallel_execution.is_some(),
+            WorkContext::Release(_) => unreachable!(),
+        };
+        apply_transition(&mut state, input(serde_json::json!({ "workId": "issue:1", "toStatus": "executing", "parallelExecution": group }))).unwrap();
+        assert!(parallel_of(&state));
+        apply_transition(&mut state, input(serde_json::json!({ "workId": "issue:1", "toStatus": "shipping" }))).unwrap();
+        assert!(!parallel_of(&state));
+    }
+
+    #[test]
+    fn the_command_creates_the_file_and_a_refused_move_leaves_it_alone() {
+        let dir = crate::test_support::TempDir::new("transition");
+        let call = |status: &str| {
+            state_transition(input(serde_json::json!({
+                "workId": "issue:5", "toStatus": status, "issue": { "number": 5 }, "tikiPath": dir.arg()
+            })))
+        };
+        assert_eq!(call("executing").unwrap().active_work.len(), 1);
+        call("shipping").unwrap();
+        let before = dir.read("state.json");
+        assert!(before.contains("\"shipping\""));
+        assert!(call("pending").unwrap_err().contains("illegal transition"));
+        assert_eq!(dir.read("state.json"), before);
+    }
+
+    #[test]
+    fn a_new_issue_needs_its_details() {
+        let plan = serde_json::json!({ "workId": "issue:8", "toStatus": "planning", "toStep": "PLAN" });
+        let err = apply_transition(&mut fresh_state(), input(plan)).unwrap_err();
+        assert!(err.contains("requires an 'issue' payload"), "{err}");
     }
 }

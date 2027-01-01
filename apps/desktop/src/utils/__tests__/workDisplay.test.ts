@@ -249,3 +249,43 @@ describe('deriveIssueListBadge (issue list, #310)', () => {
     expect(b.display.column).toBe('open');
   });
 });
+
+describe('incomplete activeWork entries', () => {
+  it('takes the number from the key when the issue object is missing, and skips a key without one', () => {
+    const activeWork: ActiveWorkLike = {
+      'issue:12': { type: 'issue', status: 'executing' },
+      'issue:3': { type: 'issue', status: 'planning' },
+      'issue:abc': { type: 'issue', status: 'planning' },
+    };
+    expect(missingActiveWorkIssueNumbers([], activeWork)).toEqual([3, 12]);
+    const cards = unionActiveWorkIssues([], activeWork);
+    expect(cards.map((c) => c.title)).toEqual(['Issue #12', 'Issue #3']);
+  });
+
+  it('without activeWork the union is just the fetched issues', () => {
+    expect(unionActiveWorkIssues([gh(1, 'OPEN')], null).map((i) => i.number)).toEqual([1]);
+  });
+
+  it('a phase pointer without a position or status counts nothing as done', () => {
+    expect(deriveExecuteProgress(null, { total: 2 })).toMatchObject({ done: 0, segments: ['pending', 'pending'] });
+    expect(deriveExecuteProgress(null, { current: 1, total: 2 })?.segments).toEqual(['pending', 'pending']);
+  });
+
+  it.each([
+    ['failed', 'failed'],
+    ['completed', 'completed'],
+    ['skipped', 'completed'],
+    ['pending', 'pending'],
+  ])('the current phase, %s in state.json, shows as %s', (status, segment) => {
+    expect(deriveExecuteProgress(null, { current: 1, total: 1, status })?.segments).toEqual([segment]);
+  });
+
+  it.each([
+    ['GET', '/tiki:get 3'],
+    ['PLAN', '/tiki:plan 3'],
+    ['AUDIT', '/tiki:audit 3'],
+    ['EXECUTE', '/tiki:execute 3'],
+  ])('a failure at %s retries with %s', (step, command) => {
+    expect(getResumeAction('failed', step, 3)).toEqual({ label: 'Retry', command });
+  });
+});

@@ -5,7 +5,9 @@ import { useLayoutStore } from '../layoutStore';
 import { filterPrsBySearch, usePullRequestsStore, type GitHubPullRequest } from '../pullRequestsStore';
 import { useReleasesStore } from '../releasesStore';
 import { DEFAULT_GITHUB_SETTINGS, DEFAULT_TERMINAL_SETTINGS, useSettingsStore } from '../settingsStore';
+import { useSelectionStore } from '../selectionStore';
 import { useTikiReleasesStore, type TikiRelease } from '../tikiReleasesStore';
+import { useTikiSyncStatusStore } from '../tikiSyncStatusStore';
 
 const issue = (number: number, title: string, extra: Partial<GitHubIssue> = {}): GitHubIssue => ({
   number, title, state: 'OPEN', labels: [], url: '', createdAt: '', updatedAt: '', ...extra,
@@ -71,6 +73,17 @@ describe('tikiReleasesStore', () => {
     s().deleteRelease('v1');
     expect(s().releases.map((r) => r.version)).toEqual(['v2']);
   });
+
+  it('tracks loading, errors and the time of the last read', () => {
+    const s = () => useTikiReleasesStore.getState();
+    s().setLoading(true);
+    s().setError('no .tiki');
+    s().setLastFetched('2026-01-01');
+    expect(s()).toMatchObject({ isLoading: true, error: 'no .tiki', lastFetched: '2026-01-01' });
+    s().setLoading(false);
+    s().clearError();
+    expect(s()).toMatchObject({ isLoading: false, error: null });
+  });
 });
 
 describe('layoutStore', () => {
@@ -121,6 +134,9 @@ describe('requestRepoVisibility', () => {
     useCreateRepoDialogStore.getState().choose('private');
     await expect(answer).resolves.toBe('private');
     expect(useCreateRepoDialogStore.getState()).toMatchObject({ open: false, resolver: null });
+    useCreateRepoDialogStore.getState().choose('public'); // a late second click
+    expect(useCreateRepoDialogStore.getState()).toMatchObject({ open: false, resolver: null });
+    await expect(answer).resolves.toBe('private');
   });
 
   it('a second request cancels the first instead of leaving it hanging', async () => {
@@ -129,5 +145,24 @@ describe('requestRepoVisibility', () => {
     await expect(first).resolves.toBeNull();
     useCreateRepoDialogStore.getState().choose(null);
     await expect(second).resolves.toBeNull();
+  });
+});
+
+describe('tikiSyncStatusStore', () => {
+  it('keeps invalid entries and warnings, and shares one empty list once they clear', () => {
+    const s = () => useTikiSyncStatusStore.getState();
+    s().reset();
+    const empty = s().warnings;
+    s().setInvalidWork([{ key: 'issue:1', error: 'bad' }], ['odd field']);
+    expect(s()).toMatchObject({ invalidWork: [{ key: 'issue:1' }], warnings: ['odd field'] });
+    s().setInvalidWork([], []);
+    expect(s().warnings).toBe(empty);
+  });
+});
+
+describe('selectionStore without a project', () => {
+  it('keeps the selection under "default"', () => {
+    useSelectionStore.getState().toggle(4);
+    expect(useSelectionStore.getState().selectedByProject.default).toEqual(new Set([4]));
   });
 });

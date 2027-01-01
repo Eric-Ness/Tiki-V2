@@ -311,3 +311,8 @@ describe("legacy artifacts and workflow findings (#303, #306)", () => {
     ]);
   });
 });
+
+it("a finding without any context is just its date and kind", () => {
+  const recent = [{ ts: "2026-12-02T10:00:00Z", kind: "dropped-step", command: null, workId: null, step: null, detail: null }];
+  expect(workflowFindingRows({ total: 1, byKind: {}, recent })).toEqual(["2026-12-02 dropped-step"]);
+});

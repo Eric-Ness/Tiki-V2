@@ -342,4 +342,41 @@ mod tests {
         assert!(clean.get("invalidWork").is_none());
         assert!(clean.get("warnings").is_none());
     }
+
+    #[test]
+    fn missing_or_null_active_work_is_empty() {
+        for doc in [json!({}), json!({ "activeWork": null })] {
+            let loaded = parse_state_value(doc).unwrap();
+            assert!(loaded.state.active_work.is_empty() && loaded.invalid_work.is_empty());
+        }
+    }
+
+    #[test]
+    fn errors_name_what_was_found() {
+        for (value, kind) in [
+            (json!(null), "null"),
+            (json!(true), "a boolean"),
+            (json!(1), "a number"),
+            (json!("x"), "a string"),
+            (json!([]), "an array"),
+        ] {
+            assert_eq!(parse_state_value(value).unwrap_err(), format!("state.json must be a JSON object, found {kind}"));
+        }
+        assert_eq!(json_kind(&json!({})), "an object");
+        for doc in [json!({ "schemaVersion": "one" }), json!({ "schemaVersion": "one", "history": {} })] {
+            assert!(parse_state_value(doc).unwrap_err().starts_with("state.json could not be read"));
+        }
+    }
+
+    #[test]
+    fn an_entry_with_more_than_an_unknown_step_wrong_is_invalid() {
+        let mut odd = good_issue(4);
+        odd["pipelineStep"] = json!(9);
+        odd["status"] = json!(12);
+        let active = json!({ "issue:4": odd, "issue:5": "text", "x": { "issueNumber": 6, "title": "Old" } });
+        let invalid = parse_state_value(json!({ "activeWork": active })).unwrap().invalid_work;
+        assert_eq!((invalid[0].status.as_deref(), invalid[0].issue_number), (Some("12"), Some(4)));
+        assert_eq!((invalid[1].status.as_deref(), invalid[1].issue_number), (None, Some(5)));
+        assert_eq!((invalid[2].title.as_deref(), invalid[2].issue_number), (Some("Old"), Some(6)));
+    }
 }

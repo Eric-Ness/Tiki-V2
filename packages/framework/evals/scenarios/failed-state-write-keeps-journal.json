@@ -1,0 +1,153 @@
+{
+  "id": "failed-state-write-keeps-journal",
+  "issue": "#272",
+  "description": "When the reconciler could not replace state.json it still pruned the journal by the history it had failed to save, so the steps recorded there were lost. The next pass must still find them.",
+  "fixture": "fresh-get",
+  "steps": [
+    {
+      "cli": "plan.mjs",
+      "args": [
+        "write",
+        "42",
+        "--json",
+        "-"
+      ],
+      "input": {
+        "schemaVersion": 1,
+        "issue": {
+          "number": 42,
+          "title": "Round one"
+        },
+        "phases": [
+          {
+            "number": 1,
+            "title": "Do it",
+            "status": "pending",
+            "content": "x"
+          }
+        ]
+      }
+    },
+    {
+      "cli": "plan.mjs",
+      "args": [
+        "archive",
+        "42"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "cli": "state.mjs",
+      "args": [
+        "journal",
+        "issue:42",
+        "--step",
+        "REVIEW"
+      ]
+    },
+    {
+      "reconcile": {
+        "githubClosed": [
+          42
+        ],
+        "stateWriteFails": true
+      }
+    },
+    {
+      "reconcile": {}
+    }
+  ],
+  "expect": {
+    "violations": [],
+    "state": [
+      {
+        "path": [
+          "activeWork",
+          "issue:42",
+          "status"
+        ],
+        "equals": "reviewing"
+      }
+    ]
+  }
+}

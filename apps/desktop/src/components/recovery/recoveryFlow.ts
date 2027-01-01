@@ -34,9 +34,7 @@ export function parseBackupTimestamp(timestamp: string): Date | null {
   ) {
     return null;
   }
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  if (Number.isNaN(date.getTime())) return null;
-  return date;
+  return new Date(Date.UTC(year, month - 1, day, hour, minute, second));
 }
 
 /**
@@ -105,7 +103,7 @@ export function validateBackupShape(json: string): BackupValidationResult {
   try {
     parsed = JSON.parse(json);
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : 'Invalid JSON' };
+    return { ok: false, error: (e as SyntaxError).message };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return { ok: false, error: 'Root must be an object' };
@@ -147,8 +145,5 @@ export interface JsonErrorLocation {
 export function parseJsonErrorLocation(message: string): JsonErrorLocation | null {
   const m = message.match(/line (\d+) column (\d+)/i);
   if (!m) return null;
-  const line = Number(m[1]);
-  const column = Number(m[2]);
-  if (!Number.isFinite(line) || !Number.isFinite(column)) return null;
-  return { line, column };
+  return { line: Number(m[1]), column: Number(m[2]) };
 }

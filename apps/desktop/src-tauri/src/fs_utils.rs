@@ -25,44 +25,36 @@ pub fn read_json_resilient<T: DeserializeOwned>(path: &Path) -> Result<Option<T>
     const MAX_ATTEMPTS: u32 = 3;
     const RETRY_DELAY: Duration = Duration::from_millis(25);
 
-    let mut last_err: Option<String> = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match std::fs::read_to_string(path) {
-            Ok(content) => match serde_json::from_str::<T>(&content) {
-                Ok(parsed) => return Ok(Some(parsed)),
-                Err(e) => {
-                    log::warn!(
-                        "read_json_resilient parse error on {:?} attempt {}: {}",
-                        path,
-                        attempt,
-                        e
-                    );
-                    last_err = Some(format!("parse error (attempt {}): {}", attempt, e));
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log::warn!(
-                    "read_json_resilient: {:?} disappeared mid-read on attempt {}",
-                    path,
-                    attempt
-                );
-                last_err = Some(format!("file disappeared mid-read (attempt {})", attempt));
-            }
+    let mut attempt = 1;
+    loop {
+        let read = std::fs::read_to_string(path)
+            .map_err(|e| format!("read error (attempt {}): {}", attempt, e))
+            .and_then(|c| {
+                serde_json::from_str(&c).map_err(|e| format!("parse error (attempt {}): {}", attempt, e))
+            });
+        match read {
+            Ok(parsed) => return Ok(Some(parsed)),
             Err(e) => {
-                log::warn!(
-                    "read_json_resilient read error on {:?} attempt {}: {}",
-                    path,
-                    attempt,
-                    e
-                );
-                last_err = Some(format!("read error (attempt {}): {}", attempt, e));
+                log::warn!("read_json_resilient on {:?}: {}", path, e);
+                if attempt == MAX_ATTEMPTS {
+                    return Err(e);
+                }
             }
         }
-        if attempt < MAX_ATTEMPTS {
-            std::thread::sleep(RETRY_DELAY);
-        }
+        attempt += 1;
+        std::thread::sleep(RETRY_DELAY);
     }
-    Err(last_err.unwrap_or_else(|| "unknown error".to_string()))
+}
+
+/// `map_err(failed("Failed to X"))`: the error's text after what was attempted.
+pub(crate) fn failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{}: {}", what, e)
+}
+
+/// Atomically write `value` as pretty JSON.
+pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(value).map_err(failed("Failed to serialize"))?;
+    atomic_write(path, &content)
 }
 
 /// Per-process counter so two writes in the same nanosecond still get
@@ -81,10 +73,7 @@ pub fn unique_tmp_path(path: &Path) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     path.with_file_name(format!("{}.{}.{:x}.{}.tmp", name, std::process::id(), nanos, n))
 }
 
@@ -100,9 +89,9 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
-                    || e.raw_os_error() == Some(32) // ERROR_SHARING_VIOLATION
-                    || e.raw_os_error() == Some(33); // ERROR_LOCK_VIOLATION
+                // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION
+                let in_use = matches!(e.raw_os_error(), Some(32 | 33));
+                let transient = in_use || e.kind() == std::io::ErrorKind::PermissionDenied;
                 if !transient || attempt >= RENAME_BACKOFF_MS.len() {
                     return Err(e);
                 }
@@ -124,18 +113,13 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     // Write + fsync the temp file so its bytes are durable on disk before
     // we expose it via rename. Without this, the rename can land before the
     // data, leaving an empty/partial state.json after a crash or power loss.
-    let written = (|| -> Result<(), String> {
-        let mut file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file {:?}: {}", tmp_path, e))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
+    let written = std::fs::File::create(&tmp_path).and_then(|mut file| {
+        file.write_all(content.as_bytes())?;
         file.sync_all()
-            .map_err(|e| format!("Failed to fsync temp file {:?}: {}", tmp_path, e))?;
-        Ok(())
-    })(); // file handle drops here, closing it before rename
+    }); // file handle drops here, closing it before rename
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+        return Err(format!("Failed to write temp file {:?}: {}", tmp_path, e));
     }
 
     // Atomic rename (overwrites target on Windows via MoveFileEx internally)
@@ -176,64 +160,58 @@ pub fn with_state_lock<T>(
     with_state_lock_opts(tiki_path, LOCK_MAX_WAIT, LOCK_STALE, f)
 }
 
+/// Create the lock file; fails when it exists.
+fn create_lock(lock_path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(lock_path)?;
+    let _ = write!(file, "{}", std::process::id());
+    Ok(())
+}
+
 fn with_state_lock_opts<T>(
     tiki_path: &Path,
     max_wait: Duration,
     stale_after: Duration,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    std::fs::create_dir_all(tiki_path)
-        .map_err(|e| format!("Failed to create {:?}: {}", tiki_path, e))?;
+    std::fs::create_dir_all(tiki_path).map_err(failed("Failed to create the .tiki directory"))?;
     let lock_path = tiki_path.join("state.json.lock");
-    let start = std::time::Instant::now();
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let age = std::fs::metadata(&lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| SystemTime::now().duration_since(t).ok());
-                match age {
-                    // Holder died and left the lock behind: take it over.
-                    Some(a) if a > stale_after => {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    // Lock vanished between open and stat: retry now.
-                    None if !lock_path.exists() => continue,
-                    _ => {}
-                }
-                if start.elapsed() > max_wait {
-                    return Err(format!(
-                        "timed out after {}ms waiting for state lock {:?}",
-                        max_wait.as_millis(),
-                        lock_path
-                    ));
-                }
-                std::thread::sleep(LOCK_RETRY);
-            }
-            // Windows reports a lock file that is mid-delete as PermissionDenied.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                if start.elapsed() > max_wait {
-                    return Err(format!("failed to acquire state lock {:?}: {}", lock_path, e));
-                }
-                std::thread::sleep(LOCK_RETRY);
-            }
-            Err(e) => {
-                return Err(format!("failed to acquire state lock {:?}: {}", lock_path, e));
-            }
-        }
-    }
+    acquire_lock(&lock_path, max_wait, stale_after, create_lock)?;
     let _guard = StateLockGuard { path: lock_path };
     f()
+}
+
+/// Retry `create` until it makes the lock file, the wait is over, or it fails
+/// for a reason waiting cannot fix.
+fn acquire_lock(
+    lock_path: &Path,
+    max_wait: Duration,
+    stale_after: Duration,
+    mut create: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::ErrorKind::{AlreadyExists, PermissionDenied};
+    let start = std::time::Instant::now();
+    loop {
+        let error = match create(lock_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        // Windows reports a lock file that is mid-delete as PermissionDenied.
+        if !matches!(error.kind(), AlreadyExists | PermissionDenied) {
+            return Err(format!("failed to acquire state lock {:?}: {}", lock_path, error));
+        }
+        // No age: the lock vanished since, so the next try should get it.
+        let modified = std::fs::metadata(lock_path).and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| SystemTime::now().duration_since(t).ok());
+        if age.is_some_and(|a| a > stale_after) {
+            // Holder died and left the lock behind: take it over.
+            let _ = std::fs::remove_file(lock_path);
+        } else if start.elapsed() > max_wait {
+            let waited = max_wait.as_millis();
+            return Err(format!("timed out after {}ms waiting for state lock {:?}: {}", waited, lock_path, error));
+        } else {
+            std::thread::sleep(LOCK_RETRY);
+        }
+    }
 }
 
 const DEFAULT_BACKUP_RETENTION: usize = 10;
@@ -247,18 +225,14 @@ pub fn backup_state(tiki_path: &Path) -> Result<PathBuf, String> {
     }
 
     let backups_dir = tiki_path.join("backups");
-    if !backups_dir.exists() {
-        std::fs::create_dir_all(&backups_dir)
-            .map_err(|e| format!("Failed to create backups directory: {}", e))?;
-    }
+    std::fs::create_dir_all(&backups_dir).map_err(failed("Failed to create backups directory"))?;
 
     // Timestamp with colons replaced by hyphens for filesystem safety
     let now = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S").to_string();
     let backup_name = format!("state.{}.json", now);
     let backup_path = backups_dir.join(&backup_name);
 
-    std::fs::copy(&state_file, &backup_path)
-        .map_err(|e| format!("Failed to copy state to backup: {}", e))?;
+    std::fs::copy(&state_file, &backup_path).map_err(failed("Failed to copy state to backup"))?;
 
     log::info!("Backed up state.json to {:?}", backup_path);
 
@@ -272,14 +246,11 @@ pub fn backup_state(tiki_path: &Path) -> Result<PathBuf, String> {
 /// Read backup retention count from `.tiki/config.json`, defaulting to 10.
 fn read_backup_retention(tiki_path: &Path) -> usize {
     let config_path = tiki_path.join("config.json");
-    if let Ok(content) = std::fs::read_to_string(&config_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(n) = val.get("backupRetention").and_then(|v| v.as_u64()) {
-                return n as usize;
-            }
-        }
-    }
-    DEFAULT_BACKUP_RETENTION
+    std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|config| config["backupRetention"].as_u64())
+        .map_or(DEFAULT_BACKUP_RETENTION, |n| n as usize)
 }
 
 /// Remove old backups beyond the retention limit. Keeps the newest N files.
@@ -292,15 +263,8 @@ fn cleanup_old_backups(backups_dir: &Path, retention: usize) {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_string_lossy().to_string();
-            if is_numbered_backup(&name) {
-                Some(path)
-            } else {
-                None
-            }
-        })
+        .filter(|entry| is_numbered_backup(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
         .collect();
 
     // Sort by filename descending (newest first, since timestamps sort lexicographically)
@@ -319,19 +283,14 @@ fn cleanup_old_backups(backups_dir: &Path, retention: usize) {
 /// and any other suffixed variant. Used by `cleanup_old_backups` so safety
 /// copies survive retention.
 fn is_numbered_backup(name: &str) -> bool {
-    if !name.starts_with("state.") || !name.ends_with(".json") {
-        return false;
-    }
-    let middle = match name
-        .strip_prefix("state.")
-        .and_then(|s| s.strip_suffix(".json"))
-    {
-        Some(m) => m,
-        None => return false,
-    };
-    // Middle must look like a timestamp: contain a 'T' separator and no dots
+    // The middle must look like a timestamp: contain a 'T' separator and no dots
     // (a dot would indicate a sub-suffix like `.broken`).
-    !middle.contains('.') && middle.contains('T') && middle.contains('-')
+    backup_timestamp(name).is_some_and(|m| !m.contains('.') && m.contains('T') && m.contains('-'))
+}
+
+/// The part between `state.` and `.json`.
+fn backup_timestamp(name: &str) -> Option<&str> {
+    name.strip_prefix("state.")?.strip_suffix(".json")
 }
 
 /// List available backup files, newest first.
@@ -345,23 +304,10 @@ pub fn list_backup_files(tiki_path: &Path) -> Result<Vec<BackupInfo>, String> {
         .map_err(|e| e.to_string())?
         .flatten()
         .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_string_lossy().to_string();
-            if name.starts_with("state.") && name.ends_with(".json") {
-                let size = std::fs::metadata(&path).ok()?.len();
-                // Extract timestamp from "state.YYYY-MM-DDTHH-MM-SS.json"
-                let timestamp = name
-                    .strip_prefix("state.")?
-                    .strip_suffix(".json")?
-                    .to_string();
-                Some(BackupInfo {
-                    filename: name,
-                    timestamp,
-                    size_bytes: size,
-                })
-            } else {
-                None
-            }
+            let filename = entry.file_name().to_string_lossy().to_string();
+            let timestamp = backup_timestamp(&filename)?.to_string();
+            let size_bytes = entry.metadata().ok()?.len();
+            Some(BackupInfo { filename, timestamp, size_bytes })
         })
         .collect();
 
@@ -373,26 +319,35 @@ pub fn list_backup_files(tiki_path: &Path) -> Result<Vec<BackupInfo>, String> {
 /// Restore state.json from a backup file. Creates a safety backup of current
 /// state first, then atomically writes the backup content as the new state.
 pub fn restore_from_backup(tiki_path: &Path, backup_filename: &str) -> Result<(), String> {
-    let backup_path = tiki_path.join("backups").join(backup_filename);
-    if !backup_path.exists() {
-        return Err(format!("Backup file not found: {}", backup_filename));
-    }
+    write_state_from_backup(tiki_path, backup_filename, |tiki| {
+        let _ = backup_state(tiki);
+    })
+}
 
-    // Safety: back up current state before overwriting
-    let _ = backup_state(tiki_path);
-
-    let content = std::fs::read_to_string(&backup_path)
-        .map_err(|e| format!("Failed to read backup: {}", e))?;
-
-    // Validate it's parseable JSON before overwriting
-    serde_json::from_str::<serde_json::Value>(&content)
-        .map_err(|e| format!("Backup contains invalid JSON: {}", e))?;
-
-    let state_path = tiki_path.join("state.json");
-    atomic_write(&state_path, &content)?;
-
+/// Check the backup, keep a copy of the current state, then write the backup's
+/// content as state.json.
+fn write_state_from_backup(
+    tiki_path: &Path,
+    backup_filename: &str,
+    keep_current: impl FnOnce(&Path),
+) -> Result<(), String> {
+    // Keeping the current state can prune old backups, so read the backup first.
+    let content = read_backup_content(tiki_path, backup_filename)?;
+    serde_json::from_str::<serde_json::Value>(&content).map_err(failed("Backup contains invalid JSON"))?;
+    keep_current(tiki_path);
+    atomic_write(&tiki_path.join("state.json"), &content)?;
     log::info!("Restored state.json from backup: {}", backup_filename);
     Ok(())
+}
+
+/// Copy the current state aside before it is replaced: as `.broken.json`, which
+/// is never pruned, when it does not parse; else as a normal numbered backup.
+fn keep_current_state(tiki_path: &Path) {
+    let current = std::fs::read_to_string(tiki_path.join("state.json")).unwrap_or_default();
+    let _ = match serde_json::from_str::<serde_json::Value>(&current) {
+        Ok(_) => backup_state(tiki_path).map(Some),
+        Err(_) => snapshot_broken_state(tiki_path),
+    };
 }
 
 /// Copy the current `state.json` to `backups/state.{ts}.broken.json` so the
@@ -406,17 +361,13 @@ pub fn snapshot_broken_state(tiki_path: &Path) -> Result<Option<PathBuf>, String
     }
 
     let backups_dir = tiki_path.join("backups");
-    if !backups_dir.exists() {
-        std::fs::create_dir_all(&backups_dir)
-            .map_err(|e| format!("Failed to create backups directory: {}", e))?;
-    }
+    std::fs::create_dir_all(&backups_dir).map_err(failed("Failed to create backups directory"))?;
 
     let now = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S").to_string();
     let broken_name = format!("state.{}.broken.json", now);
     let broken_path = backups_dir.join(&broken_name);
 
-    std::fs::copy(&state_file, &broken_path)
-        .map_err(|e| format!("Failed to copy state to .broken backup: {}", e))?;
+    std::fs::copy(&state_file, &broken_path).map_err(failed("Failed to copy state to .broken backup"))?;
 
     log::info!("Snapshotted broken state to {:?}", broken_path);
     Ok(Some(broken_path))
@@ -428,39 +379,7 @@ pub fn snapshot_broken_state(tiki_path: &Path) -> Result<Option<PathBuf>, String
 /// (matching the behavior of `restore_from_backup`). The `.broken.json`
 /// safety copy is preserved across retention pruning.
 pub fn restore_from_backup_safe(tiki_path: &Path, backup_filename: &str) -> Result<(), String> {
-    let backup_path = tiki_path.join("backups").join(backup_filename);
-    if !backup_path.exists() {
-        return Err(format!("Backup file not found: {}", backup_filename));
-    }
-
-    // Pre-flight: snapshot the current state. If it's unparseable, name the
-    // copy `.broken.json` so it's never pruned. If it IS parseable, take a
-    // normal numbered backup instead.
-    let state_file = tiki_path.join("state.json");
-    if state_file.exists() {
-        let current_content = std::fs::read_to_string(&state_file).unwrap_or_default();
-        let is_parseable = serde_json::from_str::<serde_json::Value>(&current_content).is_ok();
-        if !is_parseable {
-            let _ = snapshot_broken_state(tiki_path);
-        } else {
-            let _ = backup_state(tiki_path);
-        }
-    }
-
-    let content = std::fs::read_to_string(&backup_path)
-        .map_err(|e| format!("Failed to read backup: {}", e))?;
-
-    // Validate it's parseable JSON before overwriting
-    serde_json::from_str::<serde_json::Value>(&content)
-        .map_err(|e| format!("Backup contains invalid JSON: {}", e))?;
-
-    atomic_write(&state_file, &content)?;
-
-    log::info!(
-        "Safely restored state.json from backup: {} (with .broken.json snapshot if needed)",
-        backup_filename
-    );
-    Ok(())
+    write_state_from_backup(tiki_path, backup_filename, keep_current_state)
 }
 
 /// Write a fresh, empty canonical state.json (`{"schemaVersion": 1,
@@ -468,23 +387,10 @@ pub fn restore_from_backup_safe(tiki_path: &Path, backup_filename: &str) -> Resu
 /// `.broken.json` first when unparseable, or as a normal numbered backup
 /// otherwise. Always atomic-writes the new content.
 pub fn write_fresh_state(tiki_path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(tiki_path).map_err(failed("Failed to create tiki directory"))?;
+    keep_current_state(tiki_path);
     let state_file = tiki_path.join("state.json");
-    if state_file.exists() {
-        let current_content = std::fs::read_to_string(&state_file).unwrap_or_default();
-        let is_parseable = serde_json::from_str::<serde_json::Value>(&current_content).is_ok();
-        if !is_parseable {
-            let _ = snapshot_broken_state(tiki_path);
-        } else {
-            let _ = backup_state(tiki_path);
-        }
-    } else if !tiki_path.exists() {
-        std::fs::create_dir_all(tiki_path)
-            .map_err(|e| format!("Failed to create tiki directory: {}", e))?;
-    }
-
-    let fresh = "{\n  \"schemaVersion\": 1,\n  \"activeWork\": {}\n}\n";
-    atomic_write(&state_file, fresh)?;
-
+    atomic_write(&state_file, CANONICAL_FRESH_STATE)?;
     log::info!("Wrote fresh state.json at {:?}", state_file);
     Ok(())
 }
@@ -534,8 +440,7 @@ pub fn seed_state_if_absent(tiki_path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    std::fs::create_dir_all(tiki_path)
-        .map_err(|e| format!("Failed to create tiki directory: {}", e))?;
+    std::fs::create_dir_all(tiki_path).map_err(failed("Failed to create tiki directory"))?;
     atomic_write(&state_file, CANONICAL_FRESH_STATE)?;
 
     log::info!("Seeded canonical state.json at {:?}", state_file);
@@ -553,8 +458,7 @@ pub fn write_starter_gitignore(project_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    std::fs::write(&gitignore, STARTER_GITIGNORE)
-        .map_err(|e| format!("Failed to write .gitignore at {:?}: {}", gitignore, e))?;
+    std::fs::write(&gitignore, STARTER_GITIGNORE).map_err(failed("Failed to write .gitignore"))?;
 
     log::info!("Wrote starter .gitignore at {:?}", gitignore);
     Ok(true)
@@ -586,20 +490,14 @@ pub struct BackupInfo {
 /// Remove any stale `.tmp` files in the `.tiki/` directory tree.
 /// These can be left behind if the app crashes mid-write.
 pub fn cleanup_stale_tmp_files(tiki_path: &Path) {
-    if !tiki_path.exists() {
-        return;
-    }
-
-    if let Ok(entries) = std::fs::read_dir(tiki_path) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                // Recurse into subdirectories (plans/, releases/, backups/)
-                cleanup_stale_tmp_files(&path);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".tmp")) {
-                log::info!("Removing stale temp file: {:?}", path);
-                let _ = std::fs::remove_file(&path);
-            }
+    for entry in std::fs::read_dir(tiki_path).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            // Recurse into subdirectories (plans/, releases/, backups/)
+            cleanup_stale_tmp_files(&path);
+        } else if path.extension().is_some_and(|e| e == "tmp") {
+            log::info!("Removing stale temp file: {:?}", path);
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -992,5 +890,102 @@ mod tests {
             !rules.iter().any(|l| l.contains("plans")),
             "starter .gitignore must not ignore .tiki/plans/ (committed)"
         );
+    }
+
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn a_file_that_never_parses_or_reads_is_an_error_after_three_tries() {
+        let dir = TempDir::new("fs");
+        let bad = dir.write("bad.json", "{");
+        let err = read_json_resilient::<serde_json::Value>(&bad).unwrap_err();
+        assert!(err.starts_with("parse error (attempt 3)"), "{err}");
+        let err = read_json_resilient::<serde_json::Value>(&dir.mkdir("dir.json")).unwrap_err();
+        assert!(err.starts_with("read error (attempt 3)"), "{err}");
+    }
+
+    #[test]
+    fn a_write_that_fails_says_where_and_leaves_no_temp_file() {
+        let dir = TempDir::new("fs");
+        let err = atomic_write(&dir.join("missing/state.json"), "{}").unwrap_err();
+        assert!(err.starts_with("Failed to write temp file"), "{err}");
+        // A folder is in the way of the target.
+        let err = atomic_write(&dir.mkdir("state.json"), "{}").unwrap_err();
+        assert!(err.starts_with("Failed to rename"), "{err}");
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_created_fails_at_once() {
+        let dir = TempDir::new("fs");
+        let broken = |_: &Path| Err(std::io::Error::other("disk on fire"));
+        let wait = Duration::from_secs(60);
+        let err = acquire_lock(&dir.join("lock"), wait, wait, broken).unwrap_err();
+        assert!(err.contains("failed to acquire") && err.contains("disk on fire"), "{err}");
+    }
+
+    #[test]
+    fn a_lock_freed_while_waiting_is_taken() {
+        let dir = TempDir::new("fs");
+        let mut tries = 0;
+        let freed_on_third = |_: &Path| {
+            tries += 1;
+            if tries < 3 { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+        };
+        let wait = Duration::from_secs(60);
+        acquire_lock(&dir.join("lock"), wait, wait, freed_on_third).unwrap();
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn backups_follow_the_configured_retention_and_list_newest_first() {
+        let dir = TempDir::new("fs");
+        assert!(backup_state(&dir).unwrap_err().contains("nothing to back up"));
+        assert!(list_backup_files(&dir).unwrap().is_empty());
+        dir.write("state.json", "{}");
+        dir.write("config.json", r#"{"backupRetention":2}"#);
+        for day in ["01", "02", "03"] {
+            dir.write(&format!("backups/state.2020-01-{day}T00-00-00.json"), "{}");
+        }
+        dir.write("backups/notes.txt", "not a backup");
+        let newest = backup_state(&dir).unwrap();
+        let names: Vec<_> = list_backup_files(&dir).unwrap().into_iter().map(|b| (b.filename, b.size_bytes)).collect();
+        let newest = newest.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(names, [(newest, 2), ("state.2020-01-03T00-00-00.json".to_string(), 2)]);
+    }
+
+    #[test]
+    fn restoring_keeps_a_copy_of_the_current_state() {
+        let dir = TempDir::new("fs");
+        dir.write("state.json", r#"{"now":1}"#);
+        dir.write("backups/state.2020-01-01T00-00-00.json", r#"{"old":1}"#);
+        dir.write("backups/state.2019-01-01T00-00-00.json", "garbage");
+        restore_from_backup(&dir, "state.2020-01-01T00-00-00.json").unwrap();
+        assert_eq!(dir.read("state.json"), r#"{"old":1}"#);
+        let newest = &list_backup_files(&dir).unwrap()[0].filename;
+        assert_eq!(read_backup_content(&dir, newest).unwrap(), r#"{"now":1}"#);
+
+        let err = restore_from_backup(&dir, "state.2019-01-01T00-00-00.json").unwrap_err();
+        assert!(err.starts_with("Backup contains invalid JSON"), "{err}");
+        let err = restore_from_backup(&dir, "gone.json").unwrap_err();
+        assert!(err.starts_with("Backup file not found"), "{err}");
+        assert_eq!(dir.read("state.json"), r#"{"old":1}"#, "a refused restore changes nothing");
+    }
+
+    #[test]
+    fn a_fresh_state_without_an_old_one_makes_no_backup() {
+        let dir = TempDir::new("fs");
+        write_fresh_state(&dir.join(".tiki")).unwrap();
+        assert!(dir.join(".tiki/state.json").exists() && !dir.join(".tiki/backups").exists());
+    }
+
+    #[test]
+    fn stale_temp_files_are_swept_in_subfolders_and_nothing_else() {
+        let dir = TempDir::new("fs");
+        let (a, b) = (dir.write("state.json.1.tmp", ""), dir.write("plans/issue-1.json.2.tmp", ""));
+        let kept = dir.write("plans/issue-1.json", "{}");
+        cleanup_stale_tmp_files(&dir);
+        assert!(!a.exists() && !b.exists() && kept.exists());
+        cleanup_stale_tmp_files(&dir.join("missing"));
     }
 }

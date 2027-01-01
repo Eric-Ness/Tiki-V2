@@ -25,7 +25,7 @@ const EMPTY_ROWS: GreenfieldRow[] = [];
  * Returns the terminal id on success, or null when no terminal exists.
  */
 async function writeToActiveTerminal(command: string): Promise<string | null> {
-  const projectId = useProjectsStore.getState().activeProjectId ?? "default";
+  const projectId = useProjectsStore.getState().activeProjectId!; // fixes need a project
   const termState = useTerminalStore.getState();
   const tabs = termState.tabsByProject[projectId] ?? [];
   const activeTabId = termState.activeTabByProject[projectId] ?? null;
@@ -104,8 +104,6 @@ export function GreenfieldChecklist() {
 
   const runFix = useCallback(
     async (row: GreenfieldRow) => {
-      if (!projectPath || !row.action) return;
-      if (pending[row.id]) return;
       setPending((p) => ({ ...p, [row.id]: true }));
       try {
         // Interactive handoff: write the command, let the user run it, then
@@ -135,7 +133,7 @@ export function GreenfieldChecklist() {
             // skip the visibility chooser entirely.
             command = "gh auth login\n";
           } else {
-            const vis = await requestRepoVisibility(projectName ?? "this project");
+            const vis = await requestRepoVisibility(projectName!);
             if (vis === null) return; // user cancelled the chooser — no-op.
             command = `gh repo create --source=. --remote=origin --${vis}\n`;
           }
@@ -188,7 +186,7 @@ export function GreenfieldChecklist() {
         });
       }
     },
-    [projectPath, projectName, pending, load, report]
+    [projectPath, projectName, load, report]
   );
 
   return (

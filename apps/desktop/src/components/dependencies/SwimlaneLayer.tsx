@@ -46,7 +46,7 @@ export function SwimlaneLayer() {
     const ranks = new Map<number, { statuses: string[] }>();
     for (const node of nodes) {
       const y = Math.round(node.position.y);
-      const status = node.data?.status ?? 'pending';
+      const status = node.data.status;
       const bucket = ranks.get(y) ?? { statuses: [] };
       bucket.statuses.push(status);
       ranks.set(y, bucket);
@@ -61,7 +61,7 @@ export function SwimlaneLayer() {
       for (const s of statuses) counts[s] = (counts[s] ?? 0) + 1;
       const max = Math.max(...Object.values(counts));
       const dominants = Object.entries(counts).filter(([, n]) => n === max).map(([s]) => s);
-      dominants.sort((a, b) => (STATUS_PRIORITY[b] ?? 0) - (STATUS_PRIORITY[a] ?? 0));
+      dominants.sort((a, b) => STATUS_PRIORITY[b] - STATUS_PRIORITY[a]);
       return { y, status: dominants[0] };
     });
 
@@ -108,7 +108,7 @@ export function SwimlaneLayer() {
               right: -5000,
               top: b.yStart,
               height: b.yEnd - b.yStart,
-              background: BAND_BG[b.status] ?? BAND_BG.pending,
+              background: BAND_BG[b.status],
               pointerEvents: 'none',
             }}
           />

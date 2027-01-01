@@ -66,6 +66,15 @@ describe('SettingsPage', () => {
     }
     expect(useSettingsStore.getState()).toMatchObject(defaults);
   });
+
+  it('settings saved by an older version show the defaults of newer fields', async () => {
+    backend({ read_tiki_config: fail('x'), tiki_doctor: fail('x'), check_greenfield_readiness: fail('x') });
+    useSettingsStore.getState().updateGitHub({ focusRefresh: undefined, pollIntervalSeconds: undefined });
+    await act(async () => void render(<SettingsPage />));
+    expect(screen.getByLabelText<HTMLInputElement>(/Re-sync GitHub/).checked).toBe(true);
+    expect(screen.getByLabelText<HTMLInputElement>('Background Poll Interval').value).toBe('0');
+    useSettingsStore.getState().resetGitHub();
+  });
 });
 
 describe('WorkflowConfigSection', () => {
@@ -131,6 +140,26 @@ describe('WorkflowConfigSection', () => {
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
   });
 
+  it('a config that fails to load after a switch does not hide the new form', async () => {
+    const slow = deferred<unknown>();
+    backend({ read_tiki_config: ({ tikiPath }: { tikiPath: string }) => (tikiPath === '/p1/.tiki' ? slow.promise.then(fail('late')) : config('two')) });
+    await show();
+    await switchTo('p2');
+    await act(async () => slow.resolve(null));
+    expect(command().value).toBe('two');
+    expect(text(/Failed to load/)).toBeNull();
+  });
+
+  it('answers without a warnings list mean no warnings', async () => {
+    const bare = { config: config('npm test').config };
+    backend({ read_tiki_config: bare, save_tiki_config: bare });
+    await show();
+    set('Test Command Override', 'x');
+    await click('Save');
+    expect(command().value).toBe('npm test');
+    expect(text('custom')).toBeNull();
+  });
+
   it('a save that ends after a switch does not replace the new form', async () => {
     const saving = deferred<unknown>();
     backend({ read_tiki_config: ({ tikiPath }: { tikiPath: string }) => config(tikiPath), save_tiki_config: () => saving.promise });
@@ -184,6 +213,34 @@ describe('DiagnosticsPanel', () => {
     expect(text('Open a project to run diagnostics.')).not.toBeNull();
   });
 
+  it('a fix that ends after a switch does not check the old project again', async () => {
+    await show(report({ staleActivePlans: [{ issue: 5, planPath: 'p' }] }));
+    const fixing = deferred<null>();
+    backend({ archive_stale_plans: () => fixing.promise });
+    await click('Archive stale plans');
+    await switchTo('p2');
+    const before = calls('tiki_doctor').length;
+    await act(async () => fixing.resolve(null));
+    expect(calls('tiki_doctor')).toHaveLength(before);
+  });
+
+  it('a check that fails after a switch does not hide the new report', async () => {
+    const slow = deferred<unknown>();
+    await show(({ tikiPath }: { tikiPath: string }) => (tikiPath === '/p1/.tiki' ? slow.promise.then(fail('late')) : report({ frameworkVersion: 'two' })));
+    await switchTo('p2');
+    await act(async () => slow.resolve(null));
+    expect(text('two')).not.toBeNull();
+    expect(text(/late/)).toBeNull();
+  });
+
+  it('starts checking when a project opens, and shows unknown versions as a dash', async () => {
+    setProjects(null);
+    await show(report({ frameworkVersion: null, schemaVersion: null }));
+    expect(calls('tiki_doctor')).toEqual([]);
+    await switchTo('p1');
+    expect(screen.queryAllByText('—')).toHaveLength(2);
+  });
+
   it('ignores a late report for the previous project', async () => {
     const slow = deferred<unknown>();
     await show(({ tikiPath }: { tikiPath: string }) => (tikiPath === '/p1/.tiki' ? slow.promise : report({ frameworkVersion: 'two' })));
@@ -235,6 +292,37 @@ describe('GreenfieldChecklist', () => {
     await fix('GitHub remote');
     await act(async () => void fireEvent.click(screen.getByText('Public')));
     await waitFor(() => expect(calls('write_terminal')).toEqual([{ id: 'term-1', data: 'gh repo create --source=. --remote=origin --public\n' }]));
+  });
+
+  it('a terminal that cannot be written to counts as none', async () => {
+    openTerminal();
+    backend({ write_terminal: fail('closed') });
+    await show(readiness(false));
+    await fix('GitHub CLI authenticated');
+    expect(toasts()).toEqual(['Open a terminal first']);
+  });
+
+  it('a check or fix that ends after a switch leaves the new project alone', async () => {
+    const slow = deferred<unknown>();
+    const broken = deferred<unknown>();
+    backend({ git_init: () => slow.promise });
+    await show(({ projectPath }: { projectPath: string }) => (projectPath === '/p1' ? readiness(false) : readiness(true)));
+    await fix('Git repository');
+    await switchTo('p2');
+    const before = calls('check_greenfield_readiness').length;
+    await act(async () => slow.resolve(null));
+    expect(calls('check_greenfield_readiness')).toHaveLength(before);
+
+    const late = deferred<unknown>();
+    backend({ check_greenfield_readiness: ({ projectPath }: { projectPath: string }) => (projectPath === '/p1' ? late.promise : broken.promise.then(fail('late'))) });
+    await switchTo('p1');
+    await switchTo('p2');
+    await act(async () => late.resolve(readiness(false)));
+    expect(text('Checking readiness…')).not.toBeNull();
+    backend({ check_greenfield_readiness: readiness(true) });
+    await switchTo('p1');
+    await act(async () => broken.resolve(null));
+    expect(text('ready')).not.toBeNull();
   });
 
   it('shows a failed check and no project', async () => {
