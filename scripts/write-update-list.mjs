@@ -6,10 +6,10 @@
 //
 // Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]
 //   --print  show the list; upload and publish nothing
-//   --hide   before the builds: make a release that already exists (/tiki:release
-//            creates a full one) a pre-release, until its list is written
+//   --hide   before the builds: make the release a pre-release, which the app does
+//            not offer; creates it when it does not exist yet
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -51,11 +51,26 @@ function runGh(args) {
 
 const listReleases = (gh) => JSON.parse(gh(["release", "list", "--limit", "100", "--json", "tagName,isLatest,isPrerelease"]));
 
+/** The changelog that /tiki:release wrote, or a pointer to the general one. */
+function releaseNotes(tag) {
+  const file = `.tiki/releases/${tag}-changelog.md`;
+  const notes = existsSync(file) ? `${readFileSync(file, "utf-8").trimEnd()}\n\n---` : `Tiki ${tag}\n\nSee \`CHANGELOG.md\` for a summary.`;
+  return `${notes}\n\n**Downloads:** see the assets below for platform-specific installers.\n`;
+}
+
+// A public release is hidden too: the builds replace its files, which then no
+// longer match its list.
 function hide(tag, gh) {
   const release = listReleases(gh).find((r) => r.tagName === tag);
-  if (!release || release.isPrerelease) return `${tag}: nothing to hide`;
-  const { assets } = JSON.parse(gh(["release", "view", tag, "--json", "assets"]));
-  if (assets.some((a) => a.name === "latest.json")) return `${tag}: already complete, left public`;
+  if (release?.isPrerelease) return `${tag}: already hidden`;
+  if (!release) {
+    try {
+      gh(["release", "create", tag, "--verify-tag", "--prerelease", "--title", `Tiki ${tag}`, "--notes", releaseNotes(tag)]);
+      return `${tag}: created, hidden until it is complete`;
+    } catch {
+      // /tiki:release was faster: hide that one. Any other problem fails here too.
+    }
+  }
   gh(["release", "edit", tag, "--prerelease"]);
   return `${tag}: hidden until it is complete`;
 }
@@ -65,7 +80,7 @@ export function main([tag, option], gh = runGh) {
     throw new Error("Usage: node scripts/write-update-list.mjs <tag> [--print | --hide]");
   }
   if (option === "--hide") return hide(tag, gh);
-  const release = JSON.parse(gh(["release", "view", tag, "--json", "assets,body,isPrerelease"]));
+  const release = JSON.parse(gh(["release", "view", tag, "--json", "assets,body"]));
   const dir = mkdtempSync(join(tmpdir(), "tiki-update-list-"));
   try {
     gh(["release", "download", tag, "--pattern", "*.sig", "--dir", dir]);
@@ -75,10 +90,11 @@ export function main([tag, option], gh = runGh) {
     if (option) return json;
     writeFileSync(join(dir, "latest.json"), json);
     gh(["release", "upload", tag, join(dir, "latest.json"), "--clobber"]);
-    if (release.isPrerelease) {
+    // A tag such as v2.0.0-beta.1 stays a pre-release.
+    if (/^v?\d+\.\d+\.\d+$/.test(tag)) {
       // A late retry of an older release must not take "latest" from a newer one.
       const latest = listReleases(gh).find((r) => r.isLatest);
-      const newest = !latest || compareVersions(tag, latest.tagName) > 0;
+      const newest = !latest || compareVersions(tag, latest.tagName) >= 0;
       gh(["release", "edit", tag, "--prerelease=false", `--latest=${newest}`]);
     }
     return `${tag}: update list written for ${Object.keys(list.platforms).join(", ")}`;

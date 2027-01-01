@@ -108,8 +108,9 @@ jobs:
         env:
           VERSION: ${{ github.event.inputs.tag || github.ref_name }}
 
-  # /tiki:release creates a full release right after the tag. The builds leave an
-  # existing release as it is, so hide it at once, without waiting for the tests.
+  # Creates the release as a pre-release, or makes the one /tiki:release created a
+  # pre-release. The builds leave its state alone, so the app offers it only after
+  # the publish job.
   hide:
     name: Hide the release until it is complete
     runs-on: ubuntu-22.04
@@ -183,31 +184,7 @@ jobs:
           pnpm version-bump "$VERSION"
         shell: bash
 
-      - name: Compose release body from changelog
-        id: release_body
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          CHANGELOG=".tiki/releases/${TAG}-changelog.md"
-          {
-            echo "body<<TIKI_RELEASE_BODY_EOF"
-            if [ -f "$CHANGELOG" ]; then
-              cat "$CHANGELOG"
-              echo ""
-              echo "---"
-              echo ""
-              echo "**Downloads:** see the assets below for platform-specific installers."
-            else
-              echo "Tiki ${TAG}"
-              echo ""
-              echo "Per-release notes were not generated. See \`CHANGELOG.md\` in the repo root for a summary."
-              echo ""
-              echo "**Downloads:** see the assets below for platform-specific installers."
-            fi
-            echo "TIKI_RELEASE_BODY_EOF"
-          } >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      # Again, in case the release was created after the hide job had run.
+      # Again, for a build that is re-run after the release was published.
       - name: Hide the release until it is complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -225,7 +202,6 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag || github.ref_name }}
           releaseName: 'Tiki v__VERSION__'
-          releaseBody: ${{ steps.release_body.outputs.body }}
           releaseDraft: false
           # The app looks at the latest full release, so nobody is offered this
           # one until the publish job has checked that it is complete.
@@ -239,6 +215,10 @@ jobs:
   publish:
     name: Write the update list and publish
     needs: release
+    # One at a time, for all tags: each compares itself with the latest release.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write

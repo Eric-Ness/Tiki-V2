@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fakeSpawn, run, SCRIPTS } from "./helpers.mjs";
+import { fakeSpawn, run, SCRIPTS, tmpDir, write } from "./helpers.mjs";
 import { main } from "../../../scripts/write-update-list.mjs";
 
 const ROOT = path.resolve(SCRIPTS, "../../..");
@@ -20,15 +20,17 @@ const FILES = [
 
 /**
  * A `gh` for release v2.0.0 with `names` as assets, next to `others`; records
- * its calls and the uploaded list.
+ * its calls and the uploaded list. `isPrerelease` null: there is no release yet.
  */
 function fakeGh(names, isPrerelease = true, others = [{ tagName: "v1.9.0", isLatest: true }]) {
   const assets = names.map((name) => ({ name, url: `https://dl/${name}` }));
   const calls = [];
   const gh = (args) => {
     calls.push((args[1] === "list" ? "list" : args.slice(1, 3).join(" ")) + (args[1] === "edit" ? ` ${args.slice(3).join(" ")}` : ""));
-    if (args[1] === "list") return JSON.stringify([{ tagName: "v2.0.0", isPrerelease }, ...others]);
-    if (args[1] === "view") return JSON.stringify({ assets, body: "Notes", isPrerelease });
+    if (args[1] === "list") return JSON.stringify([...(isPrerelease === null ? [] : [{ tagName: "v2.0.0", isPrerelease }]), ...others]);
+    if (args[1] === "view") return JSON.stringify({ assets, body: "Notes" });
+    if (args[1] === "create") gh.created = args;
+    if (args[1] === "create" && gh.createFails) throw new Error("already exists");
     if (args[1] === "download") {
       for (const n of names) if (n.endsWith(".sig")) fs.writeFileSync(path.join(args.at(-1), n), `signed ${n}`);
     }
@@ -56,23 +58,41 @@ test("the list names every platform with its file and signature, then the releas
 });
 
 test("only the newest version becomes the latest release", () => {
-  for (const [others, latest] of [[[{ tagName: "v2.0.1", isLatest: true }], false], [[], true]]) {
+  for (const [others, latest] of [[[{ tagName: "v2.0.1", isLatest: true }], false], [[{ tagName: "v2.0.0", isLatest: true }], true], [[], true]]) {
     const gh = fakeGh(complete, true, others);
     main(["v2.0.0"], gh);
     assert.equal(gh.calls.at(-1), `edit v2.0.0 --prerelease=false --latest=${latest}`);
   }
 });
 
-test("--hide hides an existing release only until it has its list", () => {
-  const hide = (gh, tag = "v2.0.0") => main([tag, "--hide"], gh);
-  const fresh = fakeGh([], false);
-  assert.equal(hide(fresh), "v2.0.0: hidden until it is complete");
-  assert.deepEqual(fresh.calls, ["list", "view v2.0.0", "edit v2.0.0 --prerelease"]);
-  const done = fakeGh(["latest.json"], false);
-  assert.equal(hide(done), "v2.0.0: already complete, left public");
-  assert.deepEqual(done.calls, ["list", "view v2.0.0"]);
-  assert.equal(hide(fakeGh([], true)), "v2.0.0: nothing to hide");
-  assert.equal(hide(fakeGh([]), "v3.0.0"), "v3.0.0: nothing to hide");
+test("a beta stays a pre-release", () => {
+  const gh = fakeGh(complete);
+  main(["v2.0.0-beta.1"], gh);
+  assert.equal(gh.calls.at(-1), "upload v2.0.0-beta.1");
+});
+
+test("--hide makes the release a pre-release, public or complete as it may be", () => {
+  const open = fakeGh(["latest.json"], false);
+  assert.equal(main(["v2.0.0", "--hide"], open), "v2.0.0: hidden until it is complete");
+  assert.deepEqual(open.calls, ["list", "edit v2.0.0 --prerelease"]);
+  const hidden = fakeGh([], true);
+  assert.equal(main(["v2.0.0", "--hide"], hidden), "v2.0.0: already hidden");
+  assert.deepEqual(hidden.calls, ["list"]);
+});
+
+test("--hide creates a missing release with its changelog, unless someone else just did", (t) => {
+  const cwd = process.cwd();
+  process.chdir(tmpDir());
+  t.after(() => process.chdir(cwd));
+  const gh = fakeGh([], null);
+  assert.equal(main(["v2.0.0", "--hide"], gh), "v2.0.0: created, hidden until it is complete");
+  assert.deepEqual(gh.created.slice(2, 8), ["v2.0.0", "--verify-tag", "--prerelease", "--title", "Tiki v2.0.0", "--notes"]);
+  assert.match(gh.created.at(-1), /^Tiki v2\.0\.0\n\nSee `CHANGELOG\.md`/);
+  write(path.resolve(".tiki/releases/v2.0.0-changelog.md"), "# v2.0.0\n\nNews\n");
+  const late = Object.assign(fakeGh([], null), { createFails: true });
+  assert.equal(main(["v2.0.0", "--hide"], late), "v2.0.0: hidden until it is complete");
+  assert.match(late.created.at(-1), /^# v2\.0\.0\n\nNews\n\n---\n\n\*\*Downloads/);
+  assert.equal(late.calls.at(-1), "edit v2.0.0 --prerelease");
 });
 
 test("a release that misses a platform or a signature is neither given a list nor published", () => {
@@ -81,10 +101,7 @@ test("a release that misses a platform or a signature is neither given a list no
   assert.deepEqual(gh.calls, ["view v2.0.0", "download v2.0.0"]);
 });
 
-test("a release that is already public keeps its place, and --print changes nothing", () => {
-  const again = fakeGh(complete, false);
-  main(["v2.0.0"], again);
-  assert.deepEqual(again.calls, ["view v2.0.0", "download v2.0.0", "upload v2.0.0"]);
+test("--print changes nothing", () => {
   const print = fakeGh(complete);
   assert.equal(JSON.parse(main(["v2.0.0", "--print"], print)).version, "2.0.0");
   assert.deepEqual(print.calls, ["view v2.0.0", "download v2.0.0"]);
@@ -127,5 +144,6 @@ test("release.yml: only the job after all builds writes the list and publishes",
   assert.match(builds, /includeUpdaterJson: false/);
   assert.match(builds, /prerelease: true/);
   assert.match(publish, /needs: release\n/);
+  assert.match(publish, /concurrency:\n +group: publish-release\n +cancel-in-progress: false\n/);
   assert.match(publish, /write-update-list\.mjs/);
 });
